@@ -156,6 +156,7 @@ pub enum Msg {
     SetLoaderStatuses { items: Vec<LoaderStatus> }
     VoteEmulator { option: str, positive: bool }
     UninstallEmulator
+    RemoveFixLayer(str)
     ToggleEmulator
     ScanPrerequisites
     SetPrerequisites {
@@ -242,6 +243,13 @@ pub struct State {
     /// Downloads. El estado visible solo cambia con el snapshot.
     pub download_commands: Vec<bluestar.gui.downloads.Effect> = []
     pub install_base_dir: str = ""
+    /// `enableRequirementsComparison` + locally detected
+    /// hardware (vía AN3), synced by Home/host: the Overview
+    /// "Your PC vs Requirements" card renders only when enabled
+    /// and a catalog app with specs is present.
+    pub requirements_comparison_enabled: bool = true
+    pub local_hardware: bluestar.services.hardware.LocalHardware =
+        bluestar.services.hardware.LocalHardware {}
     pub separator: str = "/"
     pub default_username: str = ""
     pub steam_installed: bool = false
@@ -1674,6 +1682,21 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             "emulator_uninstall",
             t(s, "String_EmulatorStatusTitle"),
         )
+        .RemoveFixLayer(layer_id) => {
+            let label = layer_id.clone()
+            for layer in s.record.installed_fix_layers {
+                if layer.layer_id == layer_id {
+                    label = layer.display_name.clone()
+                }
+            }
+            host_required_value(
+                mut s,
+                "fix_layer_uninstall",
+                label,
+                layer_id.clone(),
+                [],
+            )
+        }
         .ToggleEmulator => {
             s.record.emulator_enabled = !s.record.emulator_enabled
             record_effect(
@@ -2008,6 +2031,81 @@ priv fn rail(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+/// "Your PC vs Requirements" card (vía AN3): verdict + one row
+/// per component over the catalog specs and detected hardware.
+/// Unknown sides render as "—" and a subset verdict says so;
+/// nothing is invented when detection is unavailable.
+priv fn requirements_card(
+    mut v: ui.View<Msg>,
+    s: State,
+    app: bluestar.catalog.CatalogApp,
+) {
+    let comparison = bluestar.services.hardware.compare_requirements(
+        s.requirements_comparison_enabled, app, s.local_hardware)
+    if comparison.verdict is .Disabled {
+        return
+    }
+    v.text(
+        "hw-title",
+        t_or(s, "String_HwCardTitle", "Your PC vs Requirements"),
+        v.style(ui.Style {
+            font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+        }),
+    )
+    let verdict_text = match comparison.verdict {
+        .MeetsRecommended => t_or(
+            s, "String_HwVerdictRecommended",
+            "Meets recommended requirements")
+        .MeetsMinimum => t_or(
+            s, "String_HwVerdictMinimum",
+            "Meets minimum requirements")
+        .BelowMinimum => t_or(
+            s, "String_HwVerdictBelowMinimum",
+            "Below minimum requirements")
+        _ => t_or(
+            s, "String_HwVerdictUnknown",
+            "Requirements not specified")
+    }
+    fact_row(mut v, t_or(s, "String_HwYourPcLabel", "Detected hardware"),
+        if s.local_hardware.source == "unavailable" {
+            if s.language == "es" {
+                "no detectado en esta plataforma"
+            } else {
+                "not detected on this platform"
+            }
+        } else {
+            s.local_hardware.source.clone()
+        })
+    fact_row(mut v, verdict_text, if comparison.partial {
+        if s.language == "es" {
+            "comparación parcial"
+        } else {
+            "partial comparison"
+        }
+    } else {
+        ""
+    })
+    for row in comparison.rows {
+        if row.minimum is .None && row.recommended is .None {
+            continue
+        }
+        let unit = if row.component == "RAM" || row.component == "VRAM" {
+            " MB"
+        } else {
+            ""
+        }
+        fact_row(mut v, row.component,
+            "${fmt_spec(row.local, unit)} / ${fmt_spec(row.minimum, unit)} / ${fmt_spec(row.recommended, unit)}")
+    }
+}
+
+priv fn fmt_spec(value: Option<i64>, unit: str) -> str {
+    match value {
+        .Some(number) => "${number}${unit}"
+        .None => "—"
+    }
+}
+
 priv fn overview_tab(mut v: ui.View<Msg>, s: State) {
     v.col("tab-overview", ui.Box { gap: 10.0 }) { mut v =>
         v.text(
@@ -2094,6 +2192,9 @@ priv fn overview_tab(mut v: ui.View<Msg>, s: State) {
             if app.dlc_count is .Some(count) {
                 fact_row(mut v, t(s, "String_RailDlcs"), "${count}")
             }
+        }
+        if s.requirements_comparison_enabled && s.catalog is .Some(app) {
+            requirements_card(mut v, s, app)
         }
         fact_row(mut v, "Install", s.record.install_path.clone())
         if s.record.executable_path is .Some(exe) {
@@ -2378,11 +2479,19 @@ priv fn emulator_tab(mut v: ui.View<Msg>, s: State) {
             fact_row(mut v, t(s, "String_Version"), version)
         }
         for layer in s.record.installed_fix_layers {
-            v.text(
-                "layer-${layer.layer_id}",
-                "${layer.display_name} ${layer.version.clone() ?? ""}",
-                v.style(ui.Style {}),
-            )
+            v.row("layer-${layer.layer_id}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text(
+                    "layer-name",
+                    "${layer.display_name} ${layer.version.clone() ?? ""}",
+                    v.style(ui.Style {}),
+                )
+                v.space()
+                v.button(
+                    "layer-remove-${layer.layer_id}",
+                    t(s, "String_Uninstall"),
+                    .RemoveFixLayer(layer.layer_id.clone()),
+                )
+            }
         }
         for option in bluestar.core.emulator.all_options() {
             v.col("option-${option.id()}", ui.Box { gap: 4.0 }) { mut v =>

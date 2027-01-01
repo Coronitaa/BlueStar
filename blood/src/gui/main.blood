@@ -162,6 +162,22 @@ pub fn local_hour() -> u64 needs { std.sys.Process } {
     }
 }
 
+priv fn box_spanish(settings: bluestar.storage.SettingsRecord) -> bool {
+    bluestar.storage.settings_language(settings) == "es"
+}
+
+priv fn parse_count_text(text: str) -> u64 {
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return value
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    value
+}
+
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
     let value: Option<str> = try { std.os.env(name)? }
     value
@@ -589,6 +605,14 @@ pub struct ExecutorBox {
     /// first launch. `catalog_manifest_url` is the raw setting.
     pub catalog_sync_pending: bool = false
     pub catalog_manifest_url: Option<str> = .None
+    /// AN3 settings consumers: one-shot startup requirements
+    /// check, finished-session telemetry queue, and the latest
+    /// settings record (seeded in `run`, refreshed whenever the
+    /// Settings screen persists) for host-side consumers.
+    pub startup_prereq_pending: bool = false
+    pub telemetry_queue: Vec<TelemetryJob> = []
+    pub current_settings: bluestar.storage.SettingsRecord =
+        bluestar.storage.default_settings()
     /// Gamepad coordinator mailbox (vía AC): the gamepad task
     /// publishes Big Picture messages here; the Elm loop drains
     /// them around `GamepadTick`. `bigpicture_active/enabled` are
@@ -597,6 +621,15 @@ pub struct ExecutorBox {
     pub gamepad_queue: Vec<bluestar.gui.bigpicture.Msg> = []
     pub bigpicture_active: bool = false
     pub bigpicture_enabled: bool = true
+}
+
+/// One finished session awaiting its community-telemetry
+/// report (vía AN3): AppID/title/duration only, gated again by
+/// the service before anything is sent.
+pub struct TelemetryJob {
+    pub app_id: u64 = 0
+    pub title: str = ""
+    pub duration_seconds: u64 = 0
 }
 
 /// Un InstallPlan confirmado con el record/settings del momento:
@@ -959,8 +992,52 @@ pub fn apply_outcomes(
             // does not overwrite the outcome notice with a stale one.
             state.detail.notice = state.notice.clone()
         }
+        // Community telemetry (vía AN3): queue the finished
+        // session for the executor; the service re-applies the
+        // opt-in + 3-minute gate before sending anything.
+        let app_id: u64 = 0
+        for record in state.records {
+            if record.id == outcome.instance_id {
+                app_id = record.app_id
+            }
+        }
+        if bluestar.services.community_telemetry.should_report(
+            state.settings_state.settings.enable_community_telemetry,
+            app_id,
+            outcome.playtime_ms / 1000,
+        ) {
+            let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                box_id, { mut box =>
+                    box.telemetry_queue.push(TelemetryJob {
+                        app_id: app_id,
+                        title: outcome.instance_name.clone(),
+                        duration_seconds: outcome.playtime_ms / 1000,
+                    })
+                    true
+                })
+        }
     }
     outcomes.len()
+}
+
+/// Publishes the game-playing fact to the download pump (vía
+/// AN3 `pauseDownloadsWhilePlaying`): any Running card counts.
+priv fn sync_pump_playing(state: bluestar.gui.home.State, box_id: u64) {
+    let playing = false
+    for card in state.cards {
+        if card.status is .Running {
+            playing = true
+        }
+    }
+    let download_box = match std.hot.try_with_box_mut<ExecutorBox, u64>(
+        box_id, { mut box => box.download_box }) {
+        .Some(value) => value
+        .None => 0
+    }
+    if download_box != 0 {
+        let _ = bluestar.services.download_pump.pump_set_playing(
+            download_box, playing)
+    }
 }
 
 
@@ -1997,8 +2074,17 @@ pub fn host_pump(box_id: u64) -> u64
         host_self_path, depotbox_key, depotbox_base,
         use_fixtures, bundled_ratings_url, ratings_state,
         depotbox_bundled_key) = job
+    let an3_pending = match std.hot.try_with_box_mut<ExecutorBox, bool>(
+        box_id, { mut box =>
+            box.startup_prereq_pending
+                || box.telemetry_queue.len() > 0
+        }) {
+        .Some(value) => value
+        .None => false
+    }
     if jobs.len() == 0 && mutations.len() == 0 && !blu_renew
-        && install_jobs.len() == 0 && !catalog_sync { return 0 }
+        && install_jobs.len() == 0 && !catalog_sync
+        && !an3_pending { return 0 }
     let blu_now = std.sys.Clock.wall().ns / 1000000000
     let blu_membership = membership.clone()
     let results: Vec<HostResult> = []
@@ -2038,6 +2124,79 @@ pub fn host_pump(box_id: u64) -> u64
                 picked_path: "", deleted: false,
             })
         }
+    }
+    // AN3 consumers: startup requirements check + queued
+    // community-telemetry reports, taken from the mailbox in
+    // one read so the giant tuple above stays untouched.
+    let an3: (bool, Vec<TelemetryJob>, bluestar.storage.SettingsRecord) = match std.hot.try_with_box_mut<ExecutorBox, (bool, Vec<TelemetryJob>, bluestar.storage.SettingsRecord)>(box_id, { mut box =>
+        let startup = box.startup_prereq_pending
+        box.startup_prereq_pending = false
+        (startup, std.mem.take(mut box.telemetry_queue),
+         box.current_settings.clone())
+    }) {
+        .Some(values) => values
+        .None => (false, [], bluestar.storage.default_settings())
+    }
+    if an3.0 {
+        let exe_dir = bluestar.services.shortcuts
+            .parent_dir(host_self_path)
+        let roots = bluestar.services.prereq_host
+            .roots_from_env(env_snapshot, exe_dir)
+        let path_env = env_from(env_snapshot, "PATH") ?? ""
+        let check = bluestar.services.prereq_host.startup_check(
+            bluestar.platform.current_os(),
+            false,
+            box_spanish(an3.2),
+            roots,
+            separator,
+            bluestar.services.prereq_host.LinuxScanInput {
+                steam_root: if steam_root.trim().len() > 0 {
+                    .Some(steam_root.clone())
+                } else {
+                    .None
+                },
+                umu_run: .None,
+                proton_names: [],
+                path_env: path_env,
+            },
+        )
+        if check.notice.len() > 0 {
+            results.push(HostResult {
+                kind: "startup_requirements", target: "",
+                ok: false,
+                notice: check.notice.clone(),
+                picked_path: "", deleted: false,
+            })
+        }
+        let _ = bluestar.services.debug_system.debug_log(
+            an3.2.enable_debug_system, app_data, separator,
+            bluestar.storage.timestamp_from_unix_utc(blu_now),
+            "startup requirements check: available=${check.available} missing=${check.missing.len()}",
+        )
+    }
+    for job in an3.1 {
+        let worker_base = match env_from(
+            env_snapshot, "BLUESTAR_TELEMETRY_URL") {
+            .Some(url) => bluestar.services.community_ratings
+                .resolve_worker_base_url(.Some(url), .None)
+            .None => bluestar.services.community_ratings
+                .resolve_worker_base_url(
+                    env_from(env_snapshot, "BLUESTAR_RATINGS_URL"),
+                    bundled_ratings_url)
+        }
+        let outcome = bluestar.services.community_telemetry
+            .report_session(
+                an3.2.enable_community_telemetry,
+                worker_base,
+                job.app_id,
+                job.title,
+                job.duration_seconds,
+            )
+        let _ = bluestar.services.debug_system.debug_log(
+            an3.2.enable_debug_system, app_data, separator,
+            bluestar.storage.timestamp_from_unix_utc(blu_now),
+            "community telemetry app ${job.app_id}: ${outcome.code()}",
+        )
     }
     for mutation in mutations {
         let record = mutation.record
@@ -2433,6 +2592,59 @@ pub fn host_pump(box_id: u64) -> u64
                     }
                 }
             }
+            "debug_report" => {
+                // Counts arrive in `value` as
+                // "instances,ready,downloadJobs" from Home.
+                let counts = effect.value.split(",")
+                let facts = bluestar.services.debug_system.DiagnosticFacts {
+                        timestamp: bluestar.storage
+                            .timestamp_from_unix_utc(blu_now),
+                        platform: bluestar.platform.current_os().id(),
+                        language: bluestar.storage
+                            .settings_language(an3.2),
+                        instance_count: if counts.len() > 0 { parse_count_text(counts[0]) } else { 0 },
+                        ready_count: if counts.len() > 1 { parse_count_text(counts[1]) } else { 0 },
+                        download_jobs: if counts.len() > 2 { parse_count_text(counts[2]) } else { 0 },
+                        settings: an3.2.clone(),
+                    }
+                match bluestar.services.debug_system
+                    .generate_diagnostic_report(
+                        app_data, separator, blu_now, facts) {
+                    .Some(path) => {
+                        result.ok = true
+                        result.notice =
+                            "Diagnostic report generated: ${path}"
+                    }
+                    .None => {
+                        result.notice = if an3.2.enable_debug_system {
+                            "Could not generate the diagnostic report."
+                        } else {
+                            "Enable the debug system first (Settings → Advanced)."
+                        }
+                    }
+                }
+            }
+            "debug_log_folder" => {
+                if !an3.2.enable_debug_system {
+                    result.notice =
+                        "Enable the debug system first (Settings → Advanced)."
+                } else {
+                    let dir = bluestar.services.debug_system
+                        .log_dir(app_data, separator)
+                    let _ = try std.sys.Fs.make_dir_all(dir)
+                    let opened = match bluestar.platform.current_os() {
+                        .Windows => run_opener("explorer.exe", [dir.clone()])
+                        .MacOs => run_opener("open", [dir.clone()])
+                        _ => run_opener("xdg-open", [dir.clone()])
+                    }
+                    result.ok = opened
+                    result.notice = if opened {
+                        "Opened logs folder: ${dir}"
+                    } else {
+                        "Logs folder: ${dir}"
+                    }
+                }
+            }
             "logs_copy" => {
                 // Log text arrived in `value` and was scrubbed from
                 // Home's log at queue time; it goes to the clipboard
@@ -2782,6 +2994,62 @@ pub fn host_pump(box_id: u64) -> u64
                     "Prerequisites scanned for ${record.name}: ${items.len()} (${scan.missing_essential} missing essential)."
                 } else {
                     "Prerequisites for ${record.name}: system state cannot be verified on this platform; ${items.len()} bundled installer(s) detected in the game folder."
+                }
+            }
+            "fix_layer_uninstall" => {
+                // AN2: baja real de una fix layer instalada
+                // (restaura backups, borra archivos nuevos) y
+                // persistencia del record sin la layer.
+                let layer: Option<bluestar.storage.FixLayerRecord> = .None
+                for candidate in record.installed_fix_layers {
+                    if candidate.layer_id == effect.value {
+                        layer = .Some(candidate.clone())
+                    }
+                }
+                match layer {
+                    .None => {
+                        result.notice =
+                            "Fix layer '${effect.value}' is not installed on ${record.name}."
+                    }
+                    .Some(found) => {
+                        let outcome = bluestar.services.game_fixes
+                            .uninstall_fix_layer(
+                                found,
+                                record.install_path,
+                                record.executable_path,
+                                separator,
+                            )
+                        if outcome.ok {
+                            let updated = record.clone()
+                            let kept: Vec<bluestar.storage.FixLayerRecord> = []
+                            for candidate in updated.installed_fix_layers {
+                                if candidate.layer_id != effect.value {
+                                    kept.push(candidate.clone())
+                                }
+                            }
+                            updated.installed_fix_layers = kept
+                            updated.updated_at =
+                                bluestar.storage.timestamp_from_unix_utc(blu_now)
+                            let saved = persist_record_fields(
+                                app_data, separator, updated, [
+                                    ("installedFixLayers",
+                                        bluestar.services.install_plan_apply
+                                            .json_fix_layers(
+                                                updated.installed_fix_layers)),
+                                    ("updatedAt",
+                                        std.json.encode<str>(updated.updated_at)),
+                                ])
+                            result.ok = saved
+                            result.updated_record = .Some(updated)
+                            result.notice = if saved {
+                                outcome.message.clone()
+                            } else {
+                                "${outcome.message} The instance record could not be saved."
+                            }
+                        } else {
+                            result.notice = outcome.message.clone()
+                        }
+                    }
                 }
             }
             "install_fixes_load" => {
@@ -3488,6 +3756,18 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
                 bluestar.gui.home.apply_download_command_result(
                     mut state, id, outcome.ok, outcome.message)
             }
+            .CancelPowerAction => {
+                let canceled = download_box != 0
+                    && bluestar.services.download_pump
+                        .pump_cancel_power_action(download_box)
+                bluestar.gui.home.apply_download_command_result(
+                    mut state, "", canceled,
+                    if canceled {
+                        "Post-download power action canceled."
+                    } else {
+                        "No power action was armed."
+                    })
+            }
             .PauseAll => {
                 if download_box == 0 {
                     bluestar.gui.home.apply_download_command_result(
@@ -3499,6 +3779,45 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", true,
                         "Pause all requested (${asked} job(s) asked to pause; queue held).")
+                }
+            }
+            .ResumeAll => {
+                if download_box == 0 {
+                    bluestar.gui.home.apply_download_command_result(
+                        mut state, "", false,
+                        "Download pump unavailable: shared mailbox could not be created.")
+                } else {
+                    let resumed = bluestar.services.download_pump
+                        .pump_resume_all(download_box)
+                    bluestar.gui.home.apply_download_command_result(
+                        mut state, "", true,
+                        "Resume all requested (${resumed} job(s) resumed; queue released).")
+                }
+            }
+            .ClearCompleted => {
+                if download_box == 0 {
+                    bluestar.gui.home.apply_download_command_result(
+                        mut state, "", false,
+                        "Download pump unavailable: shared mailbox could not be created.")
+                } else {
+                    let cleared = bluestar.services.download_pump
+                        .pump_clear_completed(download_box)
+                    bluestar.gui.home.apply_download_command_result(
+                        mut state, "", true,
+                        "Cleared ${cleared} completed download(s).")
+                }
+            }
+            .ClearHistory => {
+                if download_box == 0 {
+                    bluestar.gui.home.apply_download_command_result(
+                        mut state, "", false,
+                        "Download pump unavailable: shared mailbox could not be created.")
+                } else {
+                    let cleared = bluestar.services.download_pump
+                        .pump_clear_history(download_box)
+                    bluestar.gui.home.apply_download_command_result(
+                        mut state, "", true,
+                        "Download history cleared (${cleared} card(s) removed).")
                 }
             }
             .Notice { message } => {
@@ -3550,8 +3869,17 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
             )
         }
     }
+    // AN3: settings apply live to the download pump and the
+    // host-side consumers, not only at next startup.
+    if records.len() > 0 && download_box != 0 {
+        let _ = bluestar.services.download_pump.pump_update_settings(
+            download_box, records[records.len() - 1])
+    }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
-        for record in records { box.settings_queue.push(record.clone()) }
+        for record in records {
+            box.settings_queue.push(record.clone())
+            box.current_settings = record.clone()
+        }
         for app in adds { box.add_queue.push(app.clone()) }
         for notice in surface_notices { box.screen_notices.push(notice.clone()) }
         for job in surface_jobs { box.surface_queue.push(job.clone()) }
@@ -5763,6 +6091,7 @@ pub fn on_with_executor(
             true
         },
     )
+    sync_pump_playing(state, box_id)
     service_webview(mut state, box_id)
     let _ = drain_gamepad(mut state, box_id)
     move next
@@ -5898,6 +6227,10 @@ pub fn run(
         box.blu_renew_pending = !use_fixtures
         box.catalog_sync_pending = !use_fixtures
             && state.facts.app_data.len() > 0
+        box.startup_prereq_pending = !use_fixtures
+            && state.settings_state.settings
+                .check_system_requirements_on_startup
+        box.current_settings = state.settings_state.settings.clone()
         box.catalog_manifest_url =
             state.settings_state.settings.catalog_manifest_url.clone()
         box.use_fixtures = use_fixtures
@@ -5920,7 +6253,7 @@ pub fn run(
             "BLUESTAR_CURSEFORGE_API_KEY", "BLUESTAR_NEXUSMODS_API_KEY",
             "BLUESTAR_STEAM_API_KEY", "BLUESTAR_DEPOTBOX_API_KEY",
             "BLUESTAR_ARCHIVE_EXTRACTOR",
-            "BLUESTAR_RATINGS_URL",
+            "BLUESTAR_RATINGS_URL", "BLUESTAR_TELEMETRY_URL",
             "HOME", "USERPROFILE", "APPDATA",
             "ProgramData", "SystemDrive", "ProgramFiles",
             "ProgramFiles(x86)", "LOCALAPPDATA", "XDG_DATA_HOME",
@@ -5934,6 +6267,19 @@ pub fn run(
         true
     })
     if !use_fixtures {
+        state.local_hardware =
+            bluestar.services.hardware.gather_local_hardware()
+        state.detail.local_hardware = state.local_hardware.clone()
+        state.detail.requirements_comparison_enabled =
+            state.settings_state.settings.enable_requirements_comparison
+        let _ = bluestar.services.debug_system.debug_log(
+            state.settings_state.settings.enable_debug_system,
+            state.facts.app_data,
+            state.separator,
+            bluestar.storage.timestamp_from_unix_utc(
+                std.sys.Clock.wall().ns / 1000000000),
+            "BlueStar startup (debug system on)",
+        )
         state.explore_state.load_requested = true
         state.explore_state.loading = true
         state.host_polling = true

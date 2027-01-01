@@ -1586,6 +1586,132 @@ pub fn deployed_grid_file_names(
     move out
 }
 
+/// Stable slot id for CLI/JSON reporting.
+pub fn ArtworkSlot.id(slot: ArtworkSlot) -> str {
+    match slot {
+        .Capsule => "capsule"
+        .Hero => "hero"
+        .Logo => "logo"
+        .Header => "header"
+        .Icon => "icon"
+    }
+}
+
+/// Outcome of deploying local artwork files into Steam's grid
+/// folders: the files written (or, in dry-run, that would be
+/// written), how many profiles received them, and the slots
+/// skipped because their source file is missing.
+pub struct ArtworkDeployResult {
+    pub deployed_files: Vec<str> = []
+    pub profiles: u64 = 0
+    pub skipped_slots: Vec<str> = []
+}
+
+/// Deploys already-local artwork (custom banner/grid/icon files,
+/// the cover cache) into every Steam profile's
+/// `userdata/<id>/config/grid/` under the names Steam reads
+/// (`deployed_grid_file_names`). This is the cached-artwork half
+/// of .NET's artwork deploy; downloading artwork from Steam's CDN
+/// is still not ported, so a slot with no local file is skipped
+/// and reported, never faked. Writes stay inside the injected
+/// Steam root; dry-run writes nothing.
+pub fn deploy_artwork_to_steam_grid(
+    steam_root: Option<str>,
+    app_id32: u64,
+    slots: Vec<(ArtworkSlot, Option<str>)>,
+    dry_run: bool,
+) -> ArtworkDeployResult needs { std.sys.Fs } {
+    let result = ArtworkDeployResult {}
+    let root = match steam_root {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+    if root.trim().len() == 0 || app_id32 == 0 {
+        for slot in slots {
+            result.skipped_slots.push(slot.0.id())
+        }
+        return move result
+    }
+    let profiles = match (try steam_profiles(root)) {
+        .Ok(value) => value
+        .Err(_) => {
+            for slot in slots {
+                result.skipped_slots.push(slot.0.id())
+            }
+            return move result
+        }
+    }
+    for slot in slots {
+        let source = match slot.1 {
+            .Some(path) => path.clone()
+            .None => ""
+        }
+        if source.trim().len() == 0 || !fs_exists(source) {
+            result.skipped_slots.push(slot.0.id())
+            continue
+        }
+        let name = base_name(source)
+        let extension = ""
+        let i: u64 = 0
+        while i < name.len() {
+            if name.byte(i) == 46 {
+                extension = name[i..name.len()].clone()
+            }
+            i += 1
+        }
+        if extension.len() < 2 {
+            result.skipped_slots.push(slot.0.id())
+            continue
+        }
+        let bytes = match (try std.sys.Fs.read(source)) {
+            .Ok(value) => value
+            .Err(_) => {
+                result.skipped_slots.push(slot.0.id())
+                continue
+            }
+        }
+        let file_names = deployed_grid_file_names(app_id32, slot.0, extension)
+        let wrote_any = false
+        for profile_id in profiles {
+            let grid_dir = join_path(
+                join_path(
+                    join_path(join_path(root, "userdata"), profile_id),
+                    "config",
+                ),
+                "grid",
+            )
+            if !dry_run {
+                match (try std.sys.Fs.make_dir_all(grid_dir)) {
+                    .Ok(_) => {}
+                    .Err(_) => continue
+                }
+            }
+            for file_name in file_names {
+                let dest = join_path(grid_dir, file_name)
+                if dry_run {
+                    result.deployed_files.push(dest)
+                    wrote_any = true
+                } else {
+                    match (try std.sys.Fs.write(dest, bytes)) {
+                        .Ok(_) => {
+                            result.deployed_files.push(dest)
+                            wrote_any = true
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+        if !wrote_any {
+            result.skipped_slots.push(slot.0.id())
+        }
+    }
+    if result.deployed_files.len() > 0 {
+        result.profiles = profiles.len()
+    }
+    move result
+}
+
 /// `EnsureIcoPath` without the GUI image converter: an existing `.ico`
 /// stays, a sibling `<name>.ico` or `icon.ico` wins, otherwise the
 /// candidate is returned unchanged (conversion is a WPF delegate in
@@ -2498,5 +2624,41 @@ test "game executable discovery and ranking" {
         assert found[0] == "/games/fixture/FixtureGame.exe"
         assert find_game_executables("", "Fixture Game").len() == 0
         assert find_game_executables("/missing", "Fixture Game").len() == 0
+    }
+}
+
+test "artwork deploy writes grid names per profile and skips missing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/steam/userdata/123/config")?
+        std.sys.Fs.make_dir_all("/steam/userdata/456/config")?
+        std.sys.Fs.make_dir_all("/art")?
+        std.sys.Fs.write("/art/grid.png", std.bytes.of_str("png"))?
+        std.sys.Fs.write("/art/icon.ico", std.bytes.of_str("ico"))?
+        let slots: Vec<(ArtworkSlot, Option<str>)> = [
+            (.Header, .Some("/art/grid.png")),
+            (.Icon, .Some("/art/icon.ico")),
+            (.Hero, .None),
+            (.Capsule, .Some("/art/missing.jpg")),
+        ]
+        let dry = deploy_artwork_to_steam_grid(
+            .Some("/steam"), 3505842537, slots, true)
+        assert dry.profiles == 2
+        assert dry.skipped_slots == ["hero", "capsule"]
+        // Header: 9 names (3 ids x 3 suffixes), icon: 6 names,
+        // each in 2 profiles.
+        assert dry.deployed_files.len() == 30
+        assert !fs_exists(dry.deployed_files[0])
+        let done = deploy_artwork_to_steam_grid(
+            .Some("/steam"), 3505842537, slots, false)
+        assert done.deployed_files.len() == 30
+        for path in done.deployed_files {
+            assert fs_exists(path)
+        }
+        assert std.sys.Fs.read(
+            "/steam/userdata/123/config/grid/3505842537_header.png")?
+            == std.bytes.of_str("png")
+        let no_root = deploy_artwork_to_steam_grid(.None, 1, slots, false)
+        assert no_root.deployed_files.len() == 0
+        assert no_root.skipped_slots.len() == 4
     }
 }

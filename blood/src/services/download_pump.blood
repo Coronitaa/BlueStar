@@ -66,6 +66,17 @@
 /// job would simply start, the trap `host_mods.pause_all` warns
 /// about).
 ///
+/// Settings consumers (vía AN3): `pauseDownloadsWhilePlaying`
+/// holds queued jobs and auto-pauses the running one while the
+/// host reports a game playing (`pump_set_playing`), resuming
+/// only the jobs it auto-paused; `deleteDepotsAfterInstall`
+/// removes the staging residue and the source archive after a
+/// job completes; `postDownloadPowerAction` arms a cancellable
+/// 60 s countdown when the queue drains after a completion and
+/// the executor tick (`pump_power_tick_with`, real wiring in
+/// `pump_run_once`) runs the platform power command at the
+/// deadline, or reports honestly when the platform has none.
+///
 /// Known limits, inherited from the layers below: manifest
 /// providers are orchestrated for pinned manifests on the
 /// sidecar path (vía AE, `services.manifest_acquire`: cache →
@@ -206,6 +217,16 @@ pub struct PumpHost {
     pub schedule_enabled: bool = false
     pub schedule_start_minute: u64 = 0
     pub schedule_end_minute: u64 = 360
+    /// AN3 settings consumers, copied by `with_settings`:
+    /// pause while a game plays, delete depot staging/source
+    /// archive after install, and the post-queue power action
+    /// (`none`/`sleep`/`shutdown`, normalized). `platform` is
+    /// the `TargetOs.id` the power command is built for; empty
+    /// resolves to the current OS in `with_settings`.
+    pub pause_downloads_while_playing: bool = false
+    pub delete_depots_after_install: bool = false
+    pub post_download_power_action: str = "none"
+    pub platform: str = "" 
     /// Manifest provider orchestration (vía AE): cache root for
     /// acquired `.manifest` files (empty = `<app_data>/manifests`),
     /// DepotBox base (settings `defaultApiUrl` via `with_settings`)
@@ -216,6 +237,79 @@ pub struct PumpHost {
     pub depotbox_base: str = "https://depotbox.lol"
     pub depotbox_api_key: Option<str> = .None
     pub hubcap_api_key: Option<str> = .None
+}
+
+/// Normalizes the stored power action: only `sleep` and
+/// `shutdown` survive (case/space-insensitive); anything else,
+/// including a missing value, is `none` so a corrupt setting
+/// can never power the machine off.
+pub fn normalize_power_action(value: Option<str>) -> str {
+    let raw = match value {
+        .Some(text) => std.text.ascii_lower_str(text.trim())
+        .None => ""
+    }
+    match raw {
+        "sleep" => "sleep"
+        "shutdown" => "shutdown"
+        _ => "none"
+    }
+}
+
+/// One platform power command as data (program + argv, never a
+/// shell), with the honest caveat the UI/log should carry.
+pub struct PowerCommand {
+    pub program: str = ""
+    pub args: Vec<str> = []
+    pub note: str = ""
+}
+
+/// The command that performs `action` on `platform`
+/// (`TargetOs.id`), or `None` when this build has no honest way
+/// to do it there. The 60 s countdown is the pump's, so every
+/// command here acts immediately at the deadline. Windows sleep
+/// uses `SetSuspendState` (hibernates instead when hibernation
+/// is enabled and the call asks for it — the flags below ask
+/// for sleep, not hibernate); Linux goes through systemd
+/// (polkit may refuse without a session, the failure surfaces);
+/// macOS shutdown needs privileges and will usually fail,
+/// which also surfaces instead of pretending.
+pub fn power_action_command(
+    action: str,
+    platform: str,
+) -> Option<PowerCommand> {
+    match (normalize_power_action(.Some(action.clone())), platform) {
+        ("shutdown", "windows") => .Some(PowerCommand {
+            program: "shutdown.exe",
+            args: ["/s", "/t", "0"],
+            note: "Windows shutdown at the end of the countdown.",
+        })
+        ("sleep", "windows") => .Some(PowerCommand {
+            program: "rundll32.exe",
+            args: ["powrprof.dll,SetSuspendState", "0", "1", "0"],
+            note: "Windows sleep via SetSuspendState.",
+        })
+        ("shutdown", "linux") => .Some(PowerCommand {
+            program: "systemctl",
+            args: ["poweroff"],
+            note: "systemd poweroff; polkit may refuse headless.",
+        })
+        ("sleep", "linux") => .Some(PowerCommand {
+            program: "systemctl",
+            args: ["suspend"],
+            note: "systemd suspend; polkit may refuse headless.",
+        })
+        ("shutdown", "macos") => .Some(PowerCommand {
+            program: "shutdown",
+            args: ["-h", "now"],
+            note: "macOS shutdown needs privileges; failure surfaces.",
+        })
+        ("sleep", "macos") => .Some(PowerCommand {
+            program: "pmset",
+            args: ["sleepnow"],
+            note: "macOS sleep via pmset.",
+        })
+        _ => .None
+    }
 }
 
 /// Copies the download settings (speed cap + schedule window)
@@ -233,6 +327,15 @@ pub fn PumpHost.with_settings(
         clamp_i64(settings.download_schedule_start_minute)
     updated.schedule_end_minute =
         clamp_i64(settings.download_schedule_end_minute)
+    updated.pause_downloads_while_playing =
+        settings.pause_downloads_while_playing
+    updated.delete_depots_after_install =
+        settings.delete_depots_after_install
+    updated.post_download_power_action =
+        normalize_power_action(settings.post_download_power_action)
+    if updated.platform.trim().len() == 0 {
+        updated.platform = bluestar.platform.current_os().id()
+    }
     if settings.default_api_url is .Some(url)
         && url.trim().len() > 0 {
         updated.depotbox_base = url.trim().clone()
@@ -311,6 +414,13 @@ pub struct JobSnapshot {
     pub executable_path: Option<str> = .None
     pub installed_files: Vec<str> = []
     pub finished_seq: u64 = 0
+    /// Paused by `pauseDownloadsWhilePlaying` (not by the user):
+    /// resumes on its own when the game stops.
+    pub auto_paused: bool = false
+    /// Paths `deleteDepotsAfterInstall` removed after this job
+    /// completed, and the first removal failure when one failed.
+    pub cleanup_deleted: Vec<str> = []
+    pub cleanup_error: Option<str> = .None
 }
 
 /// Whole-queue snapshot for the Downloads screen/flyout: job
@@ -327,6 +437,16 @@ pub struct PumpSnapshot {
     pub jobs: Vec<JobSnapshot> = []
     pub history: Vec<bluestar.downloads.history.HistoryRecord> = []
     pub history_error: Option<str> = .None
+    /// Host-reported game-playing fact behind
+    /// `pauseDownloadsWhilePlaying`.
+    pub playing: bool = false
+    /// Armed post-queue power action (`sleep`/`shutdown`) and
+    /// whole seconds left on its countdown at snapshot time;
+    /// `power_error` reports an unsupported platform or a failed
+    /// command instead of pretending it ran.
+    pub power_action: Option<str> = .None
+    pub power_seconds_left: u64 = 0
+    pub power_error: Option<str> = .None
 }
 
 /// One segment of a job as the segment runner sees it: a direct
@@ -394,6 +514,9 @@ priv struct JobState {
     executable_path: Option<str>
     installed_files: Vec<str>
     finished_seq: u64
+    auto_paused: bool
+    cleanup_deleted: Vec<str>
+    cleanup_error: Option<str>
 }
 
 priv struct PumpBox {
@@ -406,6 +529,15 @@ priv struct PumpBox {
     running_id: Option<str>
     held: bool
     seq: u64
+    playing: bool
+    /// Completions since the last power-action arm/cancel: the
+    /// queue draining only arms when at least one job actually
+    /// completed in this drain.
+    completed_since_power_arm: u64
+    power_action: Option<str>
+    power_deadline_unix: i64
+    power_seconds_left: u64
+    power_error: Option<str>
 }
 
 /// Creates the pump mailbox seeded with the host facts; 0 when
@@ -424,6 +556,12 @@ pub fn pump_box_new(host: PumpHost) -> u64 {
         running_id: .None,
         held: false,
         seq: 0,
+        playing: false,
+        completed_since_power_arm: 0,
+        power_action: .None,
+        power_deadline_unix: 0,
+        power_seconds_left: 0,
+        power_error: .None,
     }) {
         .Ok(id) => id
         .Err(_) => 0
@@ -531,6 +669,9 @@ priv fn fresh_job(request: JobRequest) -> JobState {
         executable_path: normalized.instance.executable_path.clone(),
         installed_files: [],
         finished_seq: 0,
+        auto_paused: false,
+        cleanup_deleted: [],
+        cleanup_error: .None,
     }
 }
 
@@ -693,6 +834,7 @@ pub fn pump_command(
                                     "Download of ${name} is already canceling.")
                             } else {
                                 box.jobs[index].control = .Pause
+                                box.jobs[index].auto_paused = false
                                 box.jobs[index].status_message = "Pausing..."
                                 box.seq += 1
                                 result(true, "pausing",
@@ -924,6 +1066,300 @@ pub fn pump_resume_all(box_id: u64) -> u64 {
     }
 }
 
+/// Re-queues every job the pause-while-playing gate auto-paused
+/// (manual pauses stand). Caller holds the box.
+priv fn requeue_auto_paused(mut box: PumpBox) -> u64 {
+    let resumed: u64 = 0
+    for i in 0..box.jobs.len() {
+        if box.jobs[i].status is .Paused && box.jobs[i].auto_paused {
+            box.jobs[i].status = .Queued
+            box.jobs[i].control = .Continue
+            box.jobs[i].auto_paused = false
+            box.jobs[i].error = .None
+            box.jobs[i].status_message = "Resuming download..."
+            box.jobs[i].instance_status_code =
+                busy_status_code(box.jobs[i].request.kind)
+            resumed += 1
+            box.seq += 1
+        }
+    }
+    resumed
+}
+
+/// Host fact for `pauseDownloadsWhilePlaying`: a game session is
+/// running. While true (and the setting is on) queued jobs do
+/// not start and the running job auto-pauses on its next
+/// progress report / between depots; when it clears, only the
+/// auto-paused jobs resume — a manual pause is never undone.
+/// Returns how many jobs resumed. Pure mailbox work; the host
+/// calls it whenever its running-session fact changes.
+pub fn pump_set_playing(box_id: u64, playing: bool) -> u64 {
+    if box_id == 0 {
+        return 0
+    }
+    match std.hot.try_with_box_mut<PumpBox, u64>(box_id, { mut box =>
+        if box.playing != playing {
+            box.playing = playing
+            box.seq += 1
+        }
+        if !playing || !box.host.pause_downloads_while_playing {
+            return requeue_auto_paused(mut box)
+        }
+        for i in 0..box.jobs.len() {
+            if box.jobs[i].status is .Queued {
+                box.jobs[i].status_message =
+                    "Paused while a game is playing..."
+            }
+        }
+        0
+    }) {
+        .Some(value) => value
+        .None => 0
+    }
+}
+
+/// Live settings update for a running box (the Settings screen
+/// persists, the host forwards the record): speed/schedule and
+/// the AN3 consumers apply without a restart. Turning the power
+/// action to `none` cancels an armed countdown; turning
+/// pause-while-playing off resumes auto-paused jobs.
+pub fn pump_update_settings(
+    box_id: u64,
+    settings: bluestar.storage.SettingsRecord,
+) -> bool {
+    if box_id == 0 {
+        return false
+    }
+    match std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+        box.host = PumpHost.with_settings(box.host.clone(), settings)
+        if box.host.post_download_power_action == "none"
+            && box.power_action is .Some(_) {
+            box.power_action = .None
+            box.power_deadline_unix = 0
+            box.power_seconds_left = 0
+            box.completed_since_power_arm = 0
+        }
+        if !box.host.pause_downloads_while_playing {
+            let _ = requeue_auto_paused(mut box)
+        }
+        box.seq += 1
+        true
+    }) {
+        .Some(value) => value
+        .None => false
+    }
+}
+
+/// Cancels an armed post-queue power countdown (the Downloads
+/// banner button). True when one was armed.
+pub fn pump_cancel_power_action(box_id: u64) -> bool {
+    if box_id == 0 {
+        return false
+    }
+    match std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+        if box.power_action is .None {
+            return false
+        }
+        box.power_action = .None
+        box.power_deadline_unix = 0
+        box.power_seconds_left = 0
+        box.completed_since_power_arm = 0
+        box.seq += 1
+        true
+    }) {
+        .Some(value) => value
+        .None => false
+    }
+}
+
+/// Arms the post-queue power action when the queue just drained:
+/// at least one completion since the last arm/cancel, no job
+/// queued/downloading/paused, action not `none`, and a real
+/// platform command exists (otherwise `power_error` says so).
+/// Caller holds the box; `now_unix` is the executor clock.
+priv fn maybe_arm_power_action(mut box: PumpBox, now_unix: i64) {
+    if box.power_action is .Some(_)
+        || box.completed_since_power_arm == 0 {
+        return
+    }
+    for job in box.jobs {
+        if job.status is .Queued || job.status is .Downloading
+            || job.status is .Paused {
+            return
+        }
+    }
+    let action = box.host.post_download_power_action.clone()
+    box.completed_since_power_arm = 0
+    if action == "none" {
+        return
+    }
+    match power_action_command(action, box.host.platform) {
+        .Some(_) => {
+            box.power_action = .Some(action.clone())
+            box.power_deadline_unix = now_unix + 60
+            box.power_seconds_left = 60
+            box.power_error = .None
+            box.seq += 1
+        }
+        .None => {
+            box.power_error = .Some(
+                "Post-download power action '${action}' is not supported on this platform (${box.host.platform}); nothing was run.")
+            box.seq += 1
+        }
+    }
+}
+
+/// Executor-side arm check, called after every job run (and on
+/// idle ticks, so a queue drained by a mailbox cancel still
+/// arms): see `maybe_arm_power_action`.
+pub fn pump_arm_power_if_drained(box_id: u64, now_unix: i64) {
+    if box_id == 0 {
+        return
+    }
+    let _ = std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+        maybe_arm_power_action(mut box, now_unix)
+        true
+    })
+}
+
+/// Executor tick for the armed countdown, with the command
+/// runner injected (the test seam): `none` (nothing armed),
+/// `waiting` (countdown running; the snapshot seq moves once a
+/// second so the banner counts down), `executed`, or `failed`
+/// (error kept in the snapshot). The pending action is cleared
+/// before running so it can never fire twice.
+pub fn pump_power_tick_with(
+    box_id: u64,
+    now_unix: i64,
+    execute: (PowerCommand) -> Option<str>,
+) -> str {
+    if box_id == 0 {
+        return "none"
+    }
+    let pending: Option<(str, i64, PumpHost)> =
+        match std.hot.try_with_box_mut<PumpBox, Option<(str, i64, PumpHost)>>(
+            box_id,
+            { mut box =>
+                match box.power_action.clone() {
+                    .Some(action) => .Some((
+                        action, box.power_deadline_unix,
+                        box.host.clone()))
+                    .None => .None
+                }
+            },
+        ) {
+            .Some(value) => value
+            .None => .None
+        }
+    let (action, deadline, host) = match pending {
+        .Some(value) => value
+        .None => return "none"
+    }
+    if now_unix < deadline {
+        // Move the seq so pollers re-render the countdown; the
+        // executor loop ticks about once a second while armed
+        // (`pump_has_work` stays true).
+        let left = (deadline - now_unix).to_u64()
+        let _ = std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+            if box.power_seconds_left != left {
+                box.power_seconds_left = left
+                box.seq += 1
+            }
+            true
+        })
+        return "waiting"
+    }
+    let _ = std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+        box.power_action = .None
+        box.power_deadline_unix = 0
+        box.power_seconds_left = 0
+        box.seq += 1
+        true
+    })
+    let command = match power_action_command(action, host.platform) {
+        .Some(value) => value
+        .None => {
+            let _ = std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+                box.power_error = .Some(
+                    "Post-download power action '${action}' is not supported on this platform (${host.platform}); nothing was run.")
+                box.seq += 1
+                true
+            })
+            return "failed"
+        }
+    }
+    match execute(command) {
+        .None => "executed"
+        .Some(error) => {
+            let _ = std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+                box.power_error = .Some(
+                    "Post-download power action '${action}' failed: ${error}")
+                box.seq += 1
+                true
+            })
+            "failed"
+        }
+    }
+}
+
+/// `deleteDepotsAfterInstall` cleanup for one completed job:
+/// the direct-download staging residue (`<install>/.bluestar_dl`,
+/// normally already removed by the runner) and the recorded
+/// source archive when it is a `.zip`/`.7z`/`.rar` file other
+/// than the install directory itself. Returns the removed
+/// paths and the first failure; a missing path is not a
+/// failure. Depot-engine downloads install in place and leave
+/// no raw depot staging this build knows of, so nothing else
+/// is invented here.
+pub fn cleanup_after_install(
+    host: PumpHost,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> (Vec<str>, Option<str>) needs { std.sys.Fs } {
+    let deleted: Vec<str> = []
+    let failure: Option<str> = .None
+    let install = instance.install_path.trim()
+    if install.len() > 0 {
+        let staging =
+            "${install}${host.separator}.bluestar_dl"
+        if match (try std.sys.Fs.exists(staging)) {
+            .Ok(value) => value
+            .Err(_) => false
+        } {
+            match (try std.sys.Fs.remove_tree(staging)) {
+                .Ok(_) => deleted.push(staging.clone())
+                .Err(error) => {
+                    if failure is .None {
+                        failure = .Some(
+                            "Could not delete staging '${staging}': ${error}")
+                    }
+                }
+            }
+        }
+    }
+    if instance.source_archive_path is .Some(archive) {
+        let path = archive.trim()
+        let lower = std.text.ascii_lower_str(path)
+        let is_archive = lower.ends_with(".zip")
+            || lower.ends_with(".7z") || lower.ends_with(".rar")
+        if is_archive && path.len() > 0 && path != install
+            && match (try std.sys.Fs.exists(path)) {
+                .Ok(value) => value
+                .Err(_) => false
+            } {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => deleted.push(path.clone())
+                .Err(error) => {
+                    if failure is .None {
+                        failure = .Some(
+                            "Could not delete source archive '${path}': ${error}")
+                    }
+                }
+            }
+        }
+    }
+    (deleted, failure)
+}
+
 priv fn snapshot_job(job: JobState) -> JobSnapshot {
     let count = segment_count(job.request)
     let direct = is_direct(job.request)
@@ -964,6 +1400,9 @@ priv fn snapshot_job(job: JobState) -> JobSnapshot {
         executable_path: job.executable_path.clone(),
         installed_files: job.installed_files.clone(),
         finished_seq: job.finished_seq,
+        auto_paused: job.auto_paused,
+        cleanup_deleted: job.cleanup_deleted.clone(),
+        cleanup_error: job.cleanup_error.clone(),
     }
 }
 
@@ -985,6 +1424,10 @@ pub fn pump_snapshot(box_id: u64) -> PumpSnapshot {
             jobs: jobs,
             history: box.history.clone(),
             history_error: box.history_error.clone(),
+            playing: box.playing,
+            power_action: box.power_action.clone(),
+            power_seconds_left: box.power_seconds_left,
+            power_error: box.power_error.clone(),
         }
     }) {
         .Some(value) => value
@@ -1013,10 +1456,12 @@ pub fn pump_has_work(box_id: u64) -> bool {
         return false
     }
     match std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
-        if box.history_dirty || box.running_id is .Some(_) {
+        if box.history_dirty || box.running_id is .Some(_)
+            || box.power_action is .Some(_) {
             return true
         }
-        if box.held {
+        if box.held
+            || (box.playing && box.host.pause_downloads_while_playing) {
             return false
         }
         for job in box.jobs {
@@ -1107,6 +1552,16 @@ pub fn pump_report_progress(
                             card.status_message.clone()
                     }
                     box.seq += 1
+                    if box.jobs[index].control is .Continue
+                        && box.playing
+                        && box.host.pause_downloads_while_playing {
+                        // Auto-pause (not the user): the job
+                        // resumes by itself when the game stops.
+                        box.jobs[index].auto_paused = true
+                        box.jobs[index].status_message =
+                            "Paused while a game is playing..."
+                        return bluestar.downloads.runner.Control.Pause
+                    }
                     box.jobs[index].control
                 }
             }
@@ -1253,7 +1708,9 @@ priv struct Claimed {
 /// segment is already executing on another executor call.
 priv fn claim_next(box_id: u64) -> Option<Claimed> {
     match std.hot.try_with_box_mut<PumpBox, Option<Claimed>>(box_id, { mut box =>
-        if box.running_id is .Some(_) || box.held {
+        if box.running_id is .Some(_) || box.held
+            || (box.playing
+                && box.host.pause_downloads_while_playing) {
             return .None
         }
         for i in 0..box.jobs.len() {
@@ -1333,6 +1790,21 @@ priv fn settle_segment(
             for file in outcome.installed_files {
                 box.jobs[index].installed_files.push(file.clone())
             }
+            if control is .Continue && box.playing
+                && box.host.pause_downloads_while_playing {
+                // Game started between depots: auto-pause here
+                // instead of starting the next depot.
+                box.jobs[index].auto_paused = true
+                box.jobs[index].status = .Paused
+                box.jobs[index].phase = "Paused"
+                box.jobs[index].status_message =
+                    "Paused while a game is playing..."
+                box.jobs[index].instance_status_code =
+                    resting_status_code(box.jobs[index].request.kind)
+                box.running_id = .None
+                box.seq += 1
+                return true
+            }
             if control is .Pause || control is .Cancel {
                 // The command landed after the depot finished:
                 // honour it between segments instead of starting
@@ -1409,16 +1881,23 @@ priv fn settle_segment(
                 } else {
                     "—"
                 }
+                box.completed_since_power_arm += 1
                 record_history(mut box, box.jobs[index], .Completed,
                     "Downloaded successfully (${size})", timestamp)
             }
             .Paused => {
-                // User pause or schedule window: no history, the
-                // cursor stands for resume.
+                // User pause, schedule window or auto-pause
+                // while playing: no history, the cursor stands
+                // for resume.
                 box.jobs[index].status = .Paused
                 box.jobs[index].phase = "Paused"
-                box.jobs[index].status_message = outcome.error.clone()
-                    ?? "Paused, click Resume to continue"
+                box.jobs[index].status_message =
+                    if box.jobs[index].auto_paused {
+                        "Paused while a game is playing..."
+                    } else {
+                        outcome.error.clone()
+                            ?? "Paused, click Resume to continue"
+                    }
                 box.jobs[index].instance_status_code =
                     outcome.instance_status_code
             }
@@ -1536,6 +2015,41 @@ pub fn pump_run_once_with(
             break
         }
         cursor += 1
+    }
+    // deleteDepotsAfterInstall: only a completed job cleans up,
+    // and the result lands on its snapshot card.
+    if claimed.host.delete_depots_after_install {
+        let completed = match std.hot.try_with_box_mut<PumpBox, bool>(
+            box_id,
+            { mut box =>
+                match job_index(box, claimed.instance_id) {
+                    .Some(index) =>
+                        box.jobs[index].status is .Completed
+                    .None => false
+                }
+            },
+        ) {
+            .Some(value) => value
+            .None => false
+        }
+        if completed {
+            let (deleted, failure) = cleanup_after_install(
+                claimed.host, request.instance)
+            let _ = std.hot.try_with_box_mut<PumpBox, bool>(
+                box_id,
+                { mut box =>
+                    match job_index(box, claimed.instance_id) {
+                        .Some(index) => {
+                            box.jobs[index].cleanup_deleted = deleted.clone()
+                            box.jobs[index].cleanup_error = failure.clone()
+                            box.seq += 1
+                        }
+                        .None => {}
+                    }
+                    true
+                },
+            )
+        }
     }
     flush_history(box_id, timestamp)
     1
@@ -1782,8 +2296,38 @@ pub fn pump_run_once(box_id: u64) -> u64 needs {
 } {
     let now_unix = std.sys.Clock.wall().ns / 1000000000
     let timestamp = bluestar.storage.timestamp_from_unix_utc(now_unix)
-    pump_run_once_with(box_id, timestamp, local_minute_of_day(),
+    let ran = pump_run_once_with(box_id, timestamp, local_minute_of_day(),
         { request => run_segment_real(request) })
+    // Post-queue power action: arm when the queue drained after
+    // a completion, then tick the cancellable countdown. The
+    // command runs argv-only; a spawn/exit failure surfaces in
+    // the snapshot instead of pretending the machine slept.
+    pump_arm_power_if_drained(box_id, now_unix)
+    let _ = pump_power_tick_with(box_id, now_unix, { command =>
+        let spec = std.sys.Command {
+            program: command.program.clone(),
+            args: command.args.clone(),
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 30000000000,
+        }
+        match (try std.sys.Process.run_status(spec)) {
+            .Ok(output) => match output.status {
+                .Code { code } => if code == 0 {
+                    .None
+                } else {
+                    .Some("${command.program} exited with code ${code} (${command.note})")
+                }
+                _ => .Some(
+                    "${command.program} did not exit cleanly (${command.note})")
+            }
+            .Err(error) => .Some(
+                "could not run ${command.program}: ${error} (${command.note})")
+        }
+    })
+    ran
 }
 
 priv fn test_host() -> PumpHost {
@@ -2328,5 +2872,202 @@ test "pump preflight failures are honest: no engine, pin, no depots" {
         assert empty_done.jobs[0].status == .Failed
         assert (empty_done.jobs[0].error ?? "")
             .contains("no depots resolved")
+    }
+}
+
+test "pump pause while playing holds, auto-pauses and resumes" {
+    provide { std.sys.MemFs } {
+        let host = test_host()
+        host.pause_downloads_while_playing = true
+        let box_id = pump_box_new(host)
+        assert pump_enqueue(box_id, request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeeb",
+                "Held", [11, 12], 100), [])).ok
+        // Playing: the queued job never starts.
+        assert pump_set_playing(box_id, true) == 0
+        assert !pump_has_work(box_id)
+        assert pump_run_once_with(box_id, "2027-01-01T00:00:00Z", 720,
+            { request => completed_segment(100, 100, request.is_last) }) == 0
+        assert pump_snapshot(box_id).jobs[0].status == .Queued
+        assert pump_snapshot(box_id).playing
+        // Game stops: the job runs; mid-flight the game starts
+        // again and the progress report auto-pauses it.
+        assert pump_set_playing(box_id, false) == 0
+        let ran = pump_run_once_with(box_id, "2027-01-01T00:01:00Z", 721,
+            { request =>
+                assert pump_set_playing(request.box_id, true) == 0
+                let control = pump_report_progress(
+                    request.box_id, request.instance.id,
+                    test_card(request.instance.id, 40, 100, 400))
+                assert control == .Pause
+                SegmentOutcome {
+                    status: .Paused,
+                    downloaded_bytes: 40,
+                    total_bytes: 100,
+                    instance_status_code: 0,
+                }
+            })
+        assert ran == 1
+        let paused = pump_snapshot(box_id)
+        assert paused.jobs[0].status == .Paused
+        assert paused.jobs[0].auto_paused
+        assert paused.jobs[0].status_message
+            == "Paused while a game is playing..."
+        assert paused.history.len() == 0
+        // Game stops again: only the auto-pause resumes, to the end.
+        assert pump_set_playing(box_id, false) == 1
+        assert pump_snapshot(box_id).jobs[0].status == .Queued
+        assert pump_run_once_with(box_id, "2027-01-01T00:02:00Z", 722,
+            { request => completed_segment(100, 100, request.is_last) }) == 1
+        assert pump_snapshot(box_id).jobs[0].status == .Completed
+        // Setting off: playing does not hold the queue.
+        let off_host = test_host()
+        let off_box = pump_box_new(off_host)
+        assert pump_enqueue(off_box, request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeec",
+                "Free", [11], 100), [])).ok
+        assert pump_set_playing(off_box, true) == 0
+        assert pump_has_work(off_box)
+    }
+}
+
+test "pump delete depots after install cleans staging and archive" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/.bluestar_dl")?
+        std.sys.write_text("/games/fixture/.bluestar_dl/game.zip.part", "x")?
+        std.sys.Fs.make_dir_all("/archives")?
+        std.sys.write_text("/archives/game.zip", "zip")?
+        std.sys.write_text("/archives/keep.txt", "keep")?
+        let host = test_host()
+        host.delete_depots_after_install = true
+        let record = test_record(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeed", "Clean", [11], 100)
+        record.source_archive_path = .Some("/archives/game.zip")
+        let box_id = pump_box_new(host)
+        assert pump_enqueue(box_id, request_for_record(record, [])).ok
+        assert pump_run_once_with(box_id, "2027-01-01T00:00:00Z", 720,
+            { request => completed_segment(100, 100, request.is_last) }) == 1
+        let done = pump_snapshot(box_id)
+        assert done.jobs[0].status == .Completed
+        assert done.jobs[0].cleanup_deleted.len() == 2
+        assert done.jobs[0].cleanup_error is .None
+        assert !(std.sys.Fs.exists("/games/fixture/.bluestar_dl")?)
+        assert !(std.sys.Fs.exists("/archives/game.zip")?)
+        assert std.sys.Fs.exists("/archives/keep.txt")?
+        // Setting off: nothing is deleted.
+        std.sys.write_text("/archives/game2.zip", "zip")?
+        let record2 = test_record(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Keep", [11], 100)
+        record2.source_archive_path = .Some("/archives/game2.zip")
+        let keep_box = pump_box_new(test_host())
+        assert pump_enqueue(keep_box, request_for_record(record2, [])).ok
+        assert pump_run_once_with(keep_box, "2027-01-01T00:00:00Z", 720,
+            { request => completed_segment(100, 100, request.is_last) }) == 1
+        assert pump_snapshot(keep_box).jobs[0].cleanup_deleted.len() == 0
+        assert std.sys.Fs.exists("/archives/game2.zip")?
+        // A non-archive source path is never deleted.
+        record2.source_archive_path = .Some("/archives/keep.txt")
+        let (deleted, failure) = cleanup_after_install(test_host(), record2)
+        assert deleted.len() == 0 && failure is .None
+    }
+}
+
+test "pump post-download power action arms, counts down, cancels" {
+    provide { std.sys.MemFs } {
+        assert normalize_power_action(.Some(" Sleep ")) == "sleep"
+        assert normalize_power_action(.Some("bogus")) == "none"
+        assert normalize_power_action(.None) == "none"
+        assert power_action_command("shutdown", "windows")
+            is .Some(cmd) && cmd.program == "shutdown.exe"
+        assert power_action_command("sleep", "linux")
+            is .Some(cmd) && cmd.args == ["suspend"]
+        assert power_action_command("sleep", "plan9") is .None
+        assert power_action_command("none", "linux") is .None
+
+        let host = test_host()
+        host.post_download_power_action = "sleep"
+        host.platform = "linux"
+        let box_id = pump_box_new(host)
+        // No completion yet: draining arms nothing.
+        pump_arm_power_if_drained(box_id, 1000)
+        assert pump_snapshot(box_id).power_action is .None
+        assert pump_enqueue(box_id, request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeef",
+                "Power", [11], 100), [])).ok
+        assert pump_run_once_with(box_id, "2027-01-01T00:00:00Z", 720,
+            { request => completed_segment(100, 100, request.is_last) }) == 1
+        pump_arm_power_if_drained(box_id, 1000)
+        let armed = pump_snapshot(box_id)
+        assert armed.power_action == .Some("sleep")
+        assert armed.power_seconds_left == 60
+        assert pump_has_work(box_id)
+        // Countdown ticks without executing early.
+        assert pump_power_tick_with(box_id, 1030,
+            { _command => .Some("must not run") }) == "waiting"
+        assert pump_snapshot(box_id).power_seconds_left == 30
+        // Cancel wins over the deadline.
+        assert pump_cancel_power_action(box_id)
+        assert pump_power_tick_with(box_id, 2000,
+            { _command => .Some("must not run") }) == "none"
+        // Re-arm needs a new completion; then the deadline runs
+        // the platform command exactly once.
+        pump_arm_power_if_drained(box_id, 2000)
+        assert pump_snapshot(box_id).power_action is .None
+        assert pump_enqueue(box_id, request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeef",
+                "Power", [11], 100), [])).ok
+        assert pump_run_once_with(box_id, "2027-01-01T00:05:00Z", 725,
+            { request => completed_segment(100, 100, request.is_last) }) == 1
+        pump_arm_power_if_drained(box_id, 2000)
+        assert pump_snapshot(box_id).power_action == .Some("sleep")
+        let executed = pump_power_tick_with(box_id, 2060,
+            { command =>
+                assert command.program == "systemctl"
+                assert command.args == ["suspend"]
+                .None
+            })
+        assert executed == "executed"
+        assert pump_snapshot(box_id).power_action is .None
+        assert pump_power_tick_with(box_id, 3000,
+            { _command => .Some("must not run") }) == "none"
+        // Unsupported platform: declared, never faked.
+        let odd_host = test_host()
+        odd_host.post_download_power_action = "shutdown"
+        odd_host.platform = "plan9"
+        let odd_box = pump_box_new(odd_host)
+        assert pump_enqueue(odd_box, request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeef0",
+                "Odd", [11], 100), [])).ok
+        assert pump_run_once_with(odd_box, "2027-01-01T00:00:00Z", 720,
+            { request => completed_segment(100, 100, request.is_last) }) == 1
+        pump_arm_power_if_drained(odd_box, 1000)
+        let odd = pump_snapshot(odd_box)
+        assert odd.power_action is .None
+        assert (odd.power_error ?? "").contains("not supported")
+    }
+}
+
+test "pump settings update live: power none cancels, pause off resumes" {
+    provide { std.sys.MemFs } {
+        let settings = bluestar.storage.default_settings()
+        settings.pause_downloads_while_playing = true
+        settings.post_download_power_action = .Some("shutdown")
+        let host = PumpHost.with_settings(test_host(), settings)
+        assert host.pause_downloads_while_playing
+        assert host.post_download_power_action == "shutdown"
+        assert host.platform.len() > 0
+        host.platform = "linux"
+        let box_id = pump_box_new(host)
+        assert pump_enqueue(box_id, request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeef1",
+                "Live", [11], 100), [])).ok
+        assert pump_run_once_with(box_id, "2027-01-01T00:00:00Z", 720,
+            { request => completed_segment(100, 100, request.is_last) }) == 1
+        pump_arm_power_if_drained(box_id, 1000)
+        assert pump_snapshot(box_id).power_action == .Some("shutdown")
+        let off = bluestar.storage.default_settings()
+        off.post_download_power_action = .Some("none")
+        assert pump_update_settings(box_id, off)
+        assert pump_snapshot(box_id).power_action is .None
     }
 }

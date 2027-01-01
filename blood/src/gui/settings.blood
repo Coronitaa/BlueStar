@@ -167,6 +167,8 @@ pub enum Control {
     DepotBoxKey
     CacheCleanup
     BluActivation
+    DebugReport
+    DebugLogFolder
 }
 
 pub fn Control.id(control: Control) -> str {
@@ -209,6 +211,8 @@ pub fn Control.id(control: Control) -> str {
         .DepotBoxKey => "depotbox_api_key"
         .CacheCleanup => "cache_cleanup"
         .BluActivation => "blu_activation"
+        .DebugReport => "debug_report"
+        .DebugLogFolder => "debug_log_folder"
     }
 }
 
@@ -253,6 +257,8 @@ pub fn controls(section: Section) -> Vec<Control> {
         .Advanced => [
             .AdvancedBuildOptions,
             .DebugSystem,
+            .DebugReport,
+            .DebugLogFolder,
             .BigPicture,
             .HideForceDlcWarning,
             .ApiKeys,
@@ -610,6 +616,8 @@ pub fn control_msg(control: Control, reverse: bool) -> Msg {
         .SteamKey => .EditPersonalKey { provider: "steam" }
         .DepotBoxKey => .EditPersonalKey { provider: "depotbox" }
         .CacheCleanup => .HostAction { action: "clear_cache" }
+        .DebugReport => .HostAction { action: "debug_report" }
+        .DebugLogFolder => .HostAction { action: "debug_log_folder" }
         .BluActivation => .HostAction { action: "blu_activation" }
         _ => .Back
     }
@@ -689,6 +697,11 @@ pub fn control_label(s: State, control: Control) -> str {
             "Clave API de DepotBox (personal)",
         )
         .CacheCleanup => t(s, "String_CacheCleanupTitle")
+        .DebugReport => t_or(
+            s, "String_GenerateDiagnosticReportBtn",
+            "Generate Diagnostic Report")
+        .DebugLogFolder => t_or(
+            s, "String_OpenLogFolderBtn", "Open Logs Folder")
         .BluActivation => t_or(s, "String_BluTitle", "BLU")
     }
 }
@@ -1028,6 +1041,8 @@ pub fn control_value(s: State, control: Control) -> str {
             s.depotbox_key_source,
         )
         .CacheCleanup => fb(s, "Host action", "Acción del anfitrión")
+        .DebugReport | .DebugLogFolder => bool_label(
+            s, s.settings.enable_debug_system)
         .BluActivation => blu_status_label(s)
         _ => ""
     }

@@ -1821,7 +1821,7 @@ priv fn finalize_fields(
 /// `installedFixLayers` en el formato que lee el parser de
 /// storage (y .NET): objetos camelCase, tags/deployedFiles como
 /// listas de strings.
-priv fn json_fix_layers(
+pub fn json_fix_layers(
     layers: Vec<bluestar.storage.FixLayerRecord>,
 ) -> str {
     let items: Vec<str> = []

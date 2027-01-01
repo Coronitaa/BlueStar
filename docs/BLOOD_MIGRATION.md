@@ -207,19 +207,30 @@ claves ×2, y AJ subió el toolchain a Blood 0.0.29).
    en el REPL.)
 3. **Motor de depots**: auth con cuenta/QR/2FA, Workshop depot,
    branch protegida solo vía FFI, manifest v4/delta.
-4. **Executor SuitePlan inalcanzable**: deploy/switch/uninstall
-   real sigue siendo el reducido sobre archivos; pasos externos
-   Windows (SteamStub/IL/firewall/EOS/EAC/XStore/Scream) sin
-   ejecutar. El #7 de arriba se reabre como «módulos con caller,
-   funciones sueltas sin superficie»: `execute_suite_plan`,
-   `run_session`, `validate_api_key`, `uninstall_fix_layer`,
-   `pump_clear_completed/history`, artwork grid de Steam, entre
-   otras escritas y sin botón/comando que las llame.
-5. **Settings sin consumidor**: `pauseDownloadsWhilePlaying`,
-   `postDownloadPowerAction`, `deleteDepotsAfterInstall`,
-   `checkSystemRequirementsOnStartup`, `enableCommunityTelemetry`,
-   `enableDebugSystem`, `enableRequirementsComparison` existen en
-   storage + pantalla pero ningún servicio los lee.
+4. **Executor SuitePlan y huérfanas** (cerrado en vía AN,
+   entrada 53): el executor es alcanzable por CLI
+   `refix suite-deploy`/`suite-uninstall` con journal AK e
+   install manifest registrado (externos Windows siguen
+   declarativos: fatales bloquean, warning quedan
+   `pendingExternal`, nada se ejecuta ni se reclama; manifest
+   self-pinned, no del publisher; host GUI sigue con el deploy
+   reducido). Superficie para `validate_api_key`,
+   `uninstall_fix_layer`, `pump_clear_completed/history` (+
+   resume-all), artwork grid local y demás nombradas;
+   `run_session` dado de baja como duplicado del supervisor
+   (rescatado `wineserver -k`). Quedan huérfanas menores sin
+   superficie (constructores de diálogos sin flujo, helpers
+   puros testeados, queue de `host_mods`, ratings) y la
+   descarga de artwork desde CDN Steam sin portar.
+5. **Settings sin consumidor** (cerrado en vía AN, entrada
+   53): los 7 settings tienen consumidor real (pump pausa al
+   jugar/power action con cuenta regresiva cancelable/cleanup
+   de depots, startup check de requisitos, telemetría opt-in,
+   debug system con log y reporte, comparación de hardware en
+   Detail). Brechas declaradas: endpoint de telemetría
+   supuesto sobre el worker de ratings, hardware solo RAM en
+   Linux (resto desconocido, nunca inventado), power sin
+   verificar en Windows real.
 6. **CLI sin paridad total de instalación con la GUI**:
    `downloads start` no corre post-pasos del plan ni orquesta
    manifest providers (solo el pump GUI), `instances create` no
@@ -1645,3 +1656,43 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     settings sin consumidor, GUI del kit `ui`), pendientes
     de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+
+53. Vía AN huérfanos (2027-01-01, sobre `ac8501d`): fan-out
+    en 3 frentes. AN1 executor alcanzable: CLI
+    `refix suite-deploy <ref> --option <id>` (deploy o switch
+    si hay manifest registrado) y `refix suite-uninstall`,
+    vía `execute_suite_plan_for_instance` con journal AK bajo
+    el profile root e install manifest persistido para
+    switch/uninstall futuros; manifest self-pinned hasheando
+    el árbol provisionado (sin manifest del publisher, se
+    declara), mods shipped solo con BLU, legacy sin manifest
+    rechazado `suite_manifest_missing`, externos Windows
+    declarativos honestos. AN2 huérfanas: botones bulk en
+    Downloads (resume-all/clear-completed/clear-history con
+    host real), `uninstall_fix_layer` en Detail + CLI
+    `fixes list|uninstall`, `mods validate-key` con gate BLU,
+    deploy de artwork local a Steam grid en
+    `shortcuts add --steam` (descarga CDN sigue sin portar),
+    `mods update`, `modpack import --dry-run` real,
+    `downloads clear-history`; baja de `run_session` y su
+    cluster (−1.327 líneas, duplicado del supervisor)
+    rescatando `stop_compat_wineserver` en los kill paths
+    GUI/CLI. AN3 settings: los 7 sin consumidor cableados
+    (pause-while-playing con auto-pausa/reanuda solo
+    auto-pausados, power action 60 s cancelable argv-only por
+    plataforma con `power_error` honesto, cleanup de
+    `.bluestar_dl`/archivo fuente, startup check solo
+    detección, telemetría opt-in ≥180 s a endpoint supuesto
+    declarado, debug log acotado + reporte diagnóstico sin
+    secretos, card de hardware en Detail con desconocidos
+    declarados). Comandos CLI 75 → 82. Evidencia con
+    toolchain 0.0.29 sobre el árbol integrado:
+    `blood check` ok, suite completa 716/716 (primera corrida
+    OOM por vías hermanas en paralelo, re-corrida verde),
+    `blood lint` exit 0 con 573 advices y 0 warnings (3
+    `unused_closure_param` de AN3 cerrados), IR linux-arm64
+    y windows-x64 de 277 shards cada uno.
+    Brechas: manifest self-pinned, externos Windows sin
+    ejecutar, GUI con deploy reducido, huérfanas menores
+    restantes, telemetría/hardware/power sin verificar en
+    vivo, prueba Windows/arm64 real pendiente.

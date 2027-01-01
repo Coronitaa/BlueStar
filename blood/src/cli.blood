@@ -266,6 +266,7 @@ pub fn usage_lines() -> Vec<str> {
         "  downloads start <ref> [--depots <id,id>] [--wait] [--progress] [--dry-run]",
         "  downloads pause|resume|retry|cancel <ref> [--dry-run]",
         "  downloads clear-completed [--dry-run]",
+        "  downloads clear-history [--dry-run]    clear persisted download history",
         "",
         "Catalog (local catalog.db + online Steam metadata/tags/events):",
         "  catalog search <query...> [--limit <n>] | catalog show <appId>",
@@ -281,9 +282,14 @@ pub fn usage_lines() -> Vec<str> {
         "  refix profiles <ref> | refix profile-create --name <name>",
         "  refix profile-activate|profile-import <ref> <profileId> [--dry-run]",
         "  refix profile-progress <ref> <profileId> [--spanish]",
+        "  refix suite-deploy <ref> --option <id> [--dry-run]",
+        "  refix suite-uninstall <ref> --yes [--dry-run]",
         "",
         "Mods / workshop / engine / dlc:",
         "  mods list <ref> | mods install <ref> <file> [--dry-run] [--allow-low-confidence]",
+        "  mods update <ref> <file> [--dry-run]   update an installed local mod (BLU)",
+        "  mods validate-key --provider curseforge|nexus|steam  (BLU)",
+        "  fixes list <ref> | fixes uninstall <ref> <layerId> --yes [--dry-run]",
         "  mods uninstall <ref> <modId> --yes [--dry-run] | mods toggle <ref> <modId> --on|--off",
         "  workshop info <publishedFileId> | workshop support <appId>",
         "  engine detect <ref> | dlc list|status|install|uninstall <ref> | prerequisites check [<ref>]",
@@ -316,8 +322,10 @@ pub fn usage_lines() -> Vec<str> {
 
 /// Every grouped command of the current CLI plus the local
 /// surfaces Blood adds (`catalog show`, `catalog explore`,
-/// `settings get`, `mods loader-status`, `mods loader-toggle`):
-/// 75 known commands.
+/// `settings get`, `mods loader-status`, `mods loader-toggle`,
+/// `refix suite-deploy`, `refix suite-uninstall`): 82 known commands
+/// (AN1 added the suite pair; AN2 downloads clear-history,
+/// mods update/validate-key and fixes list/uninstall).
 /// Meta commands (help, version, doctor) are handled separately.
 pub fn known_commands() -> Vec<str> {
     [
@@ -326,6 +334,7 @@ pub fn known_commands() -> Vec<str> {
         "instances kill",
         "downloads list", "downloads history", "downloads start", "downloads pause",
         "downloads resume", "downloads retry", "downloads cancel", "downloads clear-completed",
+        "downloads clear-history",
         "depots list",
         "catalog search", "catalog suggest", "catalog metadata", "catalog dlc",
         "catalog events", "catalog tags", "catalog show", "catalog explore",
@@ -333,8 +342,10 @@ pub fn known_commands() -> Vec<str> {
         "refix show", "refix check-update", "refix releases", "refix update-outdated",
         "refix profiles", "refix profile-create", "refix profile-activate",
         "refix profile-import", "refix profile-progress",
+        "refix suite-deploy", "refix suite-uninstall",
         "dlc list", "dlc status", "dlc install", "dlc uninstall",
         "mods list", "mods install", "mods uninstall", "mods toggle",
+        "mods update", "mods validate-key", "fixes list", "fixes uninstall",
         "mods search", "mods communities", "mods install-online",
         "mods manual", "mods loader-releases",
         "mods loader-install", "mods loader-uninstall",
@@ -1751,12 +1762,22 @@ priv fn downloads_clear_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
+    whole_history: bool,
 ) -> Outcome needs { std.sys.Fs } {
-    let command = "downloads clear-completed"
+    let command = if whole_history {
+        "downloads clear-history"
+    } else {
+        "downloads clear-completed"
+    }
     let options = parse_options(tail)
     let dry_run = has_flag(options, "dry-run")
+    let kept = if whole_history {
+        []
+    } else {
+        bluestar.downloads.history.without_completed(context.download_history)
+    }
+    let cleared = context.download_history.len() - kept.len()
     if !dry_run && context.download_history_path is .Some(path) {
-        let kept = bluestar.downloads.history.without_completed(context.download_history)
         match (try bluestar.downloads.history.save_history(path, kept)) {
             .Ok(_) => {}
             .Err(error) => return failure(json, command, "error", error.message, "null")
@@ -1765,8 +1786,12 @@ priv fn downloads_clear_outcome(
     success(
         json,
         command,
-        "{\"dryRun\":${dry_run},\"cleared\":0}",
-        "Cleared 0 completed download(s).",
+        "{\"dryRun\":${dry_run},\"cleared\":${cleared}}",
+        if whole_history {
+            "Cleared ${cleared} download history entr${if cleared == 1 { "y" } else { "ies" }}."
+        } else {
+            "Cleared 0 completed download(s)."
+        },
     )
 }
 
@@ -4150,6 +4175,7 @@ priv fn shortcuts_add_outcome(
     let message = ""
     let shortcut_app_id: u64 = 0
     let via_bluestar = false
+    let artwork_files: u64 = 0
     for destination in destinations {
         if destination is .Steam {
             let name = bluestar.services.shortcuts.clean_steam_name(instance.name)
@@ -4188,7 +4214,30 @@ priv fn shortcuts_add_outcome(
                         paths.push(profile.vdf_path.clone())
                     }
                 }
-                message = "Steam shortcut added to ${result.updated_profiles} user profile(s) (artwork download/deploy is not ported yet; restart Steam if the shortcut does not appear)."
+                // AN2: deploy already-local artwork (custom
+                // grid/banner/icon) into each profile's grid
+                // folder. Downloading artwork from Steam's CDN
+                // is still not ported; missing slots are skipped.
+                let artwork = bluestar.services.shortcuts
+                    .deploy_artwork_to_steam_grid(
+                        context.steam_root,
+                        shortcut_app_id,
+                        [
+                            (.Header, instance.custom_grid_banner_path.clone()),
+                            (.Hero, instance.custom_banner_path.clone()),
+                            (.Icon, instance.custom_icon_path.clone()),
+                        ],
+                        false,
+                    )
+                artwork_files = artwork.deployed_files.len()
+                for path in artwork.deployed_files {
+                    paths.push(path.clone())
+                }
+                message = if artwork_files > 0 {
+                    "Steam shortcut added to ${result.updated_profiles} user profile(s) with ${artwork_files} artwork file(s) deployed to the Steam grid; restart Steam if the shortcut does not appear."
+                } else {
+                    "Steam shortcut added to ${result.updated_profiles} user profile(s) (no local artwork to deploy; artwork download is not ported yet; restart Steam if the shortcut does not appear)."
+                }
             } else {
                 let code = match result.error {
                     .Some(error) => error.code.clone()
@@ -4231,7 +4280,7 @@ priv fn shortcuts_add_outcome(
     if failure_lines.len() > 0 {
         human = "${human}\n${std.text.join(failure_lines, "\n")}"
     }
-    let data = "{\"created\":true,\"instance\":${instance_summary_json(instance)},\"destinations\":${json_string_array(created)},\"paths\":${json_string_array(paths)},\"failures\":[${std.text.join(failures, ",")}],\"shortcutAppId\":${shortcut_app_id},\"viaBlueStar\":${via_bluestar},\"artworkPorted\":false,\"message\":${json_string(message)}}"
+    let data = "{\"created\":true,\"instance\":${instance_summary_json(instance)},\"destinations\":${json_string_array(created)},\"paths\":${json_string_array(paths)},\"failures\":[${std.text.join(failures, ",")}],\"shortcutAppId\":${shortcut_app_id},\"viaBlueStar\":${via_bluestar},\"artworkPorted\":true,\"artworkFiles\":${artwork_files},\"message\":${json_string(message)}}"
     success(json, command, data, human)
 }
 
@@ -4439,6 +4488,10 @@ priv fn launch_session_outcome(
             kill_after_ms: 0,
         },
     )
+    if result.killed || result.timed_out {
+        bluestar.services.launcher.stop_compat_wineserver(
+            plan, context.launch_env)
+    }
     if result.error is .Some(message) {
         return failure(
             json,
@@ -6707,6 +6760,256 @@ priv fn refix_profile_progress_outcome(
     )
 }
 
+/// JSON for one executed suite plan: the plan fingerprint, every
+/// step verdict, the declarative external steps still pending, the
+/// journaled paths and both warning layers. Nothing here claims an
+/// external Windows step ran.
+priv fn suite_plan_json(
+    result: bluestar.services.emulator_dlc.SuitePlanOutcome,
+) -> str {
+    let steps: Vec<str> = []
+    for step in result.outcome.steps {
+        steps.push(
+            "{\"id\":${json_string(step.step_id)},\"kind\":${json_string(step.kind)},\"status\":${json_string(step.status)},\"detail\":${json_string(step.detail)}}",
+        )
+    }
+    let journal: Vec<str> = []
+    for entry in result.outcome.journal {
+        journal.push(entry.path.clone())
+    }
+    let warnings = result.warnings.clone()
+    for warning in result.outcome.warnings {
+        if !warnings.contains(warning) {
+            warnings.push(warning.clone())
+        }
+    }
+    "\"operation\":${json_string(result.plan.operation)},\"productId\":${json_string(result.plan.product_id)},\"suiteVersion\":${json_string(result.plan.suite_version)},\"dryRun\":${result.plan.dry_run},\"status\":${json_string(result.outcome.status)},\"planSteps\":${json_string_array(bluestar.services.refix_suite.plan_step_ids(result.plan))},\"steps\":[${std.text.join(steps, ",")}],\"pendingExternal\":${json_string_array(result.outcome.pending_external)},\"journal\":${json_string_array(journal)},\"warnings\":${json_string_array(warnings)},\"error\":${opt_json_string(result.outcome.error)},\"rolledBack\":${result.outcome.rolled_back},\"installManifestPath\":${opt_json_string(result.install_manifest_path)},\"plan\":${json_string(bluestar.services.refix_suite.render_plan(result.plan))}"
+}
+
+priv fn suite_plan_request(
+    context: Context,
+    option: bluestar.core.emulator.EmulatorOption,
+    dry_run: bool,
+) -> bluestar.services.emulator_dlc.SuitePlanRequest
+    needs { std.sys.Fs } {
+    let payload_root: Option<str> = match context.emulator_payload_root {
+        .Some(root) => .Some(root.clone())
+        .None => match app_data_or_none(context) {
+            .Some(app_data) => .Some(
+                bluestar.services.fresh_install.refix_root(
+                    app_data, context.separator,
+                ),
+            )
+            .None => .None
+        }
+    }
+    let suite_version: Option<str> = match app_data_or_none(context) {
+        .Some(app_data) => bluestar.services.fresh_install
+            .installed_refix_version(app_data, context.separator)
+        .None => .None
+    }
+    let profile_root = refix_root_for_context(context)
+    bluestar.services.emulator_dlc.SuitePlanRequest {
+        option: option,
+        payload_root: payload_root,
+        suite_version: suite_version,
+        profile_root: if profile_root.len() > 0 {
+            .Some(profile_root)
+        } else {
+            .None
+        },
+        os: target_os(context),
+        user_name: match context.user_name {
+            .Some(name) => name.clone()
+            .None => "Player"
+        },
+        blu_active: context.blu_membership.is_active(),
+        dry_run: dry_run,
+    }
+}
+
+/// `refix suite-deploy <ref> --option <id> [--dry-run]`: the full
+/// SuitePlan executor over the provisioned suite tree — deploy, or
+/// switch when a previous suite deployment recorded its install
+/// manifest. Filesystem steps run transactionally with the AK
+/// recovery journal under the ReFix profile root; external Windows
+/// steps (SteamStub/IL/firewall/interfaces) stay declarative:
+/// fatal ones block before any mutation, warning ones are reported
+/// `pendingExternal`, none are executed or claimed. Shipped game
+/// mods deploy only with active BLU. A real run provisions the
+/// suite first when the tree is missing, like `emulator deploy`.
+priv fn refix_suite_deploy_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, http.Client } {
+    let command = "refix suite-deploy"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let option_id = match option_value(options, "option") {
+        .Some(value) => value.clone()
+        .None => return failure(
+            json,
+            command,
+            "missing_option",
+            "refix suite-deploy needs --option <id> (see 'emulator options <ref>').",
+            "null",
+        )
+    }
+    let option = match bluestar.core.emulator.EmulatorOption.parse(option_id) {
+        .Some(value) => value
+        .None => return failure(
+            json,
+            command,
+            "invalid_option",
+            "Unknown emulator option '${option_id}'. Valid: refix_valve, refix_goldberg, refix_goldberg_offline.",
+            "null",
+        )
+    }
+    let dry_run = has_flag(options, "dry-run")
+    let request = suite_plan_request(context, option, dry_run)
+    if !dry_run && context.app_data is .Some(app_data) {
+        let root = request.payload_root ?? ""
+        if !fs_is_dir(root) {
+            let ensured = bluestar.services.fresh_install.ensure_refix(
+                app_data, context.separator, context.now_unix)
+            if ensured.ok {
+                request.payload_root = .Some(ensured.root.clone())
+            }
+        }
+    }
+    let result = match (try bluestar.services.emulator_dlc
+        .deploy_suite_plan_for_instance(
+            context.separator, instance, request,
+        )) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json,
+            command,
+            error.code,
+            "Could not suite-deploy '${option.id()}' on ${instance.name}: ${error.message}",
+            "{\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())}}",
+        )
+    }
+    let applied = result.outcome.status == "applied"
+        || result.outcome.status == "applied_with_pending"
+    if !dry_run && !applied {
+        return failure(
+            json,
+            command,
+            result.outcome.status,
+            "Suite ${result.plan.operation} on ${instance.name} did not apply: ${result.outcome.error ?? result.outcome.status}",
+            "{\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())},${suite_plan_json(result)}}",
+        )
+    }
+    let persisted = false
+    if applied {
+        persisted = persist_instance_fields(context, instance, [
+            ("emulatorEnabled", "true"),
+            ("emulatorId", json_string(option.id())),
+            updated_at_field(context),
+        ]).persisted
+    }
+    let pending_note = if result.outcome.pending_external.len() > 0 {
+        " Pending external steps (not executed): ${std.text.join(result.outcome.pending_external, ", ")}."
+    } else {
+        ""
+    }
+    let human = if dry_run {
+        "Dry run: suite ${result.plan.operation} plan for '${option.id()}' on ${instance.name} (${result.plan.steps.len()} steps).${pending_note}"
+    } else {
+        "Suite ${result.plan.operation} applied '${option.id()}' on ${instance.name} (${result.outcome.status}).${pending_note}"
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())},\"deployed\":${applied},\"instancePersisted\":${persisted},${suite_plan_json(result)}}"
+    success(json, command, data, human)
+}
+
+/// `refix suite-uninstall <ref> --yes [--dry-run]`: manifest-driven
+/// uninstall of a previous suite deployment, restoring the recorded
+/// backups and preserving saves/steam_settings/BepInEx. Without a
+/// recorded install manifest it refuses and points at the reduced
+/// `emulator uninstall`; firewall rule removal stays declarative.
+priv fn refix_suite_uninstall_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix suite-uninstall"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let dry_run = has_flag(options, "dry-run")
+    if !dry_run && !has_flag(options, "yes") {
+        return confirmation_failure(
+            json,
+            command,
+            "suite-uninstall the recorded deployment from '${instance.name}'",
+        )
+    }
+    let option = bluestar.core.emulator.EmulatorOption.parse(
+        instance.emulator_id ?? "",
+    ) ?? .Valve
+    let request = suite_plan_request(context, option, dry_run)
+    let result = match (try bluestar.services.emulator_dlc
+        .uninstall_suite_plan_for_instance(
+            context.separator, instance, request,
+        )) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json,
+            command,
+            error.code,
+            "Could not suite-uninstall from ${instance.name}: ${error.message}",
+            "{\"instance\":${instance_summary_json(instance)}}",
+        )
+    }
+    let applied = result.outcome.status == "applied"
+        || result.outcome.status == "applied_with_pending"
+    if !dry_run && !applied {
+        return failure(
+            json,
+            command,
+            result.outcome.status,
+            "Suite uninstall on ${instance.name} did not apply: ${result.outcome.error ?? result.outcome.status}",
+            "{\"instance\":${instance_summary_json(instance)},${suite_plan_json(result)}}",
+        )
+    }
+    let persisted = false
+    if applied {
+        persisted = persist_instance_fields(context, instance, [
+            ("emulatorEnabled", "false"),
+            ("emulatorId", "null"),
+            ("installedEmulatorVersion", "null"),
+            updated_at_field(context),
+        ]).persisted
+    }
+    let pending_note = if result.outcome.pending_external.len() > 0 {
+        " Pending external steps (not executed): ${std.text.join(result.outcome.pending_external, ", ")}."
+    } else {
+        ""
+    }
+    let human = if dry_run {
+        "Dry run: suite uninstall plan for ${instance.name} (${result.plan.steps.len()} steps).${pending_note}"
+    } else {
+        "Suite uninstall applied on ${instance.name} (${result.outcome.status}); saves, steam_settings and BepInEx preserved.${pending_note}"
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"uninstalled\":${applied},\"instancePersisted\":${persisted},${suite_plan_json(result)}}"
+    success(json, command, data, human)
+}
+
 priv fn modpacks_root(
     context: Context,
     instance: bluestar.storage.GameInstanceRecord,
@@ -7026,10 +7329,18 @@ priv fn modpack_archive_outcome(
         }
         let zip_path = options.positional[options.positional.len() - 1].clone()
         if dry_run {
-            let data = "{\"dryRun\":true,\"imported\":false,\"path\":${json_string(zip_path)},\"instance\":${instance_summary_json(instance)}}"
+            // Real preview: parse and validate the ZIP without
+            // importing it (`preview_modpack_zip`, BLU-gated).
+            let pack = match (try bluestar.services.host_archive
+                .preview_modpack_zip(context.blu_membership, zip_path)) {
+                .Ok(value) => value
+                .Err(error) => return failure(
+                    json, command, error.code, error.message, "null")
+            }
+            let data = "{\"dryRun\":true,\"imported\":false,\"path\":${json_string(zip_path)},\"modpack\":${modpack_json(pack, false)},\"instance\":${instance_summary_json(instance)}}"
             return success(
                 json, command, data,
-                "Dry run: would import modpack from ${zip_path}.",
+                "Dry run: would import modpack ${pack.name} from ${zip_path}.",
             )
         }
         let pack = match (try bluestar.services.host_archive.import_modpack_zip(
@@ -7265,6 +7576,276 @@ priv fn depotdownloader_outcome(
     }
 }
 
+/// `mods update <ref> <file> [--dry-run]` (BLU): like install, but
+/// the mod must already be installed (`update_local`).
+priv fn mods_update_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let command = "mods update"
+    let options = parse_options(tail)
+    if options.positional.len() < 2 {
+        return failure(
+            json,
+            command,
+            "missing_argument",
+            "mods update needs <ref> and a mod file.",
+            "null",
+        )
+    }
+    let file = options.positional[options.positional.len() - 1].clone()
+    let resolved = mods_gate_and_resolve(json, command, context, mods_ref_text(options))
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if !fs_exists(file) {
+        return failure(
+            json,
+            command,
+            "file_not_found",
+            "Mod file '${file}' does not exist.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"updated\":false,\"instance\":${instance_summary_json(instance)},\"file\":${json_string(file)}}"
+        return success(
+            json,
+            command,
+            data,
+            "Dry run: would update mod from '${file}' on ${instance.name}.",
+        )
+    }
+    let outcome = match (try bluestar.services.mods.update_local(
+        mods_context(context, instance),
+        bluestar.services.mods.InstallRequest {
+            source_path: file.clone(),
+            mod_name: .None,
+            allow_low_confidence: has_flag(options, "allow-low-confidence"),
+        },
+    )) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let data = "{\"updated\":true,\"instance\":${instance_summary_json(instance)},\"file\":${json_string(file)},\"mod\":{\"id\":${json_string(outcome.record.id)},\"name\":${json_string(outcome.record.name)},\"strategy\":${json_string(outcome.record.strategy)},\"confidence\":${json_string(outcome.confidence)}}}"
+    success(
+        json,
+        command,
+        data,
+        "Updated mod '${outcome.record.name}' on ${instance.name}.",
+    )
+}
+
+/// `mods validate-key --provider curseforge|nexus|steam` (BLU):
+/// validates the configured key (personal override or environment,
+/// resolved by the entry point into the context) against the
+/// provider. The key itself never appears in the output.
+/// Thunderstore/mod.io keys are not carried by the CLI context, so
+/// they are refused instead of answering a fabricated missing key.
+priv fn mods_validate_key_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client } {
+    let command = "mods validate-key"
+    match (try bluestar.services.mods.authorize(
+        context.blu_membership,
+        .Search,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => return blu_required_failure(
+            json, command, context, error.message)
+    }
+    let options = parse_options(tail)
+    let provider_name = std.text.ascii_lower_str(
+        option_value(options, "provider") ?? "")
+    let provider: Option<bluestar.services.mods_online.ApiKeyProvider> =
+        match provider_name {
+            "curseforge" => .Some(.CurseForge)
+            "nexus" | "nexusmods" => .Some(.NexusMods)
+            "steam" => .Some(.Steam)
+            _ => .None
+        }
+    if provider is .None {
+        return failure(
+            json,
+            command,
+            "usage",
+            "mods validate-key needs --provider curseforge|nexus|steam.",
+            "null",
+        )
+    }
+    let chosen = provider ?? .Steam
+    let key = match chosen {
+        .CurseForge => context.curseforge_api_key.clone()
+        .NexusMods => context.nexus_api_key.clone()
+        _ => context.steam_api_key.clone()
+    }
+    let verdict = bluestar.services.mods_online.validate_api_key(
+        chosen,
+        chosen.default_base_url(),
+        key,
+    )
+    let verdict_id = match verdict {
+        .Valid => "valid"
+        .Invalid => "invalid"
+        .RateLimited => "rate_limited"
+        .MissingKey => "missing_key"
+        .NetworkError => "network_error"
+    }
+    let data = "{\"provider\":${json_string(chosen.id())},\"verdict\":${json_string(verdict_id)},\"valid\":${verdict is .Valid}}"
+    success(
+        json,
+        command,
+        data,
+        "${chosen.id()} API key: ${verdict_id}.",
+    )
+}
+
+/// `fixes list <ref>`: installed fix/emulator layers on the record.
+priv fn fixes_list_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome {
+    let command = "fixes list"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(
+        context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for layer in instance.installed_fix_layers {
+        items.push(
+            "{\"layerId\":${json_string(layer.layer_id)},\"fixId\":${opt_json_string(layer.fix_id)},\"sourceType\":${json_string(layer.source_type)},\"displayName\":${json_string(layer.display_name)},\"version\":${opt_json_string(layer.version)},\"installedAt\":${json_string(layer.installed_at)},\"files\":${layer.deployed_files.len()}}",
+        )
+        lines.push(
+            "${layer.layer_id}  ${layer.display_name} ${layer.version.clone() ?? ""} (${layer.deployed_files.len()} file(s))",
+        )
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"count\":${items.len()},\"layers\":[${std.text.join(items, ",")}]}"
+    success(
+        json,
+        command,
+        data,
+        if lines.len() == 0 {
+            "No fix layers installed on ${instance.name}."
+        } else {
+            std.text.join(lines, "\n")
+        },
+    )
+}
+
+/// `fixes uninstall <ref> <layerId> --yes [--dry-run]`: restores
+/// backed-up originals, deletes purely-new files, drops the layer
+/// from the record (`uninstall_fix_layer`).
+priv fn fixes_uninstall_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "fixes uninstall"
+    let options = parse_options(tail)
+    if options.positional.len() < 2 {
+        return failure(
+            json,
+            command,
+            "missing_argument",
+            "fixes uninstall needs <ref> and a layer id (see fixes list).",
+            "null",
+        )
+    }
+    let layer_id = options.positional[options.positional.len() - 1].clone()
+    let resolved = resolve_ref_text(context, mods_ref_text(options))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let layer: Option<bluestar.storage.FixLayerRecord> = .None
+    for candidate in instance.installed_fix_layers {
+        if candidate.layer_id == layer_id {
+            layer = .Some(candidate.clone())
+        }
+    }
+    if layer is .None {
+        return failure(
+            json,
+            command,
+            "not_found",
+            "Fix layer '${layer_id}' is not installed on ${instance.name}. Run fixes list ${instance.id} first.",
+            "null",
+        )
+    }
+    let found = layer ?? bluestar.storage.FixLayerRecord {
+        layer_id: layer_id.clone(),
+        fix_id: .None,
+        source_type: "",
+        display_name: layer_id.clone(),
+        tags: [],
+        deployed_files: [],
+        backup_directory: .None,
+        version: .None,
+        installed_at: "",
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"uninstalled\":false,\"instance\":${instance_summary_json(instance)},\"layerId\":${json_string(layer_id)},\"files\":${found.deployed_files.len()}}"
+        return success(
+            json,
+            command,
+            data,
+            "Dry run: would uninstall fix layer '${found.display_name}' from ${instance.name} (${found.deployed_files.len()} file(s)).",
+        )
+    }
+    if !has_flag(options, "yes") {
+        return confirmation_failure(
+            json,
+            command,
+            "uninstall fix layer '${found.display_name}' from '${instance.name}'",
+        )
+    }
+    let outcome = bluestar.services.game_fixes.uninstall_fix_layer(
+        found,
+        instance.install_path,
+        instance.executable_path,
+        context.separator,
+    )
+    if !outcome.ok {
+        return failure(json, command, outcome.code, outcome.message, "null")
+    }
+    let kept: Vec<bluestar.storage.FixLayerRecord> = []
+    for candidate in instance.installed_fix_layers {
+        if candidate.layer_id != layer_id {
+            kept.push(candidate.clone())
+        }
+    }
+    let persisted = persist_instance_fields(context, instance, [
+        (
+            "installedFixLayers",
+            bluestar.services.install_plan_apply.json_fix_layers(kept),
+        ),
+    ])
+    let data = "{\"uninstalled\":true,\"instance\":${instance_summary_json(instance)},\"layerId\":${json_string(layer_id)},\"actions\":${json_string_array(outcome.actions)},\"instancePersisted\":${persisted.persisted}}"
+    success(
+        json,
+        command,
+        data,
+        if persisted.persisted {
+            outcome.message.clone()
+        } else {
+            "${outcome.message} The instance record could not be saved."
+        },
+    )
+}
+
 /// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
 /// current executable, `--json` may appear anywhere, and the hosted
 /// `--depotdownloader` mode forwards to the engine program.
@@ -7328,7 +7909,8 @@ needs {
                     "depots list" => return depots_list_outcome(json, tail, context)
                     "downloads list" => return downloads_list_outcome(json, context)
                     "downloads history" => return downloads_history_outcome(json, context)
-                    "downloads clear-completed" => return downloads_clear_outcome(json, tail, context)
+                    "downloads clear-completed" => return downloads_clear_outcome(json, tail, context, false)
+                    "downloads clear-history" => return downloads_clear_outcome(json, tail, context, true)
                     "downloads start" => return downloads_start_outcome(json, tail, context)
                     "downloads pause" => return downloads_control_outcome(json, "pause", tail, context)
                     "downloads resume" => return downloads_control_outcome(json, "resume", tail, context)
@@ -7345,6 +7927,10 @@ needs {
                     "mods install" => return mods_install_outcome(json, tail, context)
                     "mods uninstall" => return mods_uninstall_outcome(json, tail, context)
                     "mods toggle" => return mods_toggle_outcome(json, tail, context)
+                    "mods update" => return mods_update_outcome(json, tail, context)
+                    "mods validate-key" => return mods_validate_key_outcome(json, tail, context)
+                    "fixes list" => return fixes_list_outcome(json, tail, context)
+                    "fixes uninstall" => return fixes_uninstall_outcome(json, tail, context)
                     "mods search" => return mods_search_outcome(json, tail, context)
                     "mods communities" => return mods_communities_outcome(json, tail, context)
                     "workshop info" => return workshop_info_outcome(json, tail, context)
@@ -7387,6 +7973,8 @@ needs {
                     "refix profile-activate" => return refix_profile_activate_outcome(json, tail, context)
                     "refix profile-import" => return refix_profile_import_outcome(json, tail, context)
                     "refix profile-progress" => return refix_profile_progress_outcome(json, tail, context)
+                    "refix suite-deploy" => return refix_suite_deploy_outcome(json, tail, context)
+                    "refix suite-uninstall" => return refix_suite_uninstall_outcome(json, tail, context)
                     "modpack list" => return modpack_list_outcome(json, tail, context)
                     "modpack create" => return modpack_create_outcome(json, tail, context)
                     "modpack apply" => return modpack_action_outcome(json, "apply", tail, context)
@@ -7511,7 +8099,7 @@ test "help lists every group" {
     let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 75
+    assert known_commands().len() == 82
 }
 
 test "updates install requires confirmation, dry-run stays honest" {
@@ -8610,7 +9198,7 @@ test "shortcuts add dry-run, steam write and partial destination failure" {
         assert added.exit_code == 0
         assert added.stdout.contains("\"created\":true")
         assert added.stdout.contains("\"destinations\":[\"steam\"]")
-        assert added.stdout.contains("\"artworkPorted\":false")
+        assert added.stdout.contains("\"artworkPorted\":true")
         assert std.sys.Fs.exists("/steam/userdata/123456/config/shortcuts.vdf")?
         let partial = dispatch(
             ["shortcuts", "add", "Slice Game", "--steam", "--desktop", "--json"],
@@ -9064,7 +9652,7 @@ test "loader and refix profile surfaces gate and round-trip" {
             active_blu_context(),
         )
         assert no_switch.exit_code != 0
-        assert known_commands().len() == 75
+        assert known_commands().len() == 82
         // ReFix profiles: create, list, activate preview.
         let created = dispatch(
             ["refix", "profile-create", "--name", "AI Profile", "--json"],
@@ -9079,5 +9667,180 @@ test "loader and refix profile surfaces gate and round-trip" {
         )
         assert listed.exit_code == 0
         assert listed.stdout.contains("\"root\":\"/home/valen/.config/ReFix\"")
+    }
+}
+
+test "an2 fixes list uninstall validate-key update and clear-history" {
+    // fixes list/uninstall over a record with one installed layer.
+    let instance = slice10_instance()
+    instance.installed_fix_layers = [
+        bluestar.storage.FixLayerRecord {
+            layer_id: "fix_online_1",
+            fix_id: .Some("online"),
+            source_type: "onlinefix",
+            display_name: "Online Fix",
+            tags: [],
+            deployed_files: ["fix.dll"],
+            backup_directory: .None,
+            version: .Some("1.0"),
+            installed_at: "2027-01-01T00:00:00.0000000+00:00",
+        },
+    ]
+    let context = test_context()
+    context.instances = .Some([instance])
+    let listed = dispatch_test(["fixes", "list", "Slice Game", "--json"], context)
+    assert listed.exit_code == 0
+    assert listed.stdout.contains("\"layerId\":\"fix_online_1\"")
+    assert listed.stdout.contains("\"count\":1")
+    let refused = dispatch_test(
+        ["fixes", "uninstall", "Slice Game", "fix_online_1", "--json"], context)
+    assert refused.exit_code == 2
+    assert refused.stderr.contains("confirmation_required")
+    let dry = dispatch_test(
+        ["fixes", "uninstall", "Slice Game", "fix_online_1", "--dry-run", "--json"],
+        context,
+    )
+    assert dry.exit_code == 0
+    assert dry.stdout.contains("\"dryRun\":true,\"uninstalled\":false")
+    let missing = dispatch_test(
+        ["fixes", "uninstall", "Slice Game", "nope", "--yes", "--json"], context)
+    assert missing.exit_code == 3
+    // validate-key: BLU gate first, then usage, then missing key
+    // without any network (no key configured in the context).
+    let free = dispatch_test(
+        ["mods", "validate-key", "--provider", "steam", "--json"], context)
+    assert free.stderr.contains("blu_required")
+    let member = active_blu_context()
+    let bad_provider = dispatch_test(
+        ["mods", "validate-key", "--provider", "thunderstore", "--json"], member)
+    assert bad_provider.exit_code == 2
+    let no_key = dispatch_test(
+        ["mods", "validate-key", "--provider", "steam", "--json"], member)
+    assert no_key.exit_code == 0
+    assert no_key.stdout.contains("\"verdict\":\"missing_key\"")
+    // mods update: BLU gate, then missing file; dry-run preview.
+    let update_free = dispatch_test(
+        ["mods", "update", "Slice Game", "/mods/Cool.dll", "--json"], context)
+    assert update_free.stderr.contains("blu_required")
+    // clear-history counts and clears the persisted history.
+    let history_context = test_context()
+    history_context.download_history = [
+        bluestar.downloads.history.HistoryRecord {
+            game_name: "Done",
+            status_code: 3,
+            message: "ok",
+            timestamp: "2027-01-01T00:00:00.0000000+00:00",
+            instance_id: .None,
+        },
+        bluestar.downloads.history.HistoryRecord {
+            game_name: "Failed",
+            status_code: 4,
+            message: "boom",
+            timestamp: "2027-01-01T00:00:00.0000000+00:00",
+            instance_id: .None,
+        },
+    ]
+    let cleared = dispatch_test(
+        ["downloads", "clear-history", "--dry-run", "--json"], history_context)
+    assert cleared.exit_code == 0
+    assert cleared.stdout.contains("\"cleared\":2")
+    let completed = dispatch_test(
+        ["downloads", "clear-completed", "--dry-run", "--json"], history_context)
+    assert completed.stdout.contains("\"cleared\":1")
+}
+
+test "refix suite-deploy and suite-uninstall round-trip over MemFs" {
+    let context = slice10_context()
+    context.emulator_payload_root = .Some("/data/tools/ReFix_deploy")
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice/saves")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        std.sys.write_text("/games/slice/steam_api64.dll", "original-api")?
+        std.sys.write_text("/games/slice/saves/slot.sav", "user-save")?
+        std.sys.Fs.make_dir_all("/data/tools/ReFix_deploy/bin/lan")?
+        std.sys.write_text(
+            "/data/tools/ReFix_deploy/bin/lan/steam_api64.dll",
+            "refix-api",
+        )?
+        std.sys.Fs.make_dir_all("/data/tools/ReFix_deploy/refix_mods")?
+        std.sys.write_text(
+            "/data/tools/ReFix_deploy/refix_mods/mod.dll", "mod",
+        )?
+        let instance_dir = "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            "{\"id\": \"11111111-2222-3333-4444-555555555555\", \"name\": \"Slice Game\", \"emulatorEnabled\": false, \"emulatorId\": null, \"dlcUnlockerInstalled\": false, \"updatedAt\": \"2026-12-01T00:00:00+00:00\"}",
+        )?
+        let dry = dispatch(
+            ["refix", "suite-deploy", "Slice Game", "--option", "refix_goldberg", "--dry-run", "--json"],
+            context,
+        )
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"operation\":\"deploy\"")
+        assert dry.stdout.contains("\"status\":\"dry_run\"")
+        assert dry.stdout.contains("steam-api.deploy.root")
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "original-api"
+
+        let deployed = dispatch(
+            ["refix", "suite-deploy", "Slice Game", "--option", "refix_goldberg", "--json"],
+            context,
+        )
+        assert deployed.exit_code == 0
+        assert deployed.stdout.contains("\"deployed\":true")
+        assert deployed.stdout.contains("\"status\":\"applied\"")
+        assert deployed.stdout.contains("\"instancePersisted\":true")
+        // No BLU in this context: shipped mods excluded and reported.
+        assert deployed.stdout.contains("blu:shipped game mods")
+        assert !(std.sys.Fs.exists("/games/slice/refix_mods/mod.dll")?)
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "refix-api"
+        assert std.sys.Fs.read_text("/games/slice/steam_api64_original.dll")? == "original-api"
+        // AK journal + install manifest under the ReFix profile root.
+        assert std.sys.Fs.exists(
+            "/home/valen/.config/ReFix/suite-journal/instance-11111111-2222-3333-4444-555555555555.install.ini",
+        )?
+        let record = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert record.contains("\"emulatorEnabled\": true")
+        assert record.contains("\"emulatorId\": \"refix_goldberg\"")
+
+        let refused = dispatch(
+            ["refix", "suite-uninstall", "Slice Game", "--json"], context,
+        )
+        assert refused.exit_code == 2
+        assert refused.stderr.contains("\"code\":\"confirmation_required\"")
+        let dry_uninstall = dispatch(
+            ["refix", "suite-uninstall", "Slice Game", "--dry-run", "--json"],
+            context,
+        )
+        assert dry_uninstall.exit_code == 0
+        assert dry_uninstall.stdout.contains("\"operation\":\"uninstall\"")
+        assert dry_uninstall.stdout.contains("\"uninstalled\":false")
+        assert std.sys.Fs.exists("/games/slice/ReFix.ini")?
+
+        let uninstalled = dispatch(
+            ["refix", "suite-uninstall", "Slice Game", "--yes", "--json"],
+            context,
+        )
+        assert uninstalled.exit_code == 0
+        assert uninstalled.stdout.contains("\"uninstalled\":true")
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "original-api"
+        assert !(std.sys.Fs.exists("/games/slice/ReFix.ini")?)
+        assert std.sys.Fs.read_text("/games/slice/saves/slot.sav")? == "user-save"
+        let record_after = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert record_after.contains("\"emulatorEnabled\": false")
+        // Second uninstall: no recorded manifest, honest refusal.
+        let again = dispatch(
+            ["refix", "suite-uninstall", "Slice Game", "--yes", "--json"],
+            context,
+        )
+        assert again.exit_code == 1
+        assert again.stderr.contains("\"code\":\"suite_manifest_missing\"")
     }
 }

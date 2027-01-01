@@ -1329,9 +1329,9 @@ priv fn merge_refix_ini(existing: str, request: EmulatorDeployRequest) -> str {
         .set("Online", "Mode", option.ini_online_mode())
         .set("Steam", "MaskAppId", "${option.mask_app_id(request.real_app_id)}")
         .set("Steam", "RealAppId", "${request.real_app_id}")
-        .set("Steam", "BypassLicenseCheck", bypass)
-        .set("Steam", "DLCs", dlcs)
-        .set("EOS", "UnlockDLCs", bypass)
+        .set("Steam", "BypassLicenseCheck", bypass.clone())
+        .set("Steam", "DLCs", dlcs.clone())
+        .set("EOS", "UnlockDLCs", bypass.clone())
         .render()
 }
 
@@ -2300,6 +2300,899 @@ pub fn execute_suite_plan_for_instance(
         )
     }
     move outcome
+}
+
+// ── SuitePlan production orchestration (vía AN1) ────────────────────
+//
+// The executor above had no production caller: deploy/switch/
+// uninstall stayed the reduced file-level operations. This layer is
+// the bridge a real surface (CLI `refix suite-deploy` /
+// `refix suite-uninstall`) calls:
+//
+// - the payload manifest is derived by hashing the suite tree that
+//   is actually on disk under the payload root. That is a
+//   *self-pin*: it binds the plan to the exact bytes read at plan
+//   time and lets the executor verify them again before deploying,
+//   but it is not a publisher pin — no upstream manifest exists to
+//   check against, and the outcome says so in `warnings` instead of
+//   pretending otherwise. The suite version is the caller's stamp
+//   (`refix_version.json`) when known, else `unversioned-local-tree`.
+// - external Windows tools are pinned only when a matching file is
+//   present in the tree; a plan that needs one the tree does not
+//   carry fails `missing_tool_pin` before anything is mutated, and
+//   the steps themselves stay declarative in the executor outcome
+//   (`pending_external` / `blocked_external`), never executed here.
+// - game mods shipped in the tree (`refix_mods/`) are a BLU feature:
+//   without an active membership they are excluded from the manifest
+//   (so the plan has no mods step) and the exclusion is reported.
+// - a successful deploy/switch persists an install manifest next to
+//   the AK recovery journal (`<profile_root>/suite-journal/
+//   instance-<id>.install.ini`), derived from the executor journal,
+//   so a later switch/uninstall can build its plan from exactly what
+//   was deployed. User-data trees (`saves/`, `steam_settings/`,
+//   `BepInEx/`) are never recorded, matching the uninstall plan
+//   guard; identity files there survive a suite uninstall.
+
+/// Inputs for one suite deploy/switch/uninstall run, as data.
+/// `payload_root` is the provisioned suite tree
+/// (`tools/ReFix_deploy`); `profile_root` is the confirmed ReFix
+/// root the AK journal and the install manifest derive from.
+/// `blu_active` is the caller's verified membership snapshot; it
+/// only gates the shipped game mods, like every other mods surface.
+pub struct SuitePlanRequest {
+    pub option: bluestar.core.emulator.EmulatorOption
+    pub payload_root: Option<str>
+    pub suite_version: Option<str>
+    pub profile_root: Option<str>
+    pub os: bluestar.platform.TargetOs
+    pub user_name: str
+    pub blu_active: bool
+    pub dry_run: bool
+}
+
+/// One executed (or dry-run) suite plan plus the facts a surface
+/// must not lose: orchestration `warnings` (self-pinned manifest,
+/// BLU mods exclusion, missing install-manifest base) and where the
+/// install manifest was persisted, when it was.
+pub struct SuitePlanOutcome {
+    pub plan: bluestar.services.refix_suite.SuitePlan
+    pub outcome: bluestar.services.refix_suite.SuiteExecutionOutcome
+    pub warnings: Vec<str>
+    pub install_manifest_path: Option<str>
+}
+
+priv fn suite_install_manifest_path(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    profile_root: Option<str>,
+) -> Option<str> {
+    let root = match profile_root {
+        .Some(value) => value.clone()
+        .None => return .None
+    }
+    if root.trim().len() == 0
+        || record.install_path.trim().len() == 0
+        || path_inside_or_equal(record.install_path, root) {
+        return .None
+    }
+    let journal_name = suite_journal_file_name(record)
+    let base = if journal_name.ends_with(".ini") {
+        journal_name[0..journal_name.len() - 4].clone()
+    } else {
+        journal_name.clone()
+    }
+    .Some(under(
+        separator,
+        root,
+        "suite-journal/${base}.install.ini",
+    ))
+}
+
+/// External tool name for a payload leaf, when the tree carries a
+/// file the plan builder pins by that name. Only exact known
+/// spellings map; anything else stays an ordinary payload file.
+priv fn suite_tool_name_for_leaf(leaf: str) -> Option<str> {
+    match std.text.ascii_lower_str(leaf) {
+        "steamless.exe" => .Some("steamless")
+        "generate_interfaces.exe" | "generate-interfaces.exe"
+        | "generate_interfaces" | "generate-interfaces" =>
+            .Some("generate-interfaces")
+        "mono.cecil.dll" | "mono-cecil.exe" | "mono_cecil.exe" =>
+            .Some("mono-cecil")
+        "expand.exe" => .Some("expand")
+        _ => .None
+    }
+}
+
+priv fn path_has_segment_ci(path: str, segment: str) -> bool {
+    for part in path.split("/") {
+        if eq_ci(part, segment) {
+            return true
+        }
+    }
+    false
+}
+
+/// Recursive relative file list of the payload tree, depth <= 8
+/// like `load_payload_tree`. `None` on any listing failure so a
+/// partial tree is never hashed into a manifest.
+priv fn suite_payload_files(
+    separator: str,
+    root: str,
+    relative_dir: str,
+    depth: u64,
+    mut files: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    if depth > 8 || files.len() > 8192 {
+        return false
+    }
+    let dir_path = if relative_dir.len() == 0 {
+        root.clone()
+    } else {
+        under(separator, root, relative_dir)
+    }
+    let entries = match (try std.sys.Fs.list(dir_path)) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    for entry in entries {
+        let relative = if relative_dir.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative_dir}/${entry.name}"
+        }
+        if entry.kind is .Dir {
+            if !suite_payload_files(
+                separator, root, relative, depth + 1, mut files,
+            ) {
+                return false
+            }
+        } else if entry.kind is .File {
+            files.push(relative)
+        }
+    }
+    true
+}
+
+/// Payload manifest derived from the suite tree on disk: every file
+/// hashed, shortcut scripts and the in-game firewall helper
+/// excluded (product rules), shipped game mods excluded without
+/// BLU, external tools pinned only when present. Returns the
+/// manifest plus the honest warnings about what was excluded and
+/// that the pin is self-derived.
+priv fn suite_payload_manifest(
+    separator: str,
+    payload_root: str,
+    suite_version: Option<str>,
+    blu_active: bool,
+) -> (bluestar.services.refix_suite.PayloadManifest, Vec<str>)
+    needs { std.sys.Fs } fails { EmulatorDlcError } {
+    if payload_root.trim().len() == 0 || !is_dir(payload_root) {
+        fail fail_with(
+            "payload_unavailable",
+            "no ReFix suite payload tree at '${payload_root}'",
+        )
+    }
+    let relative_files: Vec<str> = []
+    if !suite_payload_files(
+        separator, payload_root, "", 0, mut relative_files,
+    ) || relative_files.len() == 0 {
+        fail fail_with(
+            "payload_unavailable",
+            "ReFix suite payload tree at '${payload_root}' is empty or unreadable",
+        )
+    }
+    relative_files.sort()
+    let version = match suite_version {
+        .Some(value) => {
+            if value.trim().len() > 0
+                && !eq_ci(value.trim(), "latest") {
+                value.trim().clone()
+            } else {
+                "unversioned-local-tree"
+            }
+        }
+        .None => "unversioned-local-tree"
+    }
+    let warnings: Vec<str> = [
+        "suite-manifest:self-pinned from the local payload tree at plan time; no publisher manifest exists to verify against",
+    ]
+    if version == "unversioned-local-tree" {
+        warnings.push(
+            "suite-manifest:no refix_version.json stamp; suite version unknown",
+        )
+    }
+    let files: Vec<bluestar.services.refix_suite.PayloadFileEntry> = []
+    let tools: Vec<bluestar.services.refix_suite.PayloadToolEntry> = []
+    let excluded: Vec<str> = []
+    let mods_excluded = false
+    for relative in relative_files {
+        let normalized = match normalize_relative(relative) {
+            .Some(path) => path
+            .None => {
+                excluded.push(relative.clone())
+                continue
+            }
+        }
+        let leaf = leaf_of(normalized)
+        if is_shortcut_script(normalized)
+            || std.text.ascii_lower_str(leaf)
+                .starts_with("configure_lan_firewall")
+            || eq_ci(normalized, "refix_version.json") {
+            excluded.push(normalized.clone())
+            continue
+        }
+        if path_has_segment_ci(normalized, "refix_mods")
+            && !blu_active {
+            mods_excluded = true
+            continue
+        }
+        let bytes = match read_bytes(under(
+            separator, payload_root, normalized,
+        )) {
+            .Some(value) => value
+            .None => {
+                fail fail_with(
+                    "payload_unavailable",
+                    "suite payload file '${normalized}' could not be read",
+                )
+            }
+        }
+        let hash = bluestar.services.refix_suite.sha256_hex(bytes.clone())
+        files.push(bluestar.services.refix_suite.PayloadFileEntry {
+            path: normalized.clone(),
+            sha256: hash.clone(),
+            size: bytes.len(),
+            destinations: [],
+        })
+        match suite_tool_name_for_leaf(leaf) {
+            .Some(tool) => {
+                let known = false
+                for pin in tools {
+                    if eq_ci(pin.name, tool) {
+                        known = true
+                    }
+                }
+                if !known {
+                    tools.push(
+                        bluestar.services.refix_suite.PayloadToolEntry {
+                            name: tool.clone(),
+                            sha256: hash.clone(),
+                            capability: .Windows,
+                        },
+                    )
+                }
+            }
+            .None => {}
+        }
+    }
+    if files.len() == 0 {
+        fail fail_with(
+            "payload_unavailable",
+            "ReFix suite payload tree at '${payload_root}' has no deployable files",
+        )
+    }
+    if excluded.len() > 0 {
+        warnings.push(
+            "suite-manifest:excluded ${excluded.len()} payload entries (shortcut scripts, firewall helper, version stamp or unsafe paths): ${std.text.join(excluded, ",")}",
+        )
+    }
+    if mods_excluded {
+        warnings.push(
+            "blu:shipped game mods (refix_mods/) excluded; mods are a BLU membership feature",
+        )
+    }
+    let manifest = bluestar.services.refix_suite.PayloadManifest {
+        suite_version: version.clone(),
+        origin: "local-suite-tree@${version}",
+        files: files,
+        tools: tools,
+    }
+    match (try bluestar.services.refix_suite
+        .validate_payload_manifest(manifest)) {
+        .Ok(_) => {}
+        .Err(error) => fail suite_error(error)
+    }
+    (manifest, warnings)
+}
+
+/// Text content the plan's `WriteText` effects need, by leaf name.
+/// Existing `configs.*.ini` under `steam_settings/` are user data:
+/// their current bytes are handed back so the step preserves them
+/// instead of overwriting with a template.
+priv fn suite_text_write_content(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    request: SuitePlanRequest,
+    path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let leaf = std.text.ascii_lower_str(leaf_of(path))
+    let mask = request.option.mask_app_id(record.app_id)
+    match leaf {
+        "steam_appid.txt" => .Some("${mask}\n")
+        "force_account_name.txt" => {
+            let user = emulator_deploy_request_for_record(
+                record, request.option, [], request.user_name, false,
+            ).user_name
+            .Some("${user}\n")
+        }
+        "force_listen_port.txt" => .Some("47584\n")
+        "local_save.txt" => .Some("saves\n")
+        "configs.user.ini" | "configs.main.ini" | "configs.app.ini" => {
+            match read_text(under(separator, record.install_path, path)) {
+                .Some(existing) => .Some(existing)
+                .None => .Some("; Generated by BlueStar\n")
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Executor inputs derived from the plan itself, so the preview and
+/// the apply run consume the same step list: text writes and INI
+/// patches for the config steps, payload tree sources for the
+/// `DeployTree` steps (FusionShared / BepInEx / shipped mods).
+/// Steps whose input cannot be derived are left unsupplied on
+/// purpose — the executor then fails them `missing_input` and rolls
+/// back instead of inventing bytes.
+priv fn suite_execution_context(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    request: SuitePlanRequest,
+    plan: bluestar.services.refix_suite.SuitePlan,
+    manifest: Option<bluestar.services.refix_suite.PayloadManifest>,
+) -> bluestar.services.refix_suite.SuiteExecutionContext
+    needs { std.sys.Fs } {
+    let ctx = bluestar.services.refix_suite.SuiteExecutionContext.basic(separator, record.install_path)
+    ctx.payload_root = request.payload_root.clone()
+    ctx.manifest = manifest.clone()
+    ctx.profile_root = request.profile_root.clone()
+    let windows = request.os is .Windows
+    let mask = request.option.mask_app_id(record.app_id)
+    let dlcs = if windows { "all" } else { "" }
+    let bypass = if windows { "true" } else { "false" }
+    let internet = if request.option is .GoldbergOffline {
+        "block"
+    } else {
+        "allow"
+    }
+    let user = emulator_deploy_request_for_record(
+        record, request.option, [], request.user_name, false,
+    ).user_name
+    for step in plan.steps {
+        if step.kind is .WriteText {
+            for effect in step.effects {
+                if effect.action != "create"
+                    && effect.action != "modify" {
+                    continue
+                }
+                match suite_text_write_content(
+                    separator, record, request, effect.path,
+                ) {
+                    .Some(content) => ctx.text_writes.push(
+                        bluestar.services.refix_suite.SuiteTextWrite {
+                            path: effect.path.clone(),
+                            content: content.clone(),
+                        },
+                    )
+                    .None => {}
+                }
+            }
+        } else if step.kind is .IniPatch {
+            for effect in step.effects {
+                if effect.action != "create"
+                    && effect.action != "modify" {
+                    continue
+                }
+                let pairs: Vec<(str, str, str)> = [
+                    ("Game", "GameName", record.name.clone()),
+                    ("Network", "Mode", "auto"),
+                    ("Network", "InternetAccess", internet.clone()),
+                    ("Network", "DiscoveryPort", "47584"),
+                    (
+                        "Online", "Mode",
+                        request.option.ini_online_mode(),
+                    ),
+                    ("Steam", "MaskAppId", "${mask}"),
+                    ("Steam", "RealAppId", "${record.app_id}"),
+                    ("Steam", "BypassLicenseCheck", bypass.clone()),
+                    ("Steam", "DLCs", dlcs.clone()),
+                    ("User", "IdentityMode", "auto"),
+                    ("User", "Name", user.clone()),
+                    ("EOS", "UnlockDLCs", bypass.clone()),
+                ]
+                for (section, key, value) in pairs {
+                    ctx.ini_patches.push(
+                        bluestar.services.refix_suite.SuiteIniPatch {
+                            path: effect.path.clone(),
+                            section: section.clone(),
+                            key: key.clone(),
+                            value: value.clone(),
+                        },
+                    )
+                }
+            }
+        } else if step.kind is .DeployTree {
+            match manifest {
+                .Some(payload) => {
+                    let source = suite_tree_source_for(step.id, payload)
+                    match source {
+                        .Some(dir) => ctx.tree_sources.push(
+                            bluestar.services.refix_suite.SuiteTreeSource {
+                                step_id: step.id.clone(),
+                                payload_relative_dir: dir.clone(),
+                            },
+                        )
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    move ctx
+}
+
+/// Payload directory a `DeployTree` step deploys from, located in
+/// the manifest by its anchor file/segment. `None` when the tree
+/// does not carry it — the executor reports `missing_input`.
+priv fn suite_tree_source_for(
+    step_id: str,
+    manifest: bluestar.services.refix_suite.PayloadManifest,
+) -> Option<str> {
+    if step_id == "fusion-shared.deploy" {
+        for file in manifest.files {
+            if eq_ci(leaf_of(file.path), "ReFixFusionShared.exe") {
+                return .Some(parent_of(file.path))
+            }
+        }
+        return .None
+    }
+    if step_id == "unity.bepinex.deploy" {
+        for file in manifest.files {
+            if path_has_segment_ci(file.path, "bepinex") {
+                let parts = file.path.split("/")
+                let prefix: Vec<str> = []
+                for part in parts {
+                    prefix.push(part.clone())
+                    if eq_ci(part, "bepinex") {
+                        break
+                    }
+                }
+                return .Some(std.text.join(prefix, "/"))
+            }
+        }
+        return .None
+    }
+    if step_id == "mods.deploy" {
+        for file in manifest.files {
+            if path_has_segment_ci(file.path, "refix_mods") {
+                let parts = file.path.split("/")
+                let prefix: Vec<str> = []
+                for part in parts {
+                    prefix.push(part.clone())
+                    if eq_ci(part, "refix_mods") {
+                        break
+                    }
+                }
+                return .Some(std.text.join(prefix, "/"))
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Install manifest recorded from a finished run: every journaled
+/// write outside user-data trees, minus the backup files
+/// themselves, with the backup that restores each deployed file.
+/// This is what makes switch/uninstall plans buildable later.
+priv fn suite_install_manifest_from_run(
+    plan: bluestar.services.refix_suite.SuitePlan,
+    outcome: bluestar.services.refix_suite.SuiteExecutionOutcome,
+) -> bluestar.services.refix_suite.InstallManifest {
+    let backup_for: Vec<(str, str)> = []
+    let backup_paths: Vec<str> = []
+    for step in plan.steps {
+        if step.kind is .BackupFile {
+            let source: Option<str> = .None
+            let destination: Option<str> = .None
+            for effect in step.effects {
+                if effect.action == "read" {
+                    source = .Some(effect.path.clone())
+                }
+                if effect.action == "create" {
+                    destination = .Some(effect.path.clone())
+                }
+            }
+            if source is .Some(from) && destination is .Some(to) {
+                backup_for.push((from.clone(), to.clone()))
+                backup_paths.push(to.clone())
+            }
+        }
+    }
+    let deployed: Vec<bluestar.services.refix_suite.DeployedFile> = []
+    for entry in outcome.journal {
+        let hash = match entry.new_sha256 {
+            .Some(value) => value.clone()
+            .None => continue
+        }
+        if backup_paths.contains(entry.path.clone())
+            || path_has_segment_ci(entry.path, "saves")
+            || path_has_segment_ci(entry.path, "steam_settings")
+            || path_has_segment_ci(entry.path, "bepinex")
+            || is_shortcut_script(entry.path) {
+            continue
+        }
+        let backup: Option<str> = .None
+        for pair in backup_for {
+            if eq_ci(pair.0, entry.path) {
+                backup = .Some(pair.1.clone())
+            }
+        }
+        let replaced = false
+        for i in 0..deployed.len() {
+            if eq_ci(deployed[i].path, entry.path) {
+                deployed[i] = bluestar.services.refix_suite.DeployedFile {
+                    path: entry.path.clone(),
+                    sha256: hash.clone(),
+                    backup_path: backup.clone(),
+                }
+                replaced = true
+            }
+        }
+        if !replaced {
+            deployed.push(bluestar.services.refix_suite.DeployedFile {
+                path: entry.path.clone(),
+                sha256: hash.clone(),
+                backup_path: backup.clone(),
+            })
+        }
+    }
+    let firewall: Vec<str> = []
+    for step in plan.steps {
+        if step.kind is .FirewallRules {
+            for effect in step.effects {
+                if effect.path.starts_with("firewall:") {
+                    firewall.push(
+                        effect.path[9..effect.path.len()].clone(),
+                    )
+                }
+            }
+        }
+    }
+    bluestar.services.refix_suite.InstallManifest {
+        suite_version: plan.suite_version.clone(),
+        product_id: plan.product_id.clone(),
+        deployed: deployed,
+        firewall_rule_names: firewall,
+    }
+}
+
+priv fn render_suite_install_manifest(
+    manifest: bluestar.services.refix_suite.InstallManifest,
+) -> str {
+    let text = "; BlueStar suite install manifest (vía AN1)\n"
+    text.push("suite_version = ${manifest.suite_version}\n")
+    text.push("product_id = ${manifest.product_id}\n")
+    for name in manifest.firewall_rule_names {
+        text.push("firewall = ${name}\n")
+    }
+    for file in manifest.deployed {
+        let backup = file.backup_path ?? "-"
+        text.push("file = ${file.path}|${file.sha256}|${backup}\n")
+    }
+    move text
+}
+
+priv fn parse_suite_install_manifest(
+    text: str,
+) -> Option<bluestar.services.refix_suite.InstallManifest> {
+    let suite_version = ""
+    let product_id = ""
+    let deployed: Vec<bluestar.services.refix_suite.DeployedFile> = []
+    let firewall: Vec<str> = []
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with(";") {
+            continue
+        }
+        if trimmed.starts_with("suite_version = ") {
+            suite_version = trimmed[16..trimmed.len()].trim().clone()
+        } else if trimmed.starts_with("product_id = ") {
+            product_id = trimmed[13..trimmed.len()].trim().clone()
+        } else if trimmed.starts_with("firewall = ") {
+            firewall.push(trimmed[11..trimmed.len()].trim().clone())
+        } else if trimmed.starts_with("file = ") {
+            let parts = trimmed[7..trimmed.len()].clone().split("|")
+            if parts.len() != 3 {
+                return .None
+            }
+            let path = match normalize_relative(parts[0].trim()) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if !bluestar.services.refix_suite.is_sha256_hex(parts[1].trim()) {
+                return .None
+            }
+            let backup: Option<str> = if parts[2].trim() == "-" {
+                .None
+            } else {
+                match normalize_relative(parts[2].trim()) {
+                    .Some(value) => .Some(value)
+                    .None => return .None
+                }
+            }
+            deployed.push(bluestar.services.refix_suite.DeployedFile {
+                path: path,
+                sha256: parts[1].trim().clone(),
+                backup_path: backup,
+            })
+        } else {
+            return .None
+        }
+    }
+    if suite_version.len() == 0 || product_id.len() == 0 {
+        return .None
+    }
+    .Some(bluestar.services.refix_suite.InstallManifest {
+        suite_version: suite_version,
+        product_id: product_id,
+        deployed: deployed,
+        firewall_rule_names: firewall,
+    })
+}
+
+/// Persisted install manifest for one instance, when a previous
+/// suite deploy/switch recorded one. A malformed file is a
+/// structured error, never silently treated as "not installed".
+pub fn suite_install_manifest_for_instance(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    profile_root: Option<str>,
+) -> Option<bluestar.services.refix_suite.InstallManifest>
+    needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let path = match suite_install_manifest_path(
+        separator, record, profile_root,
+    ) {
+        .Some(value) => value
+        .None => return .None
+    }
+    match read_text(path) {
+        .Some(text) => match parse_suite_install_manifest(text) {
+            .Some(manifest) => .Some(manifest)
+            .None => {
+                fail fail_with(
+                    "suite_manifest_unreadable",
+                    "suite install manifest at '${path}' is malformed; refusing to guess the deployed state",
+                )
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn persist_suite_install_manifest(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    request: SuitePlanRequest,
+    plan: bluestar.services.refix_suite.SuitePlan,
+    outcome: bluestar.services.refix_suite.SuiteExecutionOutcome,
+    mut warnings: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let path = match suite_install_manifest_path(
+        separator, record, request.profile_root,
+    ) {
+        .Some(value) => value
+        .None => {
+            warnings.push(
+                "suite-manifest:no safe profile root; install manifest not persisted, suite switch/uninstall will need the reduced operations",
+            )
+            return .None
+        }
+    }
+    let manifest = suite_install_manifest_from_run(plan, outcome)
+    let parent = parent_of(path.replace("\\", "/"))
+    let written = try {
+        if parent.len() > 0 {
+            make_dirs(parent.replace("/", separator))?
+        }
+        write_text_file(path, render_suite_install_manifest(manifest))?
+    }
+    match written {
+        .Ok(_) => .Some(path)
+        .Err(error) => {
+            warnings.push(
+                "suite-manifest:install manifest could not be persisted: ${error.message}",
+            )
+            .None
+        }
+    }
+}
+
+/// Builds and executes the deploy (or, when a previous suite
+/// deployment is recorded, switch) plan for one instance through
+/// the transactional executor, with the AK recovery journal derived
+/// under the profile root. A legacy/reduced deployment with no
+/// recorded install manifest is refused for a real run
+/// (`suite_manifest_missing`): switching away from it is the
+/// reduced uninstall's job, and deploying over it would strand the
+/// old product's files. Dry-run previews the deploy plan with that
+/// warning instead. Fatal external Windows steps block before any
+/// mutation (`blocked_external`); warning ones stay
+/// `pending_external`. Neither is executed or claimed here.
+pub fn deploy_suite_plan_for_instance(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    request: SuitePlanRequest,
+) -> SuitePlanOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    require_install_path(record.install_path)?
+    if !is_dir(record.install_path) {
+        fail fail_with(
+            "install_path_missing",
+            "install path '${record.install_path}' does not exist",
+        )
+    }
+    let payload_root = match request.payload_root {
+        .Some(value) => value.clone()
+        .None => {
+            fail fail_with(
+                "payload_unavailable",
+                "no ReFix suite payload root is available; nothing was deployed",
+            )
+        }
+    }
+    let (manifest, warnings) = suite_payload_manifest(
+        separator, payload_root, request.suite_version,
+        request.blu_active,
+    )?
+    let detection = bluestar.services.refix_suite.detect(
+        bluestar.services.refix_suite.gather_snapshot(
+            separator, record.install_path,
+        ),
+    )
+    let windows = request.os is .Windows
+    let deploy_request = bluestar.services.refix_suite.DeployPlanRequest {
+        option: request.option,
+        detection: detection,
+        manifest: manifest.clone(),
+        real_app_id: record.app_id,
+        user_name: emulator_deploy_request_for_record(
+            record, request.option, [], request.user_name, false,
+        ).user_name,
+        listen_port: 47584,
+        dlc_mode: if windows { "all" } else { "none" },
+        dlc_ids: [],
+        dlc_method: .Smoke,
+        include_dlc_subplan: false,
+        include_firewall: windows,
+        include_directx: false,
+        photon_app_id: .None,
+        os: request.os,
+        dry_run: request.dry_run,
+    }
+    let installed = suite_install_manifest_for_instance(
+        separator, record, request.profile_root,
+    )?
+    let plan = match installed {
+        .Some(previous) => {
+            match (try bluestar.services.refix_suite
+                .build_switch_plan(previous, deploy_request)) {
+                .Ok(value) => value
+                .Err(error) => fail suite_error(error)
+            }
+        }
+        .None => {
+            let current = status(separator, record.install_path, .None)
+            if current.emulator_installed {
+                if !request.dry_run {
+                    fail fail_with(
+                        "suite_manifest_missing",
+                        "an emulator deployment is present on '${record.name}' but no suite install manifest was recorded for it; run 'emulator uninstall' first, then suite-deploy",
+                    )
+                }
+                warnings.push(
+                    "suite-manifest:existing deployment has no recorded install manifest; a real run would refuse until 'emulator uninstall' clears it",
+                )
+            }
+            match (try bluestar.services.refix_suite
+                .build_deploy_plan(deploy_request)) {
+                .Ok(value) => value
+                .Err(error) => fail suite_error(error)
+            }
+        }
+    }
+    if windows {
+        warnings.push(
+            "external-windows:SteamStub/IL/firewall/interface steps are declarative; fatal ones block the plan, warning ones stay pending_external — none are executed by this layer",
+        )
+    }
+    let ctx = suite_execution_context(
+        separator, record, request, plan, .Some(manifest),
+    )
+    let outcome = execute_suite_plan_for_instance(
+        separator, record, plan, ctx,
+    )
+    let manifest_path: Option<str> = .None
+    if !request.dry_run
+        && (outcome.status == "applied"
+            || outcome.status == "applied_with_pending") {
+        manifest_path = persist_suite_install_manifest(
+            separator, record, request, plan, outcome, mut warnings,
+        )
+    }
+    SuitePlanOutcome {
+        plan: plan,
+        outcome: outcome,
+        warnings: warnings,
+        install_manifest_path: manifest_path,
+    }
+}
+
+/// Builds and executes the uninstall plan recorded by a previous
+/// suite deploy/switch. Without a recorded install manifest there
+/// is nothing manifest-driven to remove: `suite_manifest_missing`
+/// points at the reduced `emulator uninstall` instead of guessing.
+/// On success the install manifest is deleted; saves,
+/// `steam_settings/` and `BepInEx/` are preserved by the plan.
+pub fn uninstall_suite_plan_for_instance(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    request: SuitePlanRequest,
+) -> SuitePlanOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    require_install_path(record.install_path)?
+    let installed = match suite_install_manifest_for_instance(
+        separator, record, request.profile_root,
+    )? {
+        .Some(value) => value
+        .None => {
+            fail fail_with(
+                "suite_manifest_missing",
+                "no suite install manifest was recorded for '${record.name}'; use 'emulator uninstall' for a reduced/legacy deployment",
+            )
+        }
+    }
+    let plan = match (try bluestar.services.refix_suite
+        .build_uninstall_plan(installed, [], request.dry_run)) {
+        .Ok(value) => value
+        .Err(error) => fail suite_error(error)
+    }
+    let warnings: Vec<str> = []
+    if installed.firewall_rule_names.len() > 0 {
+        warnings.push(
+            "external-windows:firewall rule removal is declarative (pending_external); no rule is deleted by this layer",
+        )
+    }
+    let ctx = suite_execution_context(
+        separator, record, request, plan, .None,
+    )
+    let outcome = execute_suite_plan_for_instance(
+        separator, record, plan, ctx,
+    )
+    let manifest_path = suite_install_manifest_path(
+        separator, record, request.profile_root,
+    )
+    if !request.dry_run
+        && (outcome.status == "applied"
+            || outcome.status == "applied_with_pending") {
+        match manifest_path {
+            .Some(path) => {
+                match (try remove_file(path)) {
+                    .Ok(_) => {}
+                    .Err(error) => warnings.push(
+                        "suite-manifest:install manifest could not be removed: ${error.message}",
+                    )
+                }
+            }
+            .None => {}
+        }
+    }
+    SuitePlanOutcome {
+        plan: plan,
+        outcome: outcome,
+        warnings: warnings,
+        install_manifest_path: manifest_path,
+    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -3356,5 +4249,241 @@ test "suite journal recovery failure refuses without executing" {
         assert outcome.steps[0].status == "not_run"
         assert !exists("/games/fixture/steam_appid.txt")
         assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+    }
+}
+
+priv fn fixture_suite_request(
+    option: bluestar.core.emulator.EmulatorOption,
+    os: bluestar.platform.TargetOs,
+    blu_active: bool,
+    dry_run: bool,
+) -> SuitePlanRequest {
+    SuitePlanRequest {
+        option: option,
+        payload_root: .Some("/suite"),
+        suite_version: .Some("v9.9.9"),
+        profile_root: .Some("/refix"),
+        os: os,
+        user_name: "Valen",
+        blu_active: blu_active,
+        dry_run: dry_run,
+    }
+}
+
+priv fn seed_suite_payload() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/suite/bin/lan")?
+    std.sys.write_text("/suite/bin/lan/steam_api64.dll", "LAN64")?
+    std.sys.write_text("/suite/bin/lan/steam_api.dll", "LAN32")?
+    std.sys.write_text("/suite/bin/lan/refix_steamhost64.exe", "HOST")?
+    std.sys.write_text(
+        "/suite/bin/lan/Install_ReFix_Steam_Shortcut.bat", "shortcut",
+    )?
+    std.sys.Fs.make_dir_all("/suite/bin/online")?
+    std.sys.write_text("/suite/bin/online/steam_api64.dll", "ONLINE64")?
+    std.sys.write_text("/suite/bin/online/steam_api.dll", "ONLINE32")?
+    std.sys.write_text("/suite/bin/online/winmm.dll", "WINMM")?
+    std.sys.Fs.make_dir_all("/suite/refix_mods")?
+    std.sys.write_text("/suite/refix_mods/mod.dll", "MOD")?
+}
+
+test "suite deploy executes the plan, gates mods on BLU, records manifest" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        seed_suite_payload()?
+        std.sys.Fs.make_dir_all("/games/fixture/steam_settings")?
+        std.sys.write_text(
+            "/games/fixture/steam_settings/configs.user.ini",
+            "[user]\nkeep = yes\n",
+        )?
+        let record = fixture_suite_record()
+        let dry = deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Goldberg, .Linux, false, true),
+        )?
+        assert dry.plan.operation == "deploy"
+        assert dry.outcome.status == "dry_run"
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert !exists("/refix/suite-journal/instance-fixture-1.install.ini")
+
+        let result = deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Goldberg, .Linux, false, false),
+        )?
+        assert result.outcome.status == "applied"
+        assert result.outcome.pending_external.len() == 0
+        assert read("/games/fixture/steam_api64.dll") == "LAN64"
+        assert read("/games/fixture/steam_api64_original.dll") == "ORIGINAL64"
+        assert read("/games/fixture/steam_api.dll") == "LAN32"
+        assert read("/games/fixture/refix_steamhost64.exe") == "HOST"
+        assert !exists("/games/fixture/Install_ReFix_Steam_Shortcut.bat")
+        // Mods are BLU: excluded without membership, and reported.
+        assert !exists("/games/fixture/refix_mods/mod.dll")
+        let warnings = std.text.join(result.warnings, "\n")
+        assert warnings.contains("blu:shipped game mods")
+        assert warnings.contains("suite-manifest:self-pinned")
+        assert warnings.contains("suite-manifest:excluded")
+        // Identity + config: user configs preserved, saves untouched.
+        assert read("/games/fixture/steam_settings/force_account_name.txt")
+            == "Valen\n"
+        assert read("/games/fixture/steam_settings/configs.user.ini")
+            == "[user]\nkeep = yes\n"
+        assert read("/games/fixture/saves/profile.sav") == "USER-SAVE"
+        let ini = read("/games/fixture/ReFix.ini")
+        assert ini.contains("Mode = goldberg")
+        assert ini.contains("RealAppId = 999000")
+        // AK journal + install manifest live outside the game tree.
+        assert read(
+            "/refix/suite-journal/instance-fixture-1.ini.recovery",
+        ).contains("status = applied")
+        let manifest_path = result.install_manifest_path ?? ""
+        assert manifest_path
+            == "/refix/suite-journal/instance-fixture-1.install.ini"
+        let manifest = read(manifest_path)
+        assert manifest.contains("product_id = refix_goldberg")
+        assert manifest.contains("file = steam_api64.dll|")
+        assert manifest.contains("steam_api64_original.dll")
+        assert !manifest.contains("steam_settings/")
+    }
+}
+
+test "suite switch and uninstall run from the recorded manifest" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        seed_suite_payload()?
+        let record = fixture_suite_record()
+        let deployed = deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Goldberg, .Linux, true, false),
+        )?
+        assert deployed.outcome.status == "applied"
+        assert read("/games/fixture/refix_mods/mod.dll") == "MOD"
+
+        let switched = deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Valve, .Linux, true, false),
+        )?
+        assert switched.plan.operation == "switch"
+        assert switched.outcome.status == "applied"
+        assert read("/games/fixture/steam_api64.dll") == "ONLINE64"
+        assert read("/games/fixture/winmm.dll") == "WINMM"
+        // The first original survives the switch untouched.
+        assert read("/games/fixture/steam_api64_original.dll") == "ORIGINAL64"
+        assert read("/games/fixture/ReFix.ini").contains("Mode = valve")
+
+        let dry = uninstall_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Valve, .Linux, true, true),
+        )?
+        assert dry.plan.operation == "uninstall"
+        assert dry.outcome.status == "dry_run"
+        assert read("/games/fixture/steam_api64.dll") == "ONLINE64"
+
+        let removed = uninstall_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Valve, .Linux, true, false),
+        )?
+        assert removed.outcome.status == "applied"
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert !exists("/games/fixture/winmm.dll")
+        assert !exists("/games/fixture/ReFix.ini")
+        assert !exists("/games/fixture/steam_appid.txt")
+        assert read("/games/fixture/saves/profile.sav") == "USER-SAVE"
+        // steam_settings identity is user-data tree: preserved.
+        assert read("/games/fixture/steam_settings/force_account_name.txt")
+            == "Valen\n"
+        assert !exists("/refix/suite-journal/instance-fixture-1.install.ini")
+        // No recorded manifest anymore: honest refusal, no guessing.
+        let again = try uninstall_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Valve, .Linux, true, false),
+        )
+        match again {
+            .Ok(_) => assert false
+            .Err(error) => assert error.code == "suite_manifest_missing"
+        }
+    }
+}
+
+test "suite deploy refuses over a legacy deployment without manifest" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        seed_suite_payload()?
+        std.sys.write_text(
+            "/games/fixture/ReFix.ini", "[Online]\nMode = goldberg\n",
+        )?
+        let record = fixture_suite_record()
+        let refused = try deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Goldberg, .Linux, false, false),
+        )
+        match refused {
+            .Ok(_) => assert false
+            .Err(error) => assert error.code == "suite_manifest_missing"
+        }
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        let dry = deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Goldberg, .Linux, false, true),
+        )?
+        assert dry.outcome.status == "dry_run"
+        assert std.text.join(dry.warnings, "\n")
+            .contains("no recorded install manifest")
+    }
+}
+
+test "windows external steps stay declarative: warning pending, fatal blocks" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        seed_suite_payload()?
+        let record = fixture_suite_record()
+        // LAN on Windows needs the interface generator pinned; the
+        // tree does not carry it, so planning refuses honestly.
+        let unpinned = try deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Goldberg, .Windows, false, false),
+        )
+        match unpinned {
+            .Ok(_) => assert false
+            .Err(error) => assert error.code == "missing_tool_pin"
+        }
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        // With the tool present in the tree it is pinned, planned
+        // and reported pending — never executed.
+        std.sys.write_text(
+            "/suite/bin/lan/generate_interfaces.exe", "GENIFACE",
+        )?
+        let result = deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Goldberg, .Windows, false, false),
+        )?
+        assert result.outcome.status == "applied_with_pending"
+        assert result.outcome.pending_external
+            .contains("goldberg.interfaces")
+        assert result.outcome.pending_external.contains("firewall.rules")
+        assert read("/games/fixture/steam_api64.dll") == "LAN64"
+        assert std.text.join(result.warnings, "\n")
+            .contains("external-windows:")
+    }
+    provide { std.sys.MemFs } {
+        seed_game()?
+        seed_suite_payload()?
+        // Unity Mono on Windows: the IL patch is a fatal external
+        // step, so the plan blocks before any mutation.
+        std.sys.Fs.make_dir_all("/games/fixture/Game_Data/Managed")?
+        std.sys.write_text(
+            "/games/fixture/Game_Data/Managed/Assembly-CSharp.dll", "IL",
+        )?
+        std.sys.Fs.make_dir_all("/suite/tools")?
+        std.sys.write_text("/suite/tools/Mono.Cecil.dll", "CECIL")?
+        let record = fixture_suite_record()
+        let result = deploy_suite_plan_for_instance(
+            "/", record,
+            fixture_suite_request(.Valve, .Windows, false, false),
+        )?
+        assert result.outcome.status == "blocked_external"
+        assert result.outcome.pending_external.contains("unity.il-patch")
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert !exists("/games/fixture/ReFix.ini")
+        assert result.install_manifest_path is .None
     }
 }

@@ -16,7 +16,7 @@ history, direct-archive runner, multi-depot runs through the bounded
 Rust depot sidecar or the opt-in in-process FFI), services (mods
 local/online with the BLU gate, Import DLCs, shortcuts/playtime,
 launcher/supervisor, BLU activation, secrets, update
-check/download/apply), a 75-command grouped CLI, and the GUI
+check/download/apply), a 82-command grouped CLI, and the GUI
 (Home/Library/Explore/Settings/InstanceDetail, dialogs/modals,
 command palette and surfaces, Big Picture, gamepad input,
 WebView2/WebKitGTK bridge). The known gaps that matter most are

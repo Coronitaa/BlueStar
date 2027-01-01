@@ -1,0 +1,157 @@
+/// Debug system consumer for `enableDebugSystem` (vía AN3).
+/// .NET semantics: the toggle enables the live debug console
+/// and diagnostic reports for support (`DebugLogService` sink +
+/// first-chance exception hook in `App.xaml.cs`, console/report/
+/// log-folder buttons in Settings). Blood has no Serilog sink
+/// or first-chance hook, so the honest equivalent here is a
+/// file sink the host writes lifecycle lines to while the
+/// setting is on (`<appData>/logs/bluestar-debug.log`, the .NET
+/// log folder) plus an on-demand diagnostic report the Settings
+/// row generates (`<appData>/logs/diagnostic-<unix>.txt`).
+/// With the setting off nothing is written and report
+/// generation refuses. Reports carry counts and setting flags
+/// only — never keys, tokens, paths of games, or URLs.
+namespace bluestar.services.debug_system
+
+/// Log directory under app data (`.NET`: `BlueStar/logs`).
+pub fn log_dir(app_data: str, separator: str) -> str {
+    "${app_data}${separator}logs"
+}
+
+pub fn debug_log_path(app_data: str, separator: str) -> str {
+    "${log_dir(app_data, separator)}${separator}bluestar-debug.log"
+}
+
+/// Appends one timestamped line to the debug log when enabled.
+/// Returns false (writing nothing) when disabled, when there is
+/// no app data, or when the write fails. Read-modify-write: the
+/// log is a support artifact, not a hot path, and Blood's Fs
+/// surface here has no append primitive in use elsewhere.
+pub fn debug_log(
+    enabled: bool,
+    app_data: str,
+    separator: str,
+    timestamp: str,
+    line: str,
+) -> bool needs { std.sys.Fs } {
+    if !enabled || app_data.trim().len() == 0 {
+        return false
+    }
+    let dir = log_dir(app_data, separator)
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    let path = debug_log_path(app_data, separator)
+let existing_opt: Option<str> = try {
+        std.sys.Fs.read_text(path)?
+    }
+    let existing = existing_opt ?? ""
+    // Bound the sink: keep the newest ~256 KiB so a long-lived
+    // debug session cannot grow the log without limit.
+    let kept = if existing.len() > 262144 {
+        existing[existing.len() - 262144..existing.len()].clone()
+    } else {
+        existing
+    }
+    match (try std.sys.write_text(
+        path, "${kept}[${timestamp}] ${line}\n")) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Facts a diagnostic report may carry. Counts and flags only.
+pub struct DiagnosticFacts {
+    pub timestamp: str = ""
+    pub platform: str = ""
+    pub language: str = ""
+    pub instance_count: u64 = 0
+    pub ready_count: u64 = 0
+    pub download_jobs: u64 = 0
+    pub settings: bluestar.storage.SettingsRecord =
+        bluestar.storage.default_settings()
+}
+
+/// The report text, pure: version/platform/language, library
+/// counts, and the AN3-relevant setting flags so support can
+/// see which consumers were on. No secrets, no paths.
+pub fn diagnostic_report_text(facts: DiagnosticFacts) -> str {
+    let s = facts.settings
+    let out = ""
+    out.push("BlueStar diagnostic report\n")
+    out.push("generated: ${facts.timestamp}\n")
+    out.push("platform: ${facts.platform}\n")
+    out.push("language: ${facts.language}\n")
+    out.push("instances: ${facts.instance_count} (${facts.ready_count} ready)\n")
+    out.push("download jobs: ${facts.download_jobs}\n")
+    out.push("settings:\n")
+    out.push("  pauseDownloadsWhilePlaying: ${s.pause_downloads_while_playing}\n")
+    out.push("  postDownloadPowerAction: ${bluestar.services.download_pump.normalize_power_action(s.post_download_power_action)}\n")
+    out.push("  deleteDepotsAfterInstall: ${s.delete_depots_after_install}\n")
+    out.push("  checkSystemRequirementsOnStartup: ${s.check_system_requirements_on_startup}\n")
+    out.push("  enableCommunityTelemetry: ${s.enable_community_telemetry}\n")
+    out.push("  enableDebugSystem: ${s.enable_debug_system}\n")
+    out.push("  enableRequirementsComparison: ${s.enable_requirements_comparison}\n")
+    move out
+}
+
+/// Writes the diagnostic report into the log folder and returns
+/// its path; `None` when the debug system is off, app data is
+/// missing, or the write fails (the caller notices honestly).
+pub fn generate_diagnostic_report(
+    app_data: str,
+    separator: str,
+    now_unix: i64,
+    facts: DiagnosticFacts,
+) -> Option<str> needs { std.sys.Fs } {
+    if !facts.settings.enable_debug_system
+        || app_data.trim().len() == 0 {
+        return .None
+    }
+    let dir = log_dir(app_data, separator)
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    let path = "${dir}${separator}diagnostic-${now_unix}.txt"
+    match (try std.sys.write_text(path, diagnostic_report_text(facts))) {
+        .Ok(_) => .Some(path.clone())
+        .Err(_) => .None
+    }
+}
+
+test "debug system writes only when enabled and reports flags" {
+    provide { std.sys.MemFs } {
+        // Off: no log, no report, no folder.
+        assert !debug_log(false, "/data", "/", "t0", "startup")
+        assert !(std.sys.Fs.exists("/data/logs")?)
+        let facts = DiagnosticFacts {
+            timestamp: "2027-01-01T00:00:00Z",
+            platform: "linux",
+            language: "es",
+            instance_count: 3,
+            ready_count: 2,
+            download_jobs: 1,
+        }
+        assert generate_diagnostic_report("/data", "/", 100, facts)
+            is .None
+        // On: lines append, report lands with the flags.
+        assert debug_log(true, "/data", "/", "t1", "startup")
+        assert debug_log(true, "/data", "/", "t2", "session ended")
+        let log = std.sys.Fs.read_text("/data/logs/bluestar-debug.log")?
+        assert log == "[t1] startup\n[t2] session ended\n"
+        facts.settings.enable_debug_system = true
+        facts.settings.enable_community_telemetry = true
+        let report = generate_diagnostic_report("/data", "/", 100, facts)
+        assert report == .Some("/data/logs/diagnostic-100.txt")
+        let text = std.sys.Fs.read_text("/data/logs/diagnostic-100.txt")?
+        assert text.contains("instances: 3 (2 ready)")
+        assert text.contains("enableDebugSystem: true")
+        assert text.contains("enableCommunityTelemetry: true")
+        assert text.contains("postDownloadPowerAction: none")
+        // No app data: honest refusal.
+        assert !debug_log(true, "", "/", "t3", "x")
+        assert generate_diagnostic_report("", "/", 100, facts) is .None
+    }
+}

@@ -92,6 +92,7 @@ fails with the list of candidates.
 | `downloads start <ref> [--depots <id,id>] [--wait] [--progress] [--dry-run]` | Start a download. `--depots` downloads only the listed depots instead of all of them. `--progress` prints one line per second to stderr: `[Phase] pct% label downloaded/total`. `--wait` blocks until the job ends and fails if the job failed. |
 | `downloads pause\|resume\|retry\|cancel <ref> [--dry-run]` | Control a job. |
 | `downloads clear-completed [--dry-run]` | Drop finished jobs from the list. |
+| `downloads clear-history [--dry-run]` | Clear the persisted download history. |
 | `depots list <ref>` | Depots of the instance: id, manifest id, installed size, download size, and whether the GUI preselects it (`preselected`). |
 
 Download progress is reported per operation phase: `Preparing`,
@@ -130,6 +131,8 @@ starts.
 | `refix profile-activate <ref> <profileId> [--dry-run]` | Activate a profile with a transactional save swap. |
 | `refix profile-import <ref> <profileId> [--dry-run]` | Assign an existing profile to the instance. |
 | `refix profile-progress <ref> <profileId> [--spanish]` | Achievement/progress summary of one profile for the instance: `Profiles/<id>/Stats/<appid>/stats.ini` merged with the cached `Achievements/<appid>/` schema (Spanish first with `--spanish`), playtime, stat count and the profile's `sync.ini` metadata. Read-only, as in .NET (ReFix writes `stats.ini`/`sync.ini`); no Steam id is emitted. |
+| `refix suite-deploy <ref> --option <id> [--dry-run]` | Full SuitePlan executor over the provisioned suite tree: deploy, or switch when a previous suite deployment recorded its install manifest. Filesystem steps run transactionally with the recovery journal under the ReFix profile root (`suite-journal/`); a successful run records the install manifest there for later switch/uninstall. External Windows steps (SteamStub unpacking, Unity IL patching, firewall rules, Goldberg interface generation) are declarative only: fatal ones block before any mutation (`blocked_external`), warning ones are reported in `pendingExternal`, none are executed or claimed. The payload manifest is self-pinned by hashing the local tree at plan time (no publisher manifest exists; the JSON `warnings` say so). Shipped game mods (`refix_mods/`) deploy only with active BLU. A legacy/reduced deployment with no recorded manifest is refused (`suite_manifest_missing`) until `emulator uninstall` clears it. |
+| `refix suite-uninstall <ref> --yes [--dry-run]` | Manifest-driven uninstall of a recorded suite deployment: removes exactly the recorded files (hash-checked), restores the recorded backups, preserves `saves/`, `steam_settings/` and `BepInEx/`, and deletes the install manifest. Without a recorded manifest it refuses (`suite_manifest_missing`) and points at `emulator uninstall`. Firewall rule removal stays declarative (`pendingExternal`). |
 
 ### DLCs
 
@@ -158,6 +161,10 @@ reads it from stdin or `BLUESTAR_NXM_LINK`, never as an argument.
 |---|---|
 | `mods list <ref>` | Installed mods. |
 | `mods install <ref> <file> [--dry-run] [--allow-low-confidence]` | Install a local mod file. |
+| `mods update <ref> <file> [--dry-run] [--allow-low-confidence]` | Update an already-installed local mod from a new copy of its source; refuses when the mod is not installed. |
+| `mods validate-key --provider curseforge\|nexus\|steam` | Validate the configured API key (personal override or environment) against the provider. The key never appears in the output. |
+| `fixes list <ref>` | Installed fix layers on the instance. |
+| `fixes uninstall <ref> <layerId> --yes [--dry-run]` | Remove one fix layer: restores backed-up originals and deletes files the layer added. |
 | `mods uninstall <ref> <modId> --yes [--dry-run]` | Remove a mod. |
 | `mods toggle <ref> <modId> --on\|--off` | Enable or disable a mod. |
 | `mods search <ref\|community> [query...] [--limit <n>]` | Search Thunderstore. The first argument is an instance reference or a community id. |
@@ -170,7 +177,7 @@ reads it from stdin or `BLUESTAR_NXM_LINK`, never as an argument.
 | `modpack apply <ref> <name> [--dry-run]` | Apply a modpack: enable its mods, disable other managed mods, report missing ones. |
 | `modpack default <ref> [--dry-run]` | Clear the active modpack marker (does not re-enable anything). |
 | `modpack delete <ref> <name> --yes [--dry-run]` | Delete a modpack. |
-| `modpack import <ref> <zip> [--dry-run]` | Import a modpack ZIP. |
+| `modpack import <ref> <zip> [--dry-run]` | Import a modpack ZIP. `--dry-run` parses and validates the ZIP and reports the pack it would import. |
 | `modpack export <ref> <name> --out <zip> [--overwrite] [--dry-run]` | Export a modpack ZIP. |
 | `mods loader-releases <ref> --loader bepinex\|ue4ss [--prereleases]` | Loader releases installable for the instance (builtin fallback offline). |
 | `mods loader-install <ref> --loader bepinex\|ue4ss [--version <v>] [--prereleases] [--dry-run]` | Install/update the mod loader, preserving existing mods and config. SHA-256 is verified when GitHub publishes a digest; otherwise the result declares `digestVerified: false`. |
@@ -196,7 +203,7 @@ echo "YOUR-CODE" | BlueStar cli blu activate --json
 
 | Command | Description |
 |---|---|
-| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
+| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut, and already-local artwork (custom grid banner, banner and icon) is deployed into each Steam profile's grid folder; downloading artwork from Steam's CDN is not ported yet. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
 | `settings show` | Current settings, secrets redacted. |
 | `settings get <key>` | One setting, secrets redacted. |
 | `settings set <key> <value> [--dry-run]` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`. Booleans accept `true/on/yes/1` and `false/off/no/0`. |
