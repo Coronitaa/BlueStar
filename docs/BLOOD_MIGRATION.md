@@ -12,13 +12,21 @@ Estados: `pendiente` · `en curso` · `portado` (código Blood escrito) ·
 
 ## Toolchain pineado
 
-- **Blood 0.0.28** (último release oficial al 2026-12-30; el clon de
-  referencia `anomalyco/blood@c0fea66` es post-0.0.28 y no hay release
-  0.0.29). Pin en `blood/package.blood`: `toolchain: "0.0.28"`.
+- **Blood 0.0.28** pineado (`toolchain: "0.0.28"` en
+  `blood/package.blood`). v0.0.29 salió el 2026-12-31 (tag
+  `e81cbcb1…`); evaluado en vía V y **no** adoptado todavía: 717
+  commits, 365 reglas de migración, 193 firmas removidas — es
+  migración con `blood rewrite` + suite en tres targets, no bump.
+  Targets sin cambios (linux x64/arm64, windows x64; sin
+  windows-arm64). Hashes y riesgos (`zip` validate_paths,
+  `crypto.awslc` caps, lint nuevo) en `docs/ci/README.md`.
 - Instalación verificada en VM Linux x86_64: instalador oficial
   `https://blood-lang.org/install.sh` auditado antes de ejecutar
-  (SHA-256 `29e42b57…b526251`); baja el tarball del release de GitHub,
-  verifica SHA-256 fail-closed y no pide sudo. Artefacto
+  (SHA-256 original `29e42b57…b526251`, el script del tag v0.0.28;
+  re-auditado en vía V el script actual `aa370ee4…a6e`, que es el del
+  tag v0.0.29 y el pin vigente en `docs/ci/` — diff solo en el
+  mensaje final); baja el tarball del release de GitHub, verifica
+  SHA-256 fail-closed y no pide sudo ni telemetría. Artefacto
   `blood-0.0.28-linux-x86_64.tar.gz`, SHA-256
   `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`.
 - Smoke verificado: `blood check` ok, `blood test` 2/2, `blood lint`
@@ -736,3 +744,24 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     hash de install.sh por re-auditar, licencias
     wgpu/WebView2Loader sin texto completo, paridad
     pixel/animaciones BLU).
+
+27. Vía V CI/licencias (2026-12-31, sobre e8e842d): re-auditoría de
+    `install.sh` cerrada — el hash rotado era el script del tag
+    v0.0.29 (`aa370ee4…a6e`, pin ya vigente en los 4 workflows de
+    `docs/ci/`); diff vs v0.0.28 solo en el mensaje final, red/
+    checksums fail-closed/escrituras bajo `--root`/sin sudo ni
+    telemetría re-auditados. v0.0.29 evaluado y no adoptado (717
+    commits, 365 reglas de migración, 193 firmas removidas; hashes
+    de `install.ps1` y riesgos documentados en `docs/ci/README.md`
+    para cuando se haga la migración con `blood rewrite`).
+    Licencias vendorizadas con textos oficiales y SHA-256 en cada
+    NOTICE: wgpu-native v29.0.1.1 MIT
+    (`c7fea58d…aeb4`) + Apache-2.0 (`a6cba85b…ff9`) en
+    `blood/tools/licenses/wgpu-native/`, WebView2Loader BSD-3 del
+    NuGet 1.0.2903.40 (`0af8f1b8…ca55`) en
+    `blood/tools/licenses/WebView2Loader/`; `--strict-licenses`/
+    `-StrictLicenses` en verde y exigido en
+    `docs/ci/package-blood.yml` (Windows sigue continue-on-error).
+    Sin workflows activados. Brechas: ningún workflow corrió en
+    GitHub; strict Windows no bloquea por experimental; subir
+    wgpu/WebView2/Blood exige re-vendorizar/re-auditar.

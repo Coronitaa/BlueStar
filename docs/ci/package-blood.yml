@@ -94,6 +94,7 @@ jobs:
             --arch "${{ matrix.arch }}" \
             --engine-src engine/rust \
             --require-appimage \
+            --strict-licenses \
             --out dist/blood
       - name: Smoke test from clean dir
         run: |
@@ -150,7 +151,7 @@ jobs:
         env:
           BLOOD_TOOLCHAIN: local
         run: |
-          pwsh packaging/blood/package-windows.ps1 -Arch x64 -EngineSrc engine\rust
+          pwsh packaging/blood/package-windows.ps1 -Arch x64 -EngineSrc engine\rust -StrictLicenses
       - name: Smoke test from clean dir
         shell: pwsh
         run: |
