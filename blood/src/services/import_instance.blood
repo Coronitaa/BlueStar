@@ -37,6 +37,10 @@ pub struct ImportCandidate {
     pub platform_app_id: str = ""
     pub executable_path: str = ""
     pub source_archive_path: str = ""
+    /// InstanceStatus code stamped on the new record: Ready (2) for
+    /// imports of games already on disk, NotInstalled (0) for
+    /// `instances create` entries awaiting a download.
+    pub status_code: i64 = 2
 }
 
 /// Structured import result. `code` is stable for the host:
@@ -386,7 +390,7 @@ priv fn record_for_candidate(
     record.install_path = trim_trailing_separators(candidate.install_path)
     record.created_at = stamp.clone()
     record.updated_at = stamp
-    record.status_code = 2
+    record.status_code = candidate.status_code
     record.origin_code = if candidate.origin_code >= 0
         && candidate.origin_code <= 4 {
         candidate.origin_code
@@ -423,7 +427,7 @@ priv fn instance_json(record: bluestar.storage.GameInstanceRecord) -> str {
         "  \"schemaVersion\": 1,",
         "  \"createdAt\": ${std.json.encode<str>(record.created_at)},",
         "  \"updatedAt\": ${std.json.encode<str>(record.updated_at)},",
-        "  \"status\": 2,",
+        "  \"status\": ${record.status_code},",
         "  \"origin\": ${record.origin_code},",
         "  \"platformAppId\": ${opt_json(record.platform_app_id)},",
         "  \"executablePath\": ${opt_json(record.executable_path)},",

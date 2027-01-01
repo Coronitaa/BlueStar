@@ -148,7 +148,7 @@ conflicten; la cronología conserva la historia.
 | 3 | **BigPicture alcanzable (vía AC)**: `Screen.BigPicture` full-screen, entrada en nav + palette (gate por setting), datos reales de biblioteca/catálogo (`set_items`, vacío real no muestra fixtures), efectos ruteados (launch/stop/install→Detail/search→Explore/settings/exit, drawer/sheet) y coordinador gamepad evdev/XInput con mailbox + tick de hold; hold Back/Guide fuera abre BigPicture. Queda: artwork (rects por hue), shutdown no ejecutado (notice honesto del host), filtros→Explore por término, gamepad en hardware y paridad pixel sin verificar | `gui/home.blood`, `gui/bigpicture.blood`, `gui/main.blood` | hardware + artwork |
 | 4 | **Importar importa (vía AC)**: servicio `services/import_instance.blood` — scan Steam (libraryfolders+appmanifest, excluidos fuera), Epic (`%ProgramData%` manifests `.item`), Microsoft/XboxGames (sin caminar `WindowsApps` por ACL, notice honesto), carpeta (metadata `instance.json` si parsea, sin moverla) y ZIP (validación zip-slip/duplicados antes de inflar, wrapper, límites 1 GiB/20k entradas/4 GiB inflado por dep in-memory, destino `imports/<slug>-<hash>` sin pisar); id determinístico GUID, duplicado por ruta/source-archive/origen+platform, persistencia atómica `instance.json`, host pliega records/cards/covers. Queda: drag-and-drop sin API en `ui`, Epic/Microsoft reales en Windows sin verificar | `services/import_instance.blood`, `gui/home.blood`, `gui/main.blood` | drag-and-drop (toolchain) |
 | 5 | **Acciones Detail/Settings ruteadas (vía AC)**: Import DLCs (selección+método en el efecto, payload provisionado lazy vía AB o legacy tools/cache, `payload_unavailable` honesto si la provisión falla, persistencia de flags), deploy/uninstall emulador (option id, switch preservando DLC como CLI), scan prerequisites (walk acotado + lista en tab), OpenFolder (explorer/xdg-open/open), FindSimilar→Explore, CopyLogs→clipboard por stdin (texto scrubbeado del log de Home), LaunchAdditional→segundo intent supervisado; Settings `clear_cache`/download-dir (picker→`SetDownloadDirectory`+persist)/api-keys (editor personal Advanced)/download-server (notice localizado) sin ids crudos. Queda: clipboard/opener reales por plataforma y provisión de payloads en vivo sin verificar | `gui/detail.blood`, `gui/home.blood`, `gui/main.blood`, `services/emulator_dlc.blood` | verificación plataforma |
-| 6 | **CLI: 14 comandos `not_ported`** sin enumerar en el mapa: `instances clone\|delete\|import\|create\|update`, `catalog suggest\|metadata\|dlc\|events\|tags`, `refix show\|check-update\|releases\|update-outdated`, más REPL y `--depotdownloader`. Paridad GUI↔CLI de mods incumplida (CLI solo Thunderstore/local; su `Context` ni transporta claves) y `docs/CLI.md` desactualizado (`updates install`, `settings get`, catálogo local) | `cli.blood` dispatch, `docs/CLI.md` | chicos: `catalog metadata\|dlc\|tags`, `instances update\|delete`, `refix show`, docs (1 slice); mods online CLI 2–3; create/import/clone con serializador fresco 1–2 |
+| 6 | ~~**CLI: 14 comandos `not_ported`**~~ cerrado en vía AD: `instances clone\|delete\|import\|create\|update` (clone parchea el JSON almacenado con id/nombre nuevos y playtime reseteado; delete con `--yes`/`--delete-files` y guardas home/raíz; import carpeta/ZIP vía `import_instance` con overrides; create NotInstalled con dedupe por appId; update byte-preserving), `catalog suggest` local, `metadata`/`dlc` appdetails en vivo + local, `events` secciones featured de la tienda, `tags` conteos locales + diccionario Steam (`services/catalog_online.blood`), `refix show` (INI con SteamId redactado), `check-update`/`releases`/`update-outdated` (refresh de suite + redeploy por instancia). REPL interactivo (`json on\|off`, `exit`/`quit`, comillas) y `--depotdownloader` reenviando argv al motor sidecar (sin engine, `not_ported` honesto; auth cuenta/QR sigue sin portar en el motor). Paridad mods GUI↔CLI: `mods search --provider` (4 proveedores), `mods install-online`, `mods manual` (nxm por stdin/env) y grupo `modpack list\|create\|apply\|default\|delete\|import\|export`, todo tras gate BLU con claves personal>env>bundled resueltas en el entry. `docs/CLI.md` reescrito contra el dispatch real. Queda: verificación en vivo (appdetails/tags/events/releases y providers con claves reales) y snapshot del REPL sin refresco entre comandos | `cli.blood`, `main.blood`, `services/catalog_online.blood`, `docs/CLI.md` | verificación |
 | 7 | **Módulos puros sin caller**: `refix_suite` (perfiles/saves/pasos Windows), `launcher/compat` y `steam_local` (locator/health/biblioteca), proveedores de manifests (parsers sin orquestación en el camino de descarga), loaders BepInEx/UE4SS (solo parsers de releases), ratings de comunidad (`ratingsPorted:false` con parser existente) | `services/`, `launcher/`, `downloads/manifests.blood` | 1 slice por módulo cableado |
 | 8 | **Verificación que falta, no código**: build+run Windows/arm64, runtime WebView2/WebKitGTK real (embedding bloqueado por `ui` sin HWND), gamepad en hardware, BLU/claves/búsquedas con claves reales, auth Steam con cuenta/QR y Workshop depot en el motor, paridad pixel/animaciones BLU | matriz de plataformas | CI de Valen + su prueba física; código 1 slice por plataforma |
 
@@ -1171,3 +1171,28 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     GUI↔CLI y módulos puros sin caller, en paralelo a la
     prueba Windows de Valen y la activación de la CI de menor
     riesgo.
+39. Vía AD, CLI restante (2027-01-01, sobre `2f88e63`): los 14
+    comandos `not_ported` portados — `instances
+    clone|delete|import|create|update`, `catalog
+    suggest|metadata|dlc|events|tags` (nuevo
+    `services/catalog_online.blood`: diccionario de tags y
+    secciones featured de la tienda, parsers puros tolerantes),
+    `refix show|check-update|releases|update-outdated` — más
+    REPL interactivo (stdin a EOF, `json on|off`, comillas) y
+    `--depotdownloader` reenviando argv al motor sidecar (sin
+    engine, `not_ported` honesto). Paridad mods GUI↔CLI:
+    `mods search --provider` (Thunderstore/CurseForge/Nexus/
+    Workshop), `mods install-online`, `mods manual` (nxm por
+    stdin/env, nunca argv) y grupo `modpack
+    list|create|apply|default|delete|import|export`, todo tras
+    gate BLU con claves personal>env>bundled resueltas en el
+    entry y reactor estricto en grupos con claves/contenido.
+    `docs/CLI.md` reescrito contra el dispatch real (incl.
+    `catalog show|explore`, `settings get`, `updates install`
+    y limitaciones reales). Evidencia: `blood check` ok, suite
+    completa 622/622 (618 base + 4 nuevos), `blood lint` solo
+    advices, IR linux-arm64 y windows-x64 de 278 shards cada
+    uno. Brechas: verificación en vivo (appdetails/tags/
+    events/releases y providers con claves reales), snapshot
+    del REPL sin refresco entre comandos, auth cuenta/QR y
+    Workshop depot siguen sin portar en el motor.

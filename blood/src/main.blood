@@ -543,6 +543,45 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             dispatch_args.push(arg.clone())
         }
     }
+    // Mod provider API keys for the CLI (vía AD): personal secure
+    // storage > environment > bundled, the same resolution the
+    // GUI host runs (vía W). Values travel in the context only;
+    // dispatch sends them as headers and never prints them.
+    let cli_secret_store = bluestar.services.personal_keys.store_for(
+        app_data.clone() ?? "",
+        os,
+    )
+    let cli_exe_dir = match self_path {
+        .Some(path) => bluestar.services.shortcuts.parent_dir(path)
+        .None => ""
+    }
+    let cli_bundled = bluestar.services.personal_keys.bundled_keys(
+        cli_exe_dir,
+        os,
+        env_value("BLUESTAR_SECRETS_KEY"),
+    )
+    let cli_keys = provide {
+        bluestar.services.secrets.DpapiSys,
+        bluestar.services.secrets.LiveDpapi,
+    } {
+        (
+            bluestar.services.personal_keys.resolve_provider_key(
+                cli_secret_store, .CurseForge,
+                env_value("BLUESTAR_CURSEFORGE_API_KEY"),
+                cli_bundled.0.clone(),
+            ),
+            bluestar.services.personal_keys.resolve_provider_key(
+                cli_secret_store, .NexusMods,
+                env_value("BLUESTAR_NEXUSMODS_API_KEY"),
+                cli_bundled.1.clone(),
+            ),
+            bluestar.services.personal_keys.resolve_provider_key(
+                cli_secret_store, .Steam,
+                env_value("BLUESTAR_STEAM_API_KEY"),
+                .None,
+            ),
+        )
+    }
     let context = bluestar.cli.Context {
         os_name: os.display_name(),
         architecture: bluestar.platform.current_arch(),
@@ -587,6 +626,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         wineserver: wineserver,
         compat_prefix_root: compat_prefix_root,
         settings_path: settings_path,
+        curseforge_api_key: cli_keys.0.clone(),
+        nexus_api_key: cli_keys.1.clone(),
+        steam_api_key: cli_keys.2.clone(),
+        nxm_link_env: env_value("BLUESTAR_NXM_LINK"),
     }
     // HTTP wiring for `downloads start` (direct archives). The runner
     // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain
@@ -610,6 +653,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     if words.len() >= 1 && words[0] == "updates" {
         blu_command = true
     }
+    // Commands carrying API keys in headers (mods/modpack/workshop)
+    // or fetching installable/store content (catalog/refix) run
+    // under the strict reactor too; only direct-archive downloads
+    // keep the permissive loopback path.
+    if words.len() >= 1 && (words[0] == "mods" || words[0] == "modpack"
+        || words[0] == "workshop" || words[0] == "catalog"
+        || words[0] == "refix") {
+        blu_command = true
+    }
+    // Interactive REPL: `BlueStar cli` with no command (or bare
+    // invocation) reads commands from stdin until exit/EOF. The
+    // strict reactor applies: a REPL session may run any command.
+    let repl_mode = dispatch_args.len() == 0
+        || (dispatch_args.len() == 1
+            && (dispatch_args[0] == "cli" || dispatch_args[0] == "--cli"))
+    if repl_mode {
+        blu_command = true
+    }
     // No decompression layer: the .NET handler does not auto-decode
     // content-encoding either, and an archive must land byte-exact.
     // TLS is `tls.awslc` (AWS-LC via FFI, verified on linux-x64 in
@@ -619,6 +680,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     // `tls.Unaudited` backend is not wired here. Roots come from the
     // OS trust store (`TrustStore.system()`); there is no custom-CA or
     // insecure mode in the HTTP client config.
+    if repl_mode {
+        return provide {
+            std.sys.Host,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            bluestar.downloads.depot_ffi.Engine,
+            bluestar.downloads.depot_ffi.Live,
+            std.tasks.PoolTasks,
+            http.Client.Reactor(http.ClientReactorConfig {
+                allow_http: false,
+                allow_private_ips: false,
+            }),
+            http.Client.Redirects(http.RedirectConfig {}),
+        } {
+            bluestar.cli.repl(context)
+        }
+    }
     let outcome = provide {
         std.sys.Host,
         http.DnsLookup,
