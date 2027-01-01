@@ -888,7 +888,7 @@ priv fn run_picker(kind: str, filter: str) -> Option<str>
 pub fn host_pump(box_id: u64) -> u64
     needs {
         std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-        http.Client,
+        http.Client, bluestar.services.secrets.Dpapi,
     }
 {
     if box_id == 0 { return 0 }
@@ -1811,7 +1811,7 @@ priv fn execute_surface_job(
     secret_store: bluestar.services.secrets.SecretStore,
     bundled_curseforge_key: Option<str>,
     bundled_nexus_key: Option<str>,
-) -> SurfaceResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+) -> SurfaceResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, bluestar.services.secrets.Dpapi } {
     let effect = job.effect
     let record = job.record
     let kind = effect.kind.clone()
@@ -2201,7 +2201,7 @@ priv fn host_mods_config(
     bundled_curseforge_key: Option<str>,
     bundled_nexus_key: Option<str>,
 ) -> bluestar.services.host_mods.HostModsConfig
-needs { std.sys.Fs, std.sys.Process } {
+needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
     let config = bluestar.services.host_mods.host_mods_config(
         if cache_dir.len() > 0 {
             cache_dir.clone()
@@ -2359,7 +2359,7 @@ priv fn create_shortcuts_host(
 
 pub fn screen_pump(
     box_id: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, bluestar.services.secrets.Dpapi } {
     if box_id == 0 { return 0 }
     let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bool, Option<bluestar.services.host_desktop.UpdateBannerInfo>, str, Option<str>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>)>(box_id, { mut box =>
         let records = std.mem.take(mut box.settings_queue)
@@ -3457,6 +3457,7 @@ pub fn run(
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random,
     std.tasks.Tasks,
     ui.WindowHost, bluestar.platform.webview.WebViewHost, http.Client,
+    bluestar.services.secrets.Dpapi,
 } {
     let use_fixtures = host.use_fixtures
     let blu_config = host.blu_config.clone()
@@ -3756,6 +3757,8 @@ pub fn main() -> u8 needs {
         std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
         std.tasks.PoolTasks, ui.WindowHost,
         bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+        bluestar.services.secrets.DpapiSys,
+        bluestar.services.secrets.LiveDpapi,
         http.Client.Reactor(http.ClientReactorConfig {
             allow_http: false,
             allow_private_ips: false,
@@ -3932,6 +3935,7 @@ test "gui screen effects persist settings and add explore instance" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
         ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
     } {
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
         let _ = try std.sys.write_text(
@@ -4008,7 +4012,7 @@ test "gui webview host without a runtime reports unavailable and close settles" 
 }
 
 test "gui host pump deletes instance, persists detail mutation, greeting" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess, bluestar.services.secrets.NoDpapi } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
         let _ = try std.sys.write_text(
@@ -4140,6 +4144,7 @@ test "gui explore online mailbox ranks covers details and cooldown" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
         ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
     } {
         let state = initial_state(.Some("/data/BlueStar"), false)
         state.explore_state.store_list = .Some("globaltopsellers")
@@ -4263,6 +4268,7 @@ test "gui surface host executes modpack export shortcuts and browser refusal" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
         ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
     } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
@@ -4359,6 +4365,7 @@ test "gui personal api key save delete through settings and host pump" {
         std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
         http.Client.Stub(.empty()),
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
     } {
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
         let _ = try std.sys.write_text(

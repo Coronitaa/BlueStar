@@ -433,6 +433,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
             std.tasks.PoolTasks, ui.WindowHost,
             bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+            bluestar.services.secrets.DpapiSys,
+            bluestar.services.secrets.LiveDpapi,
             http.Client.Reactor(http.ClientReactorConfig {
                 allow_http: false,
                 allow_private_ips: false,

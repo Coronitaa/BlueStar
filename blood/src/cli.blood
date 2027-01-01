@@ -1887,21 +1887,71 @@ needs {
             )
         }
         engine = if context.depot_ffi { "rust-ffi" } else { "rust-sidecar" }
+        // Depot-specific overrides (manifest file/id, depot key)
+        // name exactly one depot: applying them to every selected
+        // depot would fetch the wrong manifest/key for the rest.
+        if selected_ids.len() > 1
+            && (context.depot_manifest_file is .Some(_)
+                || context.depot_key_hex is .Some(_)
+                || context.depot_manifest_id > 0) {
+            return failure(
+                json,
+                command,
+                "usage",
+                "Manifest/key overrides apply to a single depot; select one with --depots <id> or drop the override to download all ${selected_ids.len()} depots.",
+                "null",
+            )
+        }
         let secret_dir = match context.app_data {
             .Some(dir) => "${dir}${context.separator}depot-keys"
             .None => ".bluestar-depot-keys"
         }
-        bluestar.downloads.runner.run_depot(
-            mut queue, mut store, instance.clone(), run_config,
+        // Every selected depot runs, in record order (audit Z:
+        // this used to run only selected_ids[0] and still mark
+        // the instance Ready, leaving multi-depot games
+        // incomplete). Ready/history persist only on the last
+        // depot, so a failure mid-way never stamps a partial
+        // install Ready on disk.
+        let depot_outcome: Option<bluestar.downloads.runner.RunOutcome> = .None
+        let total_downloaded: u64 = 0
+        let total_bytes_all: u64 = 0
+        let all_installed: Vec<str> = []
+        let current_history = run_config.history.clone()
+        for index in 0..selected_ids.len() {
+            let depot_id = selected_ids[index]
+            let last_depot = index + 1 == selected_ids.len()
+            let depot_config = bluestar.downloads.runner.RunConfig {
+                separator: run_config.separator.clone(),
+                instance_json_path: if last_depot {
+                    run_config.instance_json_path.clone()
+                } else {
+                    .None
+                },
+                history_path: if last_depot {
+                    run_config.history_path.clone()
+                } else {
+                    .None
+                },
+                history: current_history.clone(),
+                timestamp: run_config.timestamp.clone(),
+                max_speed_kbps: run_config.max_speed_kbps,
+                schedule_enabled: run_config.schedule_enabled,
+                schedule_start_minute: run_config.schedule_start_minute,
+                schedule_end_minute: run_config.schedule_end_minute,
+                now_minute: run_config.now_minute,
+                progress_to_stderr: run_config.progress_to_stderr,
+            }
+            let current = bluestar.downloads.runner.run_depot(
+            mut queue, mut store, instance, depot_config,
             bluestar.downloads.depot_sidecar.DepotSidecarConfig {
                 program: (context.depot_engine_path ?? "").clone(),
                 app_id: instance.app_id,
-                depot_id: selected_ids[0],
+                depot_id: depot_id,
                 manifest_file: context.depot_manifest_file.clone(),
                 install_path: instance.install_path.clone(),
                 cdn_base: context.depot_cdn_base.clone(),
                 depot_key_hex: context.depot_key_hex.clone(),
-                secret_dir: secret_dir,
+                secret_dir: secret_dir.clone(),
                 extra_env: context.depot_env.clone(),
                 timeout_ms: context.depot_timeout_ms,
                 cancel_after_ms: context.depot_cancel_after_ms,
@@ -1911,7 +1961,7 @@ needs {
             if context.depot_ffi {
                 .Some(bluestar.downloads.depot_ffi.DepotFfiConfig {
                     app_id: instance.app_id,
-                    depot_id: selected_ids[0],
+                    depot_id: depot_id,
                     branch: (context.depot_branch ?? "").clone(),
                     manifest_id: if context.depot_manifest_id > 0 {
                         .Some(context.depot_manifest_id)
@@ -1937,7 +1987,46 @@ needs {
             } else {
                 bluestar.downloads.runner.Control.Continue
             } },
-        )
+            )
+            total_downloaded += current.downloaded_bytes
+            total_bytes_all += current.total_bytes
+            for file in current.installed_files {
+                all_installed.push(file.clone())
+            }
+            current_history = current.history.clone()
+            let settled = current.status is .Completed
+            depot_outcome = .Some(current)
+            if !settled {
+                break
+            }
+        }
+        let final_outcome = match depot_outcome {
+            .Some(value) => value
+            .None => bluestar.downloads.runner.run_depot(
+                mut queue, mut store, instance.clone(), run_config,
+                bluestar.downloads.depot_sidecar.DepotSidecarConfig {
+                    program: "",
+                    app_id: instance.app_id,
+                    depot_id: 0,
+                    manifest_file: .None,
+                    install_path: instance.install_path.clone(),
+                    cdn_base: .None,
+                    depot_key_hex: .None,
+                    secret_dir: secret_dir.clone(),
+                    extra_env: [],
+                    timeout_ms: 0,
+                    cancel_after_ms: 0,
+                    cancel_grace_ms: 0,
+                    max_downloads: 8,
+                },
+                .None,
+                { _job => bluestar.downloads.runner.Control.Cancel },
+            )
+        }
+        final_outcome.downloaded_bytes = total_downloaded
+        final_outcome.total_bytes = total_bytes_all
+        final_outcome.installed_files = all_installed
+        move final_outcome
     }
     let final_status = outcome.status.name()
     if outcome.status is .Failed || outcome.status is .Canceled {
@@ -5120,6 +5209,23 @@ test "downloads start FFI opt-in needs no engine program" {
     assert outcome.stderr.contains("\"code\":\"download_failed\"")
     assert outcome.stderr.contains("Depot FFI engine is not wired")
     assert !outcome.stderr.contains("not_ported")
+}
+
+test "downloads start multi-depot override is usage, never partial Ready" {
+    // Audit Z: a manifest/key override names one depot. With two
+    // selected depots the run must refuse up front instead of
+    // downloading one depot and stamping the instance Ready.
+    let context = fixture_context()?
+    context.settings = .Some(bluestar.storage.default_settings())
+    context.depot_engine_path = .Some("/opt/bluestar/DepotDownloaderMod")
+    context.depot_manifest_file = .Some("/fixtures/one.manifest")
+    let outcome = dispatch_test(
+        ["downloads", "start", "Fixture Ready", "--wait", "--json"],
+        context,
+    )
+    assert outcome.exit_code == 2
+    assert outcome.stderr.contains("apply to a single depot")
+    assert outcome.stderr.contains("download all 2 depots")
 }
 
 test "downloads control is a no-op success without a job" {

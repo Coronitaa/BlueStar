@@ -42,7 +42,7 @@
 /// log skips it) and never shown again once saved. Deleting
 /// emits `DeletePersonalKey`; the configured flag only flips when
 /// the host reports back via `SetPersonalKeyStatus`, so a failed
-/// save (e.g. Windows DPAPI not ported yet) never fakes success.
+/// save (e.g. DPAPI unavailable) never fakes success.
 /// The legacy `*_configured` flags in the record stay untouched:
 /// they describe the old plain settings.json values, which this
 /// screen neither reads nor writes.

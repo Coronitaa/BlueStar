@@ -360,7 +360,24 @@ pub fn load_settings(path: str) -> SettingsLoad needs { std.sys.Fs } {
         }
     }
     match (try parse_settings(text)) {
-        .Ok(settings) => SettingsLoad { settings: settings, source: .Loaded, warning: .None }
+        .Ok(settings) => {
+            // LoadSettings migrations run on every load (audit Z:
+            // migrate_settings existed but no production caller
+            // applied it). The bundled-key removal needs the
+            // bundled secret, which storage must not know, so it
+            // stays with the caller; the rest is pure. Persist
+            // best-effort only when something changed, like .NET;
+            // a failed rewrite keeps the migrated record in
+            // memory and the original file untouched.
+            let migration = migrate_settings(settings, false)
+            if migration.changed {
+                match (try persist_settings(path, migration.settings.clone(), .None)) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            SettingsLoad { settings: migration.settings, source: .Loaded, warning: .None }
+        }
         .Err(error) => SettingsLoad {
             settings: default_settings(),
             source: .Recovered,

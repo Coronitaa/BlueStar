@@ -6,7 +6,10 @@
 # produce solo el portable Blood: bluestar.exe + motor Rust sidecar
 # (DepotDownloaderMod.exe), su DLL FFI, WebView2Loader.dll junto al exe,
 # licencias (GPL-3, wgpu-native, WebView2Loader), README y checksums.
-# Inno/MSIX/firma quedan como brecha documentada (docs/PACKAGING.md).
+# Con -BuildSetup además compila el instalador Inno
+# (packaging/blood/installer-blood.iss, mismo AppId que el .NET) desde
+# un stage setup persistente sin .portable; MSIX/firma siguen brecha
+# documentada (docs/PACKAGING_WINDOWS.md).
 # wgpu_native.dll NO se empaqueta todavía: falta verificar con dumpbin
 # real qué importa bluestar.exe en Windows (ver docs/PACKAGING.md).
 #
@@ -50,6 +53,9 @@ param(
     [switch] $NoEngine,
     [switch] $RequireWebView2Loader,
     [switch] $StrictLicenses,
+    [switch] $BuildSetup,
+    [string] $InnoCompiler = $env:INNO_COMPILER,
+    [string] $WebView2Bootstrapper = "",
     [switch] $DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -80,7 +86,10 @@ if ($Arch -eq "arm64") {
     Write-Warning "Windows arm64 es solo cross/ABI-check en Blood 0.x; el portable arm64 no es target de entrega (docs/BLOOD_MIGRATION.md)."
 }
 
-$stem = "BlueStar-v$Version-blood-win-$Arch-portable"
+# Nombre público que el updater busca (sufijo -portable-win-<arch>.zip);
+# el stem anterior -blood-win-<arch>-portable no matcheaba.
+$stem = "BlueStar-v$Version-Portable-win-$Arch"
+$setupStem = "BlueStar-v$Version-Setup-win-$Arch"
 if (-not $WebView2Loader) {
     $WebView2Loader = Join-Path $nativeDir "webview\vendor\$Arch\WebView2Loader.dll"
 }
@@ -104,6 +113,10 @@ if ($DryRun) {
     }
     Write-Host "[dry-run] 4. stage: bluestar.exe, DepotDownloaderMod.exe, lib/ FFI, WebView2Loader.dll desde $WebView2Loader, LICENSE, LICENSE-DepotDownloaderMod (si hay motor), LICENSE-wgpu-native.md, LICENSE-WebView2Loader.md (+ textos en licenses/ si se encuentran), README, VERSION, SHA256SUMS, .portable"
     Write-Host "[dry-run] 5. $Out\$stem.zip reproducible (entradas ordenadas, mtime SOURCE_DATE_EPOCH) + .sha256 + SHA256SUMS de esta corrida"
+    if ($BuildSetup) {
+        Write-Host "[dry-run] 6. stage setup persistente $Out\stage-win-$Arch-setup (base sin .portable/README + prerequisites\MicrosoftEdgeWebview2Setup.exe si -WebView2Bootstrapper) y SHA256SUMS interno regenerado"
+        Write-Host "[dry-run] 7. ISCC /DMyAppVersion=$Version /DAppArch=$Arch /DStageDir=<stage setup> packaging\blood\installer-blood.iss -> $Out\$setupStem.exe + .sha256; SHA256SUMS combinado zip+Setup"
+    }
     Write-Host "[dry-run] nota: wgpu_native.dll no se empaqueta hasta verificar imports con dumpbin real."
     return
 }
@@ -376,6 +389,64 @@ try {
         "$hash  $stem.zip`n", [System.Text.Encoding]::ASCII)
     Write-Host "==> $zip ($([math]::Round((Get-Item $zip).Length / 1MB, 2)) MB)"
     Write-Host "    sha256 $hash"
+
+    # --- Setup Inno opcional: stage compartido, variante setup ---------------
+    # Misma base que el portable menos .portable/README (solo portable),
+    # más prerequisites\ con el bootstrapper Evergreen si se pasó. El
+    # stage setup queda persistente en $Out para inspección/ISCC manual.
+    if ($BuildSetup) {
+        $setupStage = Join-Path $Out "stage-win-$Arch-setup"
+        if (Test-Path $setupStage) { Remove-Item $setupStage -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $setupStage | Out-Null
+        Copy-Item (Join-Path $stage "*") $setupStage -Recurse -Force
+        Remove-Item (Join-Path $setupStage ".portable") -Force -ErrorAction SilentlyContinue
+        Remove-Item (Join-Path $setupStage "README.md") -Force -ErrorAction SilentlyContinue
+        if ($WebView2Bootstrapper) {
+            if (-not (Test-Path $WebView2Bootstrapper)) {
+                throw "-WebView2Bootstrapper no existe: $WebView2Bootstrapper"
+            }
+            New-Item -ItemType Directory -Force -Path (Join-Path $setupStage "prerequisites") | Out-Null
+            Copy-Item $WebView2Bootstrapper (Join-Path $setupStage "prerequisites\MicrosoftEdgeWebview2Setup.exe")
+        } else {
+            Write-Warning "sin -WebView2Bootstrapper: el Setup no embebe el bootstrapper Evergreen; la app ofrecerá WebView2 al primer uso."
+        }
+        # SHA256SUMS interno regenerado para la variante setup.
+        $setupSums = Get-ChildItem $setupStage -Recurse -File |
+            Where-Object { $_.Name -ne "SHA256SUMS" } |
+            Sort-Object { $_.FullName.Substring($setupStage.Length + 1).Replace("\", "/") } |
+            ForEach-Object {
+                $rel = $_.FullName.Substring($setupStage.Length + 1).Replace("\", "/")
+                "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $rel"
+            }
+        [System.IO.File]::WriteAllText((Join-Path $setupStage "SHA256SUMS"),
+            (($setupSums -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
+
+        if (-not $InnoCompiler) {
+            foreach ($cand in @(
+                "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+                "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+                if ($cand -and (Test-Path $cand)) { $InnoCompiler = $cand; break }
+            }
+        }
+        if (-not $InnoCompiler -or -not (Test-Path $InnoCompiler)) {
+            throw "-BuildSetup sin ISCC: pasá -InnoCompiler PATH o INNO_COMPILER (Inno Setup 6 pineado en docs/ci/package-blood.yml). Stage setup listo en $setupStage."
+        }
+        $iss = Join-Path $scriptDir "installer-blood.iss"
+        Write-Host "==> ISCC $iss (stage $setupStage)"
+        & $InnoCompiler "/DMyAppVersion=$Version" "/DAppArch=$Arch" "/DStageDir=$setupStage" "/O$Out" $iss
+        if ($LASTEXITCODE -ne 0) { throw "ISCC falló ($LASTEXITCODE)" }
+        $setupExe = Join-Path $Out "$setupStem.exe"
+        if (-not (Test-Path $setupExe)) { throw "ISCC no produjo $setupExe" }
+        $setupHash = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLower()
+        [System.IO.File]::WriteAllText("$setupExe.sha256", "$setupHash  $setupStem.exe`n",
+            [System.Text.Encoding]::ASCII)
+        # SHA256SUMS combinado de la corrida: zip + Setup.
+        [System.IO.File]::WriteAllText((Join-Path $Out "SHA256SUMS"),
+            "$hash  $stem.zip`n$setupHash  $setupStem.exe`n",
+            [System.Text.Encoding]::ASCII)
+        Write-Host "==> $setupExe ($([math]::Round((Get-Item $setupExe).Length / 1MB, 2)) MB)"
+        Write-Host "    sha256 $setupHash"
+    }
 }
 finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
