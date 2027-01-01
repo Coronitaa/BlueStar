@@ -906,6 +906,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 env_value("BLUESTAR_STEAM_API_KEY"),
                 .None,
             ),
+            bluestar.services.personal_keys.resolve_depotbox_key(
+                cli_secret_store,
+                env_value("BLUESTAR_DEPOTBOX_API_KEY"),
+                cli_bundled.2.clone(),
+            ),
         )
     }
     let context = bluestar.cli.Context {
@@ -959,6 +964,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         nexus_api_key: cli_keys.1.clone(),
         steam_api_key: cli_keys.2.clone(),
         nxm_link_env: env_value("BLUESTAR_NXM_LINK"),
+        depotbox_api_key: cli_keys.3.clone(),
+        hubcap_api_key: env_value("BLUESTAR_HUBCAP_API_KEY"),
     }
     // HTTP wiring for `downloads start` (direct archives). The runner
     // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain

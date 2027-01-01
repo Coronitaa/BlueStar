@@ -311,9 +311,18 @@ pub fn new_state(
             state.selected_depots.push(depot.depot_id)
         }
     }
-    for dlc in record.dlcs {
-        if dlc.is_installed {
-            state.selected_dlcs.push(dlc.app_id)
+    // A saved subset wins over is_installed (vía AO): reopening
+    // Detail must not expand the selection back to every
+    // installed DLC. Empty saved list is the legacy "all" shape.
+    if record.unlocked_dlc_ids.len() > 0 {
+        for id in record.unlocked_dlc_ids {
+            state.selected_dlcs.push(id)
+        }
+    } else {
+        for dlc in record.dlcs {
+            if dlc.is_installed {
+                state.selected_dlcs.push(dlc.app_id)
+            }
         }
     }
     state.logs.push("InstanceDetail: ${record.name} (${record.id})")
@@ -922,6 +931,7 @@ priv fn apply_install_plan(mut s: State, plan: bluestar.gui.dialogs.InstallPlan)
     s.record.pending_create_start_menu_shortcut = plan.shortcut_start_menu
     s.record.pending_create_steam_shortcut = plan.shortcut_steam
     s.record.awaiting_post_update_redeploy = true
+    s.record.pending_install_prerequisites = plan.install_prereqs
     s.record.pending_redeploy_emulator_id = if s.record.emulator_enabled {
         .Some(plan.emulator_id.clone())
     } else {

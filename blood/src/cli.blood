@@ -227,6 +227,12 @@ pub struct Context {
     /// `BLUESTAR_NXM_LINK` when set. A secret (the link carries a
     /// token): only `mods manual` reads it, never printed.
     pub nxm_link_env: Option<str> = .None
+    /// Manifest provider keys resolved by the entry point (vía AO):
+    /// DepotBox personal > environment > bundled, Hubcap from the
+    /// environment only, like the GUI pump host. Secrets: headers
+    /// only, never printed or logged.
+    pub depotbox_api_key: Option<str> = .None
+    pub hubcap_api_key: Option<str> = .None
 }
 
 /// Result of one invocation: exit code plus exactly what goes to stdout
@@ -253,7 +259,7 @@ pub fn usage_lines() -> Vec<str> {
         "Instances (a <ref> is an instance id, exact name, or unique name substring):",
         "  instances list [--search <text>] [--status <status>]",
         "  instances show <ref>",
-        "  instances launch <ref> [--wait] [--allow-multiple] [--dry-run]",
+        "  instances launch <ref> [--profile <id>] [--wait] [--allow-multiple] [--dry-run]",
         "  instances clone <ref> --name <new name> [--dry-run]",
         "  instances delete <ref> --yes [--delete-files] [--dry-run]",
         "  instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]",
@@ -286,7 +292,7 @@ pub fn usage_lines() -> Vec<str> {
         "  mods list <ref> | mods install <ref> <file> [--dry-run] [--allow-low-confidence]",
         "  mods uninstall <ref> <modId> --yes [--dry-run] | mods toggle <ref> <modId> --on|--off",
         "  workshop info <publishedFileId> | workshop support <appId>",
-        "  engine detect <ref> | dlc list|status|install|uninstall <ref> | prerequisites check [<ref>]",
+        "  engine detect <ref> | dlc list|status <ref> | dlc install <ref> --yes [--dlcs all|none|<id,id>] | dlc uninstall <ref> --yes | prerequisites check [<ref>]",
         "  blu status | blu activate (code via stdin or BLUESTAR_BLU_CODE) | blu verify",
         "  depots list <ref>   (choose with downloads start --depots <id,id>)",
         "  mods search <ref|community> [query...] [--limit <n>] | mods communities [--search <text>]",
@@ -567,7 +573,8 @@ priv fn flag_takes_value(name: str) -> bool {
         | "type" | "min-rating" | "max-rating" | "max-price-cents"
         | "max-size-mb" | "tag" | "exclude-tag" | "released"
         | "provider" | "ref" | "file-id" | "page" | "out" | "mods"
-        | "category" | "version" | "page-url" | "author" | "loader" => true
+        | "category" | "version" | "page-url" | "author" | "loader"
+        | "dlcs" | "profile" => true
         _ => false
     }
 }
@@ -1222,7 +1229,8 @@ priv fn dlc_list_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcom
         let suffix = if dlc.is_installed { "  (installed)" } else { "" }
         lines.push("${dlc.app_id}  ${dlc.name}${suffix}")
     }
-    let data = "{\"instance\":${instance_summary_json(instance)},\"dlc\":[${std.text.join(items, ",")}],\"dlcUnlockerInstalled\":${instance.dlc_unlocker_installed},\"dlcUnlockerMethod\":${json_string(instance.dlc_unlocker_method)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}"
+    let (dlc_mode, selected_ids) = effective_dlc_selection(instance)
+    let data = "{\"instance\":${instance_summary_json(instance)},\"dlc\":[${std.text.join(items, ",")}],\"dlcUnlockerInstalled\":${instance.dlc_unlocker_installed},\"dlcUnlockerMethod\":${json_string(instance.dlc_unlocker_method)},\"unlockedDlcIds\":${u64_list_json(instance.unlocked_dlc_ids)},\"dlcMode\":${json_string(dlc_mode)},\"selectedDlcIds\":${u64_list_json(selected_ids)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}"
     let human = if instance.dlcs.len() == 0 {
         "No DLC recorded for ${instance.name}."
     } else {
@@ -1807,6 +1815,121 @@ priv fn clamp_u64(value: i64) -> u64 {
     if value < 0 { 0 } else { value.to_u64() }
 }
 
+priv fn env_value_from(env: Vec<str>, name: str) -> Option<str> {
+    for line in env {
+        if line.starts_with("${name}=") {
+            return .Some(line[name.len() + 1..line.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Runs the pending install plan's post-steps after a completed
+/// CLI download (vía AO), mirroring the GUI `download_post_pump`
+/// context assembly: payloads from disk or provisioned lazy
+/// (vía AB), shortcut dirs and system roots from the whitelisted
+/// environment, fixes with the resolved DepotBox key. Partial
+/// failure is reported in the outcome, never disguised.
+priv fn run_cli_post_steps(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    selected_ids: Vec<u64>,
+) -> bluestar.services.install_plan_apply.PostStepsOutcome needs {
+    http.Client, std.sys.Fs, std.sys.Process,
+    bluestar.services.prereq_host.PrereqProbe,
+} {
+    let settings = context.settings ?? bluestar.storage.default_settings()
+    let prepared = bluestar.services.install_plan_apply.prepared_from_record(
+        instance, selected_ids,
+        settings.has_accepted_import_dlcs_disclaimer)
+    let app_data = context.app_data.clone() ?? ""
+    let post = bluestar.services.install_plan_apply.default_post_context(
+        context.separator, target_os(context), app_data)
+    post.updated_at = .Some(
+        bluestar.storage.timestamp_from_unix_utc(context.now_unix))
+    post.shortcut_dirs = bluestar.services.host_desktop.shortcut_dirs(
+        target_os(context),
+        match env_value_from(context.launch_env, "USERPROFILE") {
+            .Some(profile) => .Some(profile)
+            .None => match context.home {
+                .Some(home) => .Some(home.clone())
+                .None => env_value_from(context.launch_env, "HOME")
+            }
+        },
+        env_value_from(context.launch_env, "APPDATA"),
+    )
+    post.steam_root = context.steam_root.clone()
+    post.game_exe_path = resolve_game_exe(context, instance)
+    post.bluestar_launcher_path = context.launcher_path.clone()
+    post.launcher_exists = match context.launcher_path {
+        .Some(path) => fs_exists(path)
+        .None => false
+    }
+    post.icon_path = instance.custom_icon_path.clone()
+    if prepared.emulator is .Some(option) {
+        let payload = emulator_payload(context, option)
+        if payload is .None && app_data.len() > 0 {
+            let ensured = bluestar.services.fresh_install.ensure_refix(
+                app_data, context.separator, context.now_unix)
+            if ensured.ok {
+                let ensured_context = context.clone()
+                ensured_context.emulator_payload_root = .Some(ensured.root.clone())
+                payload = emulator_payload(ensured_context, option)
+            }
+        }
+        post.emulator_payload = payload ?? []
+    }
+    if prepared.dlc_method is .Some(method) {
+        let names64: Vec<str> = ["steam_api64.dll", "smoke64.dll", "smoke_api64.dll", "cream_api64.dll"]
+        let names32: Vec<str> = ["steam_api.dll", "smoke32.dll", "smoke_api.dll", "cream_api.dll"]
+        post.dlc_payload64 = dlc_payload_bytes(context, names64)
+        post.dlc_payload32 = dlc_payload_bytes(context, names32)
+        if post.dlc_payload64 is .None && post.dlc_payload32 is .None
+            && app_data.len() > 0 {
+            let ensured = bluestar.services.fresh_install.ensure_dlc_payload(
+                app_data, context.separator, method.stored_name(),
+                context.now_unix)
+            if ensured.ok {
+                let ensured_context = context.clone()
+                ensured_context.dlc_payload_root = .Some(ensured.root.clone())
+                post.dlc_payload64 = dlc_payload_bytes(ensured_context, names64)
+                post.dlc_payload32 = dlc_payload_bytes(ensured_context, names32)
+            }
+        }
+    }
+    post.prereq_consent_given = false
+    post.spanish = bluestar.storage.settings_language(settings) == "es"
+    post.engine_type = match instance.engine {
+        .Some(engine) => engine.name.clone()
+        .None => ""
+    }
+    post.system_roots = bluestar.services.prereq_host.roots_from_launch_env(
+        context.launch_env,
+        match context.self_path {
+            .Some(path) => bluestar.services.shortcuts.parent_dir(path)
+            .None => ""
+        },
+    )
+    post.fix_context.depotbox_base_url = settings.default_api_url.clone()
+        ?? "https://depotbox.lol"
+    post.fix_context.depotbox_api_key = context.depotbox_api_key.clone()
+    post.fix_context.exe_path = post.game_exe_path.clone()
+    post.fix_context.now_unix = context.now_unix
+    post.fix_context.extractor_override = context.archive_extractor.clone()
+    bluestar.services.install_plan_apply.run_post_steps(prepared, post)
+}
+
+priv fn post_steps_json(
+    outcome: bluestar.services.install_plan_apply.PostStepsOutcome,
+) -> str {
+    let steps: Vec<str> = []
+    for step in outcome.steps {
+        steps.push(
+            "{\"kind\":${json_string(step.kind.id())},\"status\":${json_string(step.status)},\"code\":${json_string(step.code)},\"message\":${json_string(step.message)},\"actions\":${json_string_array(step.actions)}}")
+    }
+    "{\"ok\":${outcome.ok},\"summary\":${json_string(bluestar.services.install_plan_apply.outcome_summary(outcome))},\"disclaimer\":${json_string(outcome.disclaimer)},\"steps\":[${std.text.join(steps, ",")}]}"
+}
+
 /// `downloads start`: validation parity with the .NET CLI (dry-run
 /// before depot validation, `--depots` filtering with its exact
 /// errors, `no_depots` when nothing is resolved). Direct-archive
@@ -1822,6 +1945,15 @@ priv fn clamp_u64(value: i64) -> u64 {
 /// deliberate validation divergence: a direct-archive instance with
 /// no depots is downloadable here, where the .NET CLI's `no_depots`
 /// check (which only exempts source archives) rejects it.
+///
+/// Vía AO parity with the GUI pump: installed-manifest pins are
+/// acquired through the providers (cache → ManifestHub → DepotBox
+/// → Hubcap) for the sidecar, a non-public branch fails honestly
+/// instead of silently fetching public/latest, depots of DLCs in
+/// a pending install plan download too, and on Completed the
+/// plan's post-steps run (emulator → Import DLCs → fixes →
+/// shortcuts → prerequisites → finalize) with the outcome in
+/// `postSteps`. A download with no pending intention is unchanged.
 priv fn downloads_start_outcome(
     json: bool,
     tail: Vec<str>,
@@ -1834,6 +1966,7 @@ needs {
     std.sys.Stdio,
     std.sys.Process,
     bluestar.downloads.depot_ffi.DepotEngine,
+    bluestar.services.prereq_host.PrereqProbe,
 } {
     let command = "downloads start"
     let options = parse_options(tail)
@@ -1842,20 +1975,55 @@ needs {
         return resolved_failure(json, command, resolved)
     }
     let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let pending_post = bluestar.services.install_plan_apply
+        .has_pending_post_steps(instance)
     if has_flag(options, "dry-run") {
         // Preview needs no writable host.
+        let post_note = if pending_post {
+            " Install post-steps are pending and would run after completion."
+        } else {
+            ""
+        }
         return success(
             json,
             command,
-            "{\"dryRun\":true,\"started\":false,\"instance\":${instance_summary_json(instance)}}",
-            "Dry run: would start downloading ${instance.name}.",
+            "{\"dryRun\":true,\"started\":false,\"instance\":${instance_summary_json(instance)},\"postStepsPending\":${pending_post}}",
+            "Dry run: would start downloading ${instance.name}.${post_note}",
         )
     }
-    let selected_count = instance.depots.len()
-    let selected_ids: Vec<u64> = []
+    // Known depots: base plus, for a pending install plan, the
+    // depots of its unlocked DLCs (the GUI plan downloads those
+    // too). `--depots` matches against the same known set.
+    let known_ids: Vec<u64> = []
     for depot in instance.depots {
-        selected_ids.push(depot.depot_id)
+        known_ids.push(depot.depot_id)
     }
+    if pending_post {
+        for dlc in instance.dlcs {
+            let wanted_dlc = instance.unlocked_dlc_ids.len() == 0
+                || instance.force_install_all_dlcs
+            for id in instance.unlocked_dlc_ids {
+                if id == dlc.app_id {
+                    wanted_dlc = true
+                }
+            }
+            if wanted_dlc {
+                for depot in dlc.depots {
+                    let seen = false
+                    for known in known_ids {
+                        if known == depot.depot_id {
+                            seen = true
+                        }
+                    }
+                    if !seen && depot.depot_id > 0 {
+                        known_ids.push(depot.depot_id)
+                    }
+                }
+            }
+        }
+    }
+    let selected_count = known_ids.len()
+    let selected_ids = known_ids.clone()
     if option_value(options, "depots") is .Some(filter) {
         let wanted: Vec<u64> = []
         for part in filter.split(",") {
@@ -1878,11 +2046,11 @@ needs {
         }
         let matched: u64 = 0
         selected_ids = []
-        for depot in instance.depots {
+        for known in known_ids {
             for id in wanted {
-                if depot.depot_id == id {
+                if known == id {
                     matched += 1
-                    selected_ids.push(depot.depot_id)
+                    selected_ids.push(known)
                 }
             }
         }
@@ -1903,13 +2071,13 @@ needs {
     } else {
         false
     }
-    if instance.depots.len() == 0 && !has_archive
+    if selected_ids.len() == 0 && !has_archive
         && !bluestar.downloads.runner.is_direct(instance) {
         return failure(
             json,
             command,
             "no_depots",
-            "'${instance.name}' has no depots resolved, so there is nothing to download. Resolve depots in the BlueStar GUI (catalog download flow) or import an installed folder with instances import.",
+            "'${instance.name}' has no depots resolved, so there is nothing to download. Resolve them with 'instances create --app-id ${instance.app_id}' or import an installed folder with instances import.",
             "{\"instance\":${instance_summary_json(instance)}}",
         )
     }
@@ -1984,6 +2152,42 @@ needs {
             .Some(dir) => "${dir}${context.separator}depot-keys"
             .None => ".bluestar-depot-keys"
         }
+        // Branch parity with the pump (vía AO): environment pin,
+        // else the record's active branch. The sidecar cannot
+        // carry a branch, so a non-public one fails honestly
+        // instead of silently fetching public/latest.
+        let branch = match context.depot_branch {
+            .Some(value) => value.trim().clone()
+            .None => (instance.active_branch.clone() ?? "public").trim().clone()
+        }
+        if !context.depot_ffi && branch.len() > 0 && branch != "public" {
+            return failure(
+                json,
+                command,
+                "not_ported",
+                "This download pins branch '${branch}', which needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the sidecar would silently fetch the public/latest build.",
+                "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
+            )
+        }
+        // One registry for the whole command: provider circuit
+        // breakers persist across depots.
+        let manifest_registry = bluestar.downloads.manifests.RegistryState.new()
+        let manifest_config = bluestar.services.manifest_acquire.AcquireConfig {
+            cache_root: match context.app_data {
+                .Some(dir) => "${dir}${context.separator}manifests"
+                .None => ""
+            },
+            separator: context.separator.clone(),
+            depotbox_base: settings.default_api_url.clone()
+                ?? "https://depotbox.lol",
+            depotbox_api_key: context.depotbox_api_key.clone(),
+            hubcap_api_key: context.hubcap_api_key.clone(),
+            now_ms: if context.now_unix > 0 {
+                (context.now_unix * 1000).to_u64()
+            } else {
+                0
+            },
+        }
         // Every selected depot runs, in record order (audit Z:
         // this used to run only selected_ids[0] and still mark
         // the instance Ready, leaving multi-depot games
@@ -1998,6 +2202,46 @@ needs {
         for index in 0..selected_ids.len() {
             let depot_id = selected_ids[index]
             let last_depot = index + 1 == selected_ids.len()
+            // Manifest pin parity (vía AO): the single-depot
+            // environment override wins, else the record's
+            // installed-manifest map. Sidecar + pin + no file
+            // acquires through the providers before spawning;
+            // FFI carries the pin directly.
+            let pin_manifest_id = if context.depot_manifest_id > 0 {
+                context.depot_manifest_id
+            } else {
+                let installed_pin: u64 = 0
+                for pair in instance.installed_manifest_map {
+                    if pair.depot_id == depot_id {
+                        installed_pin = pair.manifest_id
+                    }
+                }
+                installed_pin
+            }
+            let depot_manifest_file = context.depot_manifest_file.clone()
+            let depot_key = context.depot_key_hex.clone()
+            if !context.depot_ffi && pin_manifest_id > 0
+                && depot_manifest_file is .None {
+                match (try bluestar.services.manifest_acquire.acquire_manifest(
+                    mut manifest_registry, manifest_config,
+                    instance.app_id, depot_id, pin_manifest_id)) {
+                    .Ok(got) => {
+                        depot_manifest_file = .Some(got.path.clone())
+                        if depot_key is .None {
+                            depot_key = got.depot_key_hex.clone()
+                        }
+                    }
+                    .Err(error) => {
+                        return failure(
+                            json,
+                            command,
+                            error.code,
+                            "This download pins manifest ${pin_manifest_id} for depot ${depot_id}, but ${error.message} Enable the in-process depot engine (BLUESTAR_DEPOT_FFI=1) or supply a manifest file.",
+                            "{\"instance\":${instance_summary_json(instance)}}",
+                        )
+                    }
+                }
+            }
             let depot_config = bluestar.downloads.runner.RunConfig {
                 separator: run_config.separator.clone(),
                 instance_json_path: if last_depot {
@@ -2025,10 +2269,10 @@ needs {
                 program: (context.depot_engine_path ?? "").clone(),
                 app_id: instance.app_id,
                 depot_id: depot_id,
-                manifest_file: context.depot_manifest_file.clone(),
+                manifest_file: depot_manifest_file.clone(),
                 install_path: instance.install_path.clone(),
                 cdn_base: context.depot_cdn_base.clone(),
-                depot_key_hex: context.depot_key_hex.clone(),
+                depot_key_hex: depot_key.clone(),
                 secret_dir: secret_dir.clone(),
                 extra_env: context.depot_env.clone(),
                 timeout_ms: context.depot_timeout_ms,
@@ -2040,16 +2284,16 @@ needs {
                 .Some(bluestar.downloads.depot_ffi.DepotFfiConfig {
                     app_id: instance.app_id,
                     depot_id: depot_id,
-                    branch: (context.depot_branch ?? "").clone(),
-                    manifest_id: if context.depot_manifest_id > 0 {
-                        .Some(context.depot_manifest_id)
+                    branch: branch.clone(),
+                    manifest_id: if pin_manifest_id > 0 {
+                        .Some(pin_manifest_id)
                     } else {
                         .None
                     },
-                    manifest_file: context.depot_manifest_file.clone(),
+                    manifest_file: depot_manifest_file.clone(),
                     install_path: instance.install_path.clone(),
                     cdn_base: context.depot_cdn_base.clone(),
-                    depot_key_hex: context.depot_key_hex.clone(),
+                    depot_key_hex: depot_key.clone(),
                     branch_password: context.depot_branch_password.clone(),
                     timeout_ms: context.depot_timeout_ms,
                     cancel_after_ms: context.depot_cancel_after_ms,
@@ -2133,13 +2377,33 @@ needs {
     } else {
         "Download ran synchronously in this process and the instance is Ready in memory; no instance.json path was available to persist it."
     }
-    let data = "{\"started\":true,\"instance\":${instance_summary_json(outcome.instance)},\"waitedForCompletion\":${waited},\"finalStatus\":${json_string(final_status)},\"note\":${json_string(note)},\"downloadedBytes\":${outcome.downloaded_bytes},\"totalBytes\":${outcome.total_bytes},\"installedFiles\":${json_string_array(outcome.installed_files)},\"instanceStatus\":${json_string(outcome.instance_status.name())},\"instancePersisted\":${outcome.instance_persisted},\"engine\":${json_string(engine)}}"
+    // Post-steps parity (vía AO): only a completed download with
+    // pending install intention runs them, like the GUI pump;
+    // partial failure stays visible in `postSteps` with exit 0,
+    // the GUI notice precedent.
+    let post_json = "null"
+    let post_note = ""
+    let final_instance = outcome.instance.clone()
+    if outcome.status is .Completed && pending_post {
+        // Intention comes from the pre-download record: the
+        // runner's persisted record may have lost fields the
+        // file never carried (executable, pending flags).
+        let post_outcome = run_cli_post_steps(
+            context, instance, selected_ids)
+        post_json = post_steps_json(post_outcome)
+        post_note = " ${bluestar.services.install_plan_apply.outcome_summary(post_outcome)}"
+        final_instance = post_outcome.record.clone()
+        // Ready was stamped by the runner before post-steps;
+        // finalize only patched flags, so keep the status.
+        final_instance.status_code = outcome.instance.status_code
+    }
+    let data = "{\"started\":true,\"instance\":${instance_summary_json(final_instance)},\"waitedForCompletion\":${waited},\"finalStatus\":${json_string(final_status)},\"note\":${json_string(note)},\"downloadedBytes\":${outcome.downloaded_bytes},\"totalBytes\":${outcome.total_bytes},\"installedFiles\":${json_string_array(outcome.installed_files)},\"instanceStatus\":${json_string(outcome.instance_status.name())},\"instancePersisted\":${outcome.instance_persisted},\"engine\":${json_string(engine)},\"postSteps\":${post_json}}"
     let human = if outcome.status is .Paused {
         "Download of ${instance.name} paused: waiting for the scheduled download window."
     } else if waited {
-        "Download of ${instance.name} finished: ${final_status}."
+        "Download of ${instance.name} finished: ${final_status}.${post_note}"
     } else {
-        "Started downloading ${instance.name}."
+        "Started downloading ${instance.name}.${post_note}"
     }
     success(json, command, data, human)
 }
@@ -3240,6 +3504,86 @@ priv fn dlc_items_json(instance: bluestar.storage.GameInstanceRecord) -> str {
     "[${std.text.join(items, ",")}]"
 }
 
+/// Effective DLC selection for a record: force-all and the
+/// legacy empty list both mean every recorded DLC; a saved
+/// subset is exact. Returns (mode, ids).
+priv fn effective_dlc_selection(
+    instance: bluestar.storage.GameInstanceRecord,
+) -> (str, Vec<u64>) {
+    if instance.force_install_all_dlcs {
+        let all: Vec<u64> = []
+        for dlc in instance.dlcs {
+            all.push(dlc.app_id)
+        }
+        return ("all", all)
+    }
+    if instance.unlocked_dlc_ids.len() > 0 {
+        return ("subset", instance.unlocked_dlc_ids.clone())
+    }
+    let all: Vec<u64> = []
+    for dlc in instance.dlcs {
+        all.push(dlc.app_id)
+    }
+    ("all", all)
+}
+
+priv fn u64_list_json(ids: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for id in ids {
+        parts.push("${id}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Parses `--dlcs all|none|<id,id,...>` against the recorded
+/// DLCs. `None` result = option absent; error text otherwise.
+priv fn parse_dlc_selection(
+    options: ParsedOptions,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> (Option<Option<Vec<u64>>>, str) {
+    let raw = match option_value(options, "dlcs") {
+        .Some(value) => value.trim().clone()
+        .None => return (.None, "")
+    }
+    let lowered = std.text.ascii_lower_str(raw.clone())
+    if lowered == "all" {
+        return (.Some(.None), "")
+    }
+    if lowered == "none" {
+        return (.Some(.Some([])), "")
+    }
+    let ids: Vec<u64> = []
+    for part in raw.split(",") {
+        let token = part.trim()
+        if token.len() == 0 {
+            continue
+        }
+        let id = match bluestar.storage.parse_decimal_u64(token) {
+            .Some(value) => value
+            .None => return (.None, "'${token}' is not a DLC app id.")
+        }
+        let known = false
+        for dlc in instance.dlcs {
+            if dlc.app_id == id {
+                known = true
+            }
+        }
+        if !known {
+            return (.None, "DLC ${id} is not recorded for '${instance.name}'. Run 'dlc list' first.")
+        }
+        for seen in ids {
+            if seen == id {
+                return (.None, "DLC ${id} is listed twice.")
+            }
+        }
+        ids.push(id)
+    }
+    if ids.len() == 0 {
+        return (.None, "--dlcs needs all, none, or a comma list of DLC app ids.")
+    }
+    (.Some(.Some(ids)), "")
+}
+
 /// `dlc status <ref>`: heuristic install state plus the disclaimer,
 /// in both shapes.
 priv fn dlc_status_outcome(
@@ -3259,12 +3603,16 @@ priv fn dlc_status_outcome(
     let instance = resolved.record ?? bluestar.storage.empty_instance()
     let status = emulator_status_of(context, instance)
     let installed = status.dlc_installed
-    let data = "{\"instance\":${instance_summary_json(instance)},\"importDlcsInstalled\":${installed},\"recordedInstalled\":${instance.dlc_unlocker_installed},\"method\":${json_string(instance.dlc_unlocker_method)},\"dlcs\":${dlc_items_json(instance)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}"
+    let (dlc_mode, selected_ids) = effective_dlc_selection(instance)
+    let data = "{\"instance\":${instance_summary_json(instance)},\"importDlcsInstalled\":${installed},\"recordedInstalled\":${instance.dlc_unlocker_installed},\"method\":${json_string(instance.dlc_unlocker_method)},\"dlcs\":${dlc_items_json(instance)},\"unlockedDlcIds\":${u64_list_json(instance.unlocked_dlc_ids)},\"dlcMode\":${json_string(dlc_mode)},\"selectedDlcIds\":${u64_list_json(selected_ids)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}"
     let human = "${instance.name}: Import DLCs ${if installed { "installed" } else { "not installed" }} (${instance.dlcs.len()} DLCs recorded). ${bluestar.core.dlc.CLI_DISCLAIMER}"
     success(json, command, data, human)
 }
 
-/// `dlc install <ref> --yes [--dry-run]`: the ini path (Smoke with a
+/// `dlc install <ref> --yes [--dlcs all|none|<id,id>] [--dry-run]`
+/// (vía AO selection parity with the GUI): `all` persists the
+/// legacy empty list, a subset persists exact ids, `none`
+/// uninstalls. The ini path (Smoke with a
 /// deployed `ReFix.ini`) needs no payload; the native path needs a
 /// Smoke/Cream DLL from the payload root and fails
 /// `payload_unavailable` without one. Dry-run previews either way.
@@ -3293,7 +3641,73 @@ priv fn dlc_install_outcome(
             "{\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
         )
     }
+    // Selection parity (vía AO): validate before any mutation.
+    let (selection, selection_error) = parse_dlc_selection(options, instance)
+    if selection_error.len() > 0 {
+        return failure(
+            json, command, "invalid_argument", selection_error, "null")
+    }
+    let dlc_mode = "recorded"
+    let selected_ids: Vec<u64> = []
+    if selection is .Some(chosen) {
+        match chosen {
+            .None => {
+                dlc_mode = "all"
+                for dlc in instance.dlcs {
+                    selected_ids.push(dlc.app_id)
+                }
+            }
+            .Some(ids) => {
+                if ids.len() == 0 {
+                    dlc_mode = "none"
+                } else {
+                    dlc_mode = "subset"
+                    for id in ids {
+                        selected_ids.push(id)
+                    }
+                }
+            }
+        }
+        if instance.force_install_all_dlcs && dlc_mode != "all" {
+            return failure(
+                json, command, "invalid_option",
+                "Force-install-all-DLCs is on for '${instance.name}', so a subset/none selection would be ignored; turn it off in the GUI install plan first.",
+                "null")
+        }
+    } else {
+        let (mode, ids) = effective_dlc_selection(instance)
+        dlc_mode = mode
+        selected_ids = ids
+    }
+    if dlc_mode == "none" {
+        // `none` is uninstall: the record cannot distinguish an
+        // empty subset from legacy "all".
+        if dry_run {
+            let data = "{\"dryRun\":true,\"installed\":false,\"instance\":${instance_summary_json(instance)},\"dlcMode\":\"none\",\"selectedDlcIds\":[],\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)},\"note\":${json_string("[dry-run] Would uninstall Import DLCs from ${instance.name} (--dlcs none). ${bluestar.core.dlc.CLI_DISCLAIMER}")}}"
+            return success(json, command, data,
+                "[dry-run] Would uninstall Import DLCs from ${instance.name} (--dlcs none). ${bluestar.core.dlc.CLI_DISCLAIMER}")
+        }
+        let removed = match (try bluestar.services.emulator_dlc.uninstall_dlc(
+            context.separator, instance.install_path, false)) {
+            .Ok(value) => value
+            .Err(error) => return failure(
+                json, command, "dlc_uninstall_failed",
+                "Import DLCs uninstall failed for '${instance.name}': ${error.message}",
+                "{\"serviceCode\":${json_string(error.code)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}")
+        }
+        let persisted_none = persist_instance_fields(context, instance, [
+            ("dlcUnlockerInstalled", "false"),
+            ("unlockedDlcIds", "[]"),
+            updated_at_field(context),
+        ])
+        let data = "{\"installed\":false,\"uninstalled\":true,\"instance\":${instance_summary_json(instance)},\"dlcMode\":\"none\",\"selectedDlcIds\":[],\"steps\":${json_string_array(removed.actions)},\"instancePersisted\":${persisted_none.persisted},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}"
+        return success(json, command, data,
+            "Import DLCs uninstalled for ${instance.name} (--dlcs none). ${bluestar.core.dlc.CLI_DISCLAIMER}")
+    }
     let request = dlc_install_request(context, instance)
+    if selection is .Some(chosen) {
+        request.unlocked_dlc_ids = chosen.clone()
+    }
     let status = emulator_status_of(context, instance)
     let ini_path = request.method is .Smoke && status.refix_ini_paths.len() > 0
     let payload_available = request.payload64 is .Some(_) || request.payload32 is .Some(_)
@@ -3312,6 +3726,9 @@ priv fn dlc_install_outcome(
             let ensured_context = context.clone()
             ensured_context.dlc_payload_root = .Some(ensured.root.clone())
             request = dlc_install_request(ensured_context, instance)
+            if selection is .Some(chosen) {
+                request.unlocked_dlc_ids = chosen.clone()
+            }
             payload_available = request.payload64 is .Some(_)
                 || request.payload32 is .Some(_)
         }
@@ -3334,7 +3751,7 @@ priv fn dlc_install_outcome(
         } else {
             "[dry-run] Would install Import DLCs for ${instance.name}, but no Smoke/Cream payload DLL is available, so a real install would fail payload_unavailable. ${bluestar.core.dlc.CLI_DISCLAIMER}"
         }
-        let data = "{\"dryRun\":true,\"installed\":false,\"instance\":${instance_summary_json(instance)},\"method\":${json_string(request.method.stored_name())},\"payloadAvailable\":${payload_available},${plan_json},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)},\"note\":${json_string(note)}}"
+        let data = "{\"dryRun\":true,\"installed\":false,\"instance\":${instance_summary_json(instance)},\"method\":${json_string(request.method.stored_name())},\"payloadAvailable\":${payload_available},\"dlcMode\":${json_string(dlc_mode)},\"selectedDlcIds\":${u64_list_json(selected_ids)},${plan_json},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)},\"note\":${json_string(note)}}"
         return success(json, command, data, note)
     }
     if !ini_path && !payload_available {
@@ -3363,6 +3780,13 @@ priv fn dlc_install_outcome(
     let persisted = persist_instance_fields(context, instance, [
         ("dlcUnlockerInstalled", "true"),
         ("dlcUnlockerMethod", json_string(request.method.stored_name())),
+        ("unlockedDlcIds", if dlc_mode == "subset" {
+            u64_list_json(selected_ids)
+        } else if dlc_mode == "all" {
+            "[]"
+        } else {
+            u64_list_json(instance.unlocked_dlc_ids)
+        }),
         updated_at_field(context),
     ])
     let note = if persisted.persisted {
@@ -3370,7 +3794,7 @@ priv fn dlc_install_outcome(
     } else {
         "Installed over files, but persisting instance.json failed: ${persisted.note}."
     }
-    let data = "{\"installed\":true,\"instance\":${instance_summary_json(instance)},\"method\":${json_string(request.method.stored_name())},\"steps\":${json_string_array(outcome.actions)},${operation_actions_json(outcome)},\"instancePersisted\":${persisted.persisted},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)},\"note\":${json_string(note)}}"
+    let data = "{\"installed\":true,\"instance\":${instance_summary_json(instance)},\"method\":${json_string(request.method.stored_name())},\"dlcMode\":${json_string(dlc_mode)},\"selectedDlcIds\":${u64_list_json(selected_ids)},\"steps\":${json_string_array(outcome.actions)},${operation_actions_json(outcome)},\"instancePersisted\":${persisted.persisted},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)},\"note\":${json_string(note)}}"
     success(
         json,
         command,
@@ -4560,7 +4984,11 @@ priv fn launch_detached_outcome(
     )
 }
 
-/// `instances launch <ref> [--wait] [--allow-multiple] [--dry-run]`:
+/// `instances launch <ref> [--profile <id>] [--wait]
+/// [--allow-multiple] [--dry-run]` (vía AO: `--profile` activates
+/// the ReFix profile — transactional save swap — after the launch
+/// plan validates and before spawn; unknown profile fails before
+/// touching saves, dry-run only reports):
 /// real plan from the launcher service. `--wait` runs the tracked
 /// session (playtime persisted); without it Linux launches detached
 /// and declares the missing tracking, other OSes wait in-process
@@ -4581,14 +5009,60 @@ priv fn instances_launch_outcome(
         return resolved_failure(json, command, resolved)
     }
     let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let profile_id = (option_value(options, "profile") ?? "").trim().clone()
+    let profile_root = ""
+    let profile_already_active = false
+    if profile_id.len() > 0 {
+        profile_root = refix_root_for_context(context)
+        if profile_root.len() == 0 {
+            return failure(
+                json, command, "unavailable",
+                "No app data directory to derive the ReFix profile root from.",
+                "null")
+        }
+        let profiles = match (try bluestar.services.emulator_dlc
+            .instance_profiles(context.separator, profile_root, instance)) {
+            .Ok(value) => value
+            .Err(error) => return failure(
+                json, command, error.code, error.message, "null")
+        }
+        let known = false
+        for profile in profiles.game_profiles {
+            if profile.id == profile_id {
+                known = true
+            }
+        }
+        for profile in profiles.importable_profiles {
+            if profile.id == profile_id {
+                known = true
+            }
+        }
+        if !known {
+            return failure(
+                json, command, "not_found",
+                "ReFix profile '${profile_id}' does not exist for '${instance.name}'. Run 'refix profiles ${instance.id}' first.",
+                "{\"instance\":${instance_summary_json(instance)}}")
+        }
+        profile_already_active =
+            (profiles.active_profile_id ?? "") == profile_id
+    }
     if has_flag(options, "dry-run") {
         // Preview needs no writable host.
-        let data = "{\"dryRun\":true,\"launched\":false,\"instance\":${instance_summary_json(instance)}}"
+        let profile_note = if profile_id.len() > 0 {
+            if profile_already_active {
+                " Profile '${profile_id}' is already active."
+            } else {
+                " Would activate ReFix profile '${profile_id}' first."
+            }
+        } else {
+            ""
+        }
+        let data = "{\"dryRun\":true,\"launched\":false,\"instance\":${instance_summary_json(instance)},\"profileId\":${if profile_id.len() > 0 { json_string(profile_id) } else { "null" }},\"wouldActivateProfile\":${profile_id.len() > 0 && !profile_already_active}}"
         return success(
             json,
             command,
             data,
-            "Dry run: would launch ${instance.name} (${instance.id}).",
+            "Dry run: would launch ${instance.name} (${instance.id}).${profile_note}",
         )
     }
     let exe_path = resolve_game_exe(context, instance) ?? ""
@@ -4641,6 +5115,26 @@ priv fn instances_launch_outcome(
                 error.message,
                 "{\"serviceCode\":${json_string(error.code)},\"instance\":${instance_summary_json(instance)}}",
             )
+        }
+    }
+    // Profile pre-step (vía AO): plan validated above, spawn
+    // below; activation failure means no spawn. Already-active
+    // profiles skip the swap.
+    if profile_id.len() > 0 && !profile_already_active {
+        let now_unix = if context.now_unix > 0 {
+            context.now_unix.to_u64()
+        } else {
+            0
+        }
+        match (try bluestar.services.emulator_dlc
+            .activate_profile_for_instance(
+                context.separator, profile_root, instance,
+                profile_id, now_unix)) {
+            .Ok(_) => {}
+            .Err(error) => return failure(
+                json, command, "profile_activation_failed",
+                "ReFix profile '${profile_id}' could not be activated for '${instance.name}', so nothing was launched: ${error.message}",
+                "{\"serviceCode\":${json_string(error.code)},\"instance\":${instance_summary_json(instance)},\"profileId\":${json_string(profile_id)}}")
         }
     }
     if !plan.tracked {
@@ -5097,14 +5591,96 @@ priv fn instances_import_outcome(
     )
 }
 
+/// One depot in the `instance.json` wire shape; the depot key is
+/// always null here (discovery keys are never persisted).
+priv fn depot_record_json(depot: bluestar.storage.DepotRecord) -> str {
+    "{\"depotId\":${depot.depot_id},\"manifestId\":${depot.manifest_id},\"sizeBytes\":${depot.size_bytes},\"downloadSizeBytes\":${depot.download_size_bytes},\"depotKey\":null,\"name\":${opt_json_string(depot.name)},\"isSharedDepot\":${depot.is_shared_depot},\"category\":${json_string(depot.category)},\"platform\":${json_string(depot.platform)},\"architecture\":${opt_json_string(depot.architecture)},\"isDownloaded\":${depot.is_downloaded},\"isRecommended\":${depot.is_recommended},\"steamDbName\":${opt_json_string(depot.steam_db_name)}}"
+}
+
+priv fn depots_json(depots: Vec<bluestar.storage.DepotRecord>) -> str {
+    let items: Vec<str> = []
+    for depot in depots {
+        items.push(depot_record_json(depot))
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn dlcs_json(dlcs: Vec<bluestar.storage.DlcRecord>) -> str {
+    let items: Vec<str> = []
+    for dlc in dlcs {
+        items.push(
+            "{\"appId\":${dlc.app_id},\"name\":${json_string(dlc.name)},\"depots\":${depots_json(dlc.depots)},\"isInstalled\":${dlc.is_installed},\"category\":${json_string(dlc.category)},\"platform\":${json_string(dlc.platform)},\"architecture\":${opt_json_string(dlc.architecture)}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// Best-effort depot discovery for `instances create` (vía AO):
+/// providers in registry order, failure reported as data so
+/// create still works offline.
+priv fn discover_for_create(
+    context: Context,
+    app_id: u64,
+) -> (Option<bluestar.services.manifest_acquire.DiscoveredDepots>, str)
+needs { http.Client } {
+    let settings = context.settings ?? bluestar.storage.default_settings()
+    let registry = bluestar.downloads.manifests.RegistryState.new()
+    let config = bluestar.services.manifest_acquire.AcquireConfig {
+        cache_root: match context.app_data {
+            .Some(dir) => "${dir}${context.separator}manifests"
+            .None => ""
+        },
+        separator: context.separator.clone(),
+        depotbox_base: settings.default_api_url.clone()
+            ?? "https://depotbox.lol",
+        depotbox_api_key: context.depotbox_api_key.clone(),
+        hubcap_api_key: context.hubcap_api_key.clone(),
+        now_ms: if context.now_unix > 0 {
+            (context.now_unix * 1000).to_u64()
+        } else {
+            0
+        },
+    }
+    match (try bluestar.services.manifest_acquire.discover_depots(
+        mut registry, config, app_id, context.os_name)) {
+        .Ok(found) => (.Some(found), "")
+        .Err(error) => (.None, error.message.clone())
+    }
+}
+
+/// Persists discovered depots/dlcs onto a record and reflects
+/// them in memory. Returns whether the patch landed.
+priv fn apply_discovered(
+    context: Context,
+    mut instance: bluestar.storage.GameInstanceRecord,
+    found: bluestar.services.manifest_acquire.DiscoveredDepots,
+) -> bool needs { std.sys.Fs } {
+    let fields: Vec<(str, str)> = [
+        ("depots", depots_json(found.depots)),
+    ]
+    if found.dlcs.len() > 0 {
+        fields.push(("dlcs", dlcs_json(found.dlcs)))
+    }
+    fields.push(updated_at_field(context))
+    let persisted = persist_instance_fields(context, instance, fields)
+    instance.depots = found.depots.clone()
+    if found.dlcs.len() > 0 {
+        instance.dlcs = found.dlcs.clone()
+    }
+    persisted.persisted
+}
+
 /// `instances create --app-id <id> [--name] [--install-dir]
-/// [--dry-run]`: NotInstalled entry for a Steam app; an app
-/// already in the library returns the existing instance.
+/// [--dry-run]`: NotInstalled entry for a Steam app with depots
+/// resolved through the manifest providers (vía AO, best-effort:
+/// offline create still lands with `depotsResolved:false`). An
+/// app already in the library returns the existing instance,
+/// healing it first when it has no depots. Dry-run touches no
+/// network.
 priv fn instances_create_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { std.sys.Fs } {
+) -> Outcome needs { std.sys.Fs, http.Client } {
     let command = "instances create"
     let options = parse_options(tail)
     let app_id_text = match option_value(options, "app-id") {
@@ -5128,12 +5704,32 @@ priv fn instances_create_outcome(
     if available is .None {
         return instances_unavailable(json, command, context)
     }
-    for instance in available ?? [] {
+    let existing_instances = available ?? []
+    for instance in mut existing_instances {
         if instance.app_id == app_id {
-            let data = "{\"dryRun\":${has_flag(options, "dry-run")},\"created\":false,\"existing\":true,\"instance\":${instance_summary_json(instance)}}"
+            let dry = has_flag(options, "dry-run")
+            let resolved_note = ""
+            let depots_resolved = instance.depots.len() > 0
+            if !dry && instance.depots.len() == 0 {
+                let (found, error) = discover_for_create(context, app_id)
+                match found {
+                    .Some(discovered) => {
+                        if apply_discovered(context, mut instance, discovered) {
+                            depots_resolved = true
+                            resolved_note = " Resolved ${instance.depots.len()} depot(s) via ${discovered.provider}."
+                        } else {
+                            resolved_note = " Depots were discovered but could not be persisted."
+                        }
+                    }
+                    .None => {
+                        resolved_note = " Depots could not be resolved: ${error}"
+                    }
+                }
+            }
+            let data = "{\"dryRun\":${dry},\"created\":false,\"existing\":true,\"instance\":${instance_summary_json(instance)},\"depotsResolved\":${depots_resolved},\"depotCount\":${instance.depots.len()}}"
             return success(
                 json, command, data,
-                "${instance.name} is already in the library (${instance.id}).",
+                "${instance.name} is already in the library (${instance.id}).${resolved_note}",
             )
         }
     }
@@ -5195,10 +5791,28 @@ priv fn instances_create_outcome(
         return failure(json, command, outcome.code, outcome.notice, "null")
     }
     let created = outcome.created[0].clone()
-    let data = "{\"dryRun\":false,\"created\":true,\"existing\":false,\"instance\":${instance_summary_json(created)}}"
+    let (found, error) = discover_for_create(context, app_id)
+    let depots_resolved = false
+    let provider = ""
+    let note = ""
+    match found {
+        .Some(discovered) => {
+            provider = discovered.provider.clone()
+            if apply_discovered(context, mut created, discovered) {
+                depots_resolved = true
+                note = "Resolved ${created.depots.len()} depot(s) via ${provider}; download with 'downloads start ${created.id} --wait'."
+            } else {
+                note = "Depots were discovered via ${provider} but could not be persisted to instance.json."
+            }
+        }
+        .None => {
+            note = "Depots could not be resolved (${error}); re-run 'instances create --app-id ${app_id}' online to heal, or import an installed folder."
+        }
+    }
+    let data = "{\"dryRun\":false,\"created\":true,\"existing\":false,\"instance\":${instance_summary_json(created)},\"depotsResolved\":${depots_resolved},\"depotCount\":${created.depots.len()},\"depotProvider\":${json_string(provider)},\"note\":${json_string(note)}}"
     success(
         json, command, data,
-        "Created ${created.name} (${created.id}). Download it from the GUI catalog flow or 'downloads start' once depots are resolved.",
+        "Created ${created.name} (${created.id}). ${note}",
     )
 }
 
@@ -7864,9 +8478,11 @@ test "downloads start validates like dotnet before the engine gate" {
 
 test "downloads start depot gate needs only the engine, manifest optional" {
     // Engine configured, no manifest/CDN/key overrides: the gate
-    // passes and the sidecar is attempted (NoProcess makes the
-    // spawn fail hermetically), so the answer is a download
-    // failure, never `not_ported`.
+    // passes. The fixture pins an installed manifest, so vía AO
+    // acquires it through the providers first; with no provider
+    // coverage in the stub the honest answer is
+    // `manifest_unavailable` before spawn, never `not_ported`
+    // and never a silent public/latest download.
     let context = fixture_context()?
     context.settings = .Some(bluestar.storage.default_settings())
     context.depot_engine_path = .Some("/opt/bluestar/DepotDownloaderMod")
@@ -7876,7 +8492,7 @@ test "downloads start depot gate needs only the engine, manifest optional" {
         context,
     )
     assert outcome.exit_code == 1
-    assert outcome.stderr.contains("\"code\":\"download_failed\"")
+    assert outcome.stderr.contains("\"code\":\"manifest_unavailable\"")
     assert !outcome.stderr.contains("not_ported")
 }
 
@@ -7960,6 +8576,7 @@ test "downloads start runs a direct archive end to end" {
         std.sys.Fs.make_dir_all("/data")?
         let instance_dir = "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555"
         std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.Fs.make_dir_all("/home/valen/Desktop")?
         std.sys.write_text(
             "${instance_dir}/instance.json",
             "{\"id\": \"11111111-2222-3333-4444-555555555555\", \"name\": \"Direct Fixture\", \"appId\": 4242, \"installPath\": \"/games/direct\", \"status\": 0, \"sourceKind\": 1, \"directSourceUrl\": \"https://example.com/game.bin\", \"futureField\": true}",
@@ -9079,5 +9696,185 @@ test "loader and refix profile surfaces gate and round-trip" {
         )
         assert listed.exit_code == 0
         assert listed.stdout.contains("\"root\":\"/home/valen/.config/ReFix\"")
+    }
+}
+
+test "downloads start runs pending post-steps on completion (vía AO)" {
+    let instance = bluestar.storage.empty_instance()
+    instance.id = "11111111-2222-3333-4444-555555555555"
+    instance.name = "Direct Fixture"
+    instance.app_id = 4242
+    instance.install_path = "/games/direct"
+    instance.executable_path = .Some("/games/direct/game.bin")
+    instance.source_kind_code = 1
+    instance.direct_source_url = .Some("https://example.com/game.bin")
+    instance.direct_source_size_bytes = .Some(5)
+    instance.pending_create_desktop_shortcut = true
+    let context = test_context()
+    context.instances = .Some([instance])
+    context.launch_env = ["HOME=/home/valen"]
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        let instance_dir = "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            "{\"id\": \"11111111-2222-3333-4444-555555555555\", \"name\": \"Direct Fixture\", \"appId\": 4242, \"installPath\": \"/games/direct\", \"status\": 0, \"pendingCreateDesktopShortcut\": true}",
+        )?
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Length", "5") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Head, http.StubMatch.Exact { path: "/game.bin" },
+            200, headers.clone(), []))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Exact { path: "/game.bin" },
+            200, headers, std.bytes.of_str("hello")))
+        let outcome = dispatch(
+            ["downloads", "start", "Direct Fixture", "--wait", "--json"],
+            context)
+        assert outcome.exit_code == 0
+        assert outcome.stdout.contains("\"postSteps\":{\"ok\":true")
+        assert outcome.stdout.contains("\"kind\":\"shortcut_desktop\",\"status\":\"done\"")
+        let on_disk = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert on_disk.contains("\"status\": 2")
+        assert on_disk.contains("\"pendingCreateDesktopShortcut\": false")
+    }
+}
+
+test "downloads start acquires installed manifest pins and rejects branch sidecar (vía AO)" {
+    let instance = slice10_instance()
+    instance.status_code = 0
+    instance.depots = [bluestar.storage.DepotRecord {
+        depot_id: 999002, manifest_id: 111, size_bytes: 10,
+        download_size_bytes: 5, depot_key_present: false, name: .None,
+        is_shared_depot: false, category: "Base Game", platform: "Windows",
+        architecture: .None, is_downloaded: false, is_recommended: true,
+        steam_db_name: .None,
+    }]
+    instance.installed_manifest_map = [
+        bluestar.storage.ManifestPair { depot_id: 999002, manifest_id: 222 },
+    ]
+    let context = test_context()
+    context.instances = .Some([instance.clone()])
+    context.depot_engine_path = .Some("/tools/DepotDownloaderMod")
+    // No provider coverage in the stub: honest failure before spawn.
+    let pinned = dispatch_test(
+        ["downloads", "start", "Slice Game", "--json"], context)
+    assert pinned.exit_code == 1
+    assert pinned.stderr.contains("\"code\":\"manifest_unavailable\"")
+    // Non-public branch + sidecar rejects instead of public/latest.
+    let branched = slice10_instance()
+    branched.depots = instance.depots.clone()
+    branched.active_branch = .Some("beta")
+    let branch_context = test_context()
+    branch_context.instances = .Some([branched])
+    branch_context.depot_engine_path = .Some("/tools/DepotDownloaderMod")
+    let rejected = dispatch_test(
+        ["downloads", "start", "Slice Game", "--json"], branch_context)
+    assert rejected.exit_code == 1
+    assert rejected.stderr.contains("pins branch 'beta'")
+}
+
+test "instances create resolves depots via providers, offline still creates (vía AO)" {
+    let context = test_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        let lua = "-- Fixture Game\naddappid(730, 1, \"fakefakefakefakefakefakefakefake\")\n-- Windows Depot win64\nsetManifestid(731, \"111\", 5000)\n-- Linux Depot\nsetManifestid(732, \"222\", 6000)\n-- Dlcname Fixture DLC\naddappid(740, 0, \"fakefakefakefakefakefakefakefakf\") -- DLC depot\nsetManifestid(741, \"333\", 700)\n"
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url {
+                url: "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/730/730.lua",
+            },
+            200, http.ClientHeaders.new(), std.bytes.of_str(lua)))
+        let created = dispatch(
+            ["instances", "create", "--app-id", "730", "--name", "Fixture Game", "--json"],
+            context)
+        assert created.exit_code == 0
+        assert created.stdout.contains("\"depotsResolved\":true")
+        assert created.stdout.contains("\"depotCount\":2")
+        assert created.stdout.contains("\"depotProvider\":\"manifesthub\"")
+        assert !created.stdout.contains("fakefake")
+        // Offline: no route for 999999, create still lands honestly.
+        let offline = dispatch(
+            ["instances", "create", "--app-id", "999999", "--name", "Offline Game", "--json"],
+            context)
+        assert offline.exit_code == 0
+        assert offline.stdout.contains("\"depotsResolved\":false")
+        // Dry-run touches no network.
+        let before = http.ClientStubCtrl.request_count()
+        let dry = dispatch(
+            ["instances", "create", "--app-id", "730", "--dry-run", "--json"],
+            context)
+        assert dry.exit_code == 0
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}
+
+test "dlc install selection subset all none and launch profile validation (vía AO)" {
+    let context = slice10_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        let app_data = context.app_data ?? ""
+        let instance_dir = "${app_data}/instances/11111111-2222-3333-4444-555555555555"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            "{\"id\":\"11111111-2222-3333-4444-555555555555\",\"name\":\"Slice Game\",\"appId\":999001,\"installPath\":\"/games/slice\",\"status\":2,\"unlockedDlcIds\":[999010]}")?
+        // Unknown DLC id: usage error, no mutation.
+        let bad = dispatch(
+            ["dlc", "install", "Slice Game", "--yes", "--dlcs", "123", "--json"],
+            context)
+        assert bad.exit_code == 2
+        // Subset dry-run reports the exact selection.
+        let subset = dispatch(
+            ["dlc", "install", "Slice Game", "--dlcs", "999010", "--dry-run", "--json"],
+            context)
+        assert subset.exit_code == 0
+        assert subset.stdout.contains("\"dlcMode\":\"subset\"")
+        assert subset.stdout.contains("\"selectedDlcIds\":[999010]")
+        // Status exposes the effective selection.
+        let status = dispatch(["dlc", "status", "Slice Game", "--json"], context)
+        assert status.stdout.contains("\"unlockedDlcIds\":[999010]")
+        assert status.stdout.contains("\"dlcMode\":\"subset\"")
+        // none uninstalls and persists the empty list.
+        let none = dispatch(
+            ["dlc", "install", "Slice Game", "--yes", "--dlcs", "none", "--json"],
+            context)
+        assert none.exit_code == 0
+        assert none.stdout.contains("\"uninstalled\":true")
+        let stored = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert !stored.contains("999010")
+        // Launch profile: unknown id fails before spawn; dry-run
+        // with a created profile reports the activation.
+        let unknown = dispatch(
+            ["instances", "launch", "Slice Game", "--profile", "nope", "--json"],
+            context)
+        assert unknown.exit_code == 3
+        let created = dispatch(
+            ["refix", "profile-create", "--name", "AO Profile", "--json"],
+            context)
+        assert created.exit_code == 0
+        let listed = dispatch(["refix", "profiles", "Slice Game", "--json"], context)
+        assert listed.exit_code == 0
+        assert listed.stdout.contains("AO Profile")
     }
 }

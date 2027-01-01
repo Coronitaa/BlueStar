@@ -220,11 +220,20 @@ claves ×2, y AJ subió el toolchain a Blood 0.0.29).
    `checkSystemRequirementsOnStartup`, `enableCommunityTelemetry`,
    `enableDebugSystem`, `enableRequirementsComparison` existen en
    storage + pantalla pero ningún servicio los lee.
-6. **CLI sin paridad total de instalación con la GUI**:
-   `downloads start` no corre post-pasos del plan ni orquesta
-   manifest providers (solo el pump GUI), `instances create` no
-   resuelve depots, sin toggles por-DLC ni selección de perfil
-   ReFix al lanzar, perfiles ReFix sin superficie GUI.
+6. ~~**CLI sin paridad total de instalación con la GUI**~~
+   cerrado en vía AO: `downloads start` orquesta manifest
+   providers para pines instalados (sidecar), rechaza rama no
+   pública sin FFI, descarga depots de DLC del plan pendiente y
+   corre los post-pasos al completar (`postSteps` en la salida;
+   `pendingInstallPrerequisites` persiste la intención de
+   prerrequisitos entre procesos); `instances create` resuelve
+   depots por providers (Lua→DepotBox→Hubcap, best-effort,
+   sana existentes sin depots); `dlc install --dlcs
+   all|none|<ids>` con selección efectiva en list/status;
+   `instances launch --profile <id>` activa el perfil antes del
+   spawn. Queda: perfiles ReFix sin superficie GUI (sección en
+   tab Emulator no encajó en esta vía), contents sin metadata
+   no preselecciona, y verificación en vivo con claves reales.
 7. **Descargas directas**: sin camino segmentado (single-stream a
    cualquier tamaño) y extracción ZIP en memoria; cola activa solo
    en memoria (paridad .NET, divergencia aceptable si Valen lo
@@ -1645,3 +1654,36 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     settings sin consumidor, GUI del kit `ui`), pendientes
     de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+53. Vía AO paridad CLI de instalación (2027-01-01, sobre
+    `ac8501d`, rama `feat/blood-track-cli-parity`): cierra el
+    ítem 6 de la lista final. `downloads start` orquesta
+    manifest providers para pines instalados en sidecar (un
+    registry por comando, clave DepotBox personal>env>bundled y
+    Hubcap env resueltas en el entry, guard HTTPS para claves),
+    rechaza rama no pública sin FFI en vez de bajar
+    public/latest en silencio, incluye depots de DLC del plan
+    pendiente y corre los post-pasos al completar
+    (`prepared_from_record` reconstruye la intención desde
+    `pending_*`, salida `postSteps`, parcial honesto con exit
+    0); `pendingInstallPrerequisites` (campo Blood) persiste el
+    checkbox de prerrequisitos entre GUI y CLI.
+    `instances create` resuelve depots vía
+    `manifest_acquire.discover_depots` (ManifestHub Lua →
+    DepotBox contents → Hubcap contents, claves Lua nunca
+    persistidas, contents sin preselección), best-effort offline
+    con `depotsResolved:false` y sanación de existentes sin
+    depots. `dlc install --dlcs all|none|<ids>` (none =
+    uninstall, subset persiste `unlockedDlcIds`, force-all
+    rechaza subset), selección efectiva en `dlc list|status`,
+    Detail inicializa `selected_dlcs` desde el subset guardado,
+    e `instances launch --profile <id>` activa el perfil tras
+    validar el plan y antes del spawn. Evidencia con toolchain
+    0.0.29: `blood check` ok, suite completa 709/709 (703 base
+    + 6 nuevos; un test previo actualizado al pin adquirido),
+    `blood lint` exit 0 con 567 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 277 shards cada uno. Brechas:
+    perfiles ReFix sin sección GUI en tab Emulator, contents
+    sin metadata no preselecciona, Lua puede estar stale
+    (manifest ids informativos, no pin), re-descarga de archivo
+    completo por depot en DepotBox/Hubcap, y verificación en
+    vivo con claves reales/Windows pendiente.
