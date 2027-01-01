@@ -690,6 +690,11 @@
     <sys:String x:Key="String_ImportModpackDialogTitle">Select modpack file</sys:String>
     <sys:String x:Key="String_CreateModpackCardBtn">Create Modpack</sys:String>
     <sys:String x:Key="String_EnableSelected">Enable</sys:String>
+    <sys:String x:Key="String_Enabled">enabled</sys:String>
+    <sys:String x:Key="String_Disabled">disabled</sys:String>
+    <sys:String x:Key="String_Enable">Enable</sys:String>
+    <sys:String x:Key="String_Disable">Disable</sys:String>
+    <sys:String x:Key="String_NotInstalled">not installed</sys:String>
     <sys:String x:Key="String_DisableSelected">Disable</sys:String>
     <sys:String x:Key="String_SelectedModsCount">{0} selected</sys:String>
     <sys:String x:Key="String_DragDropActiveHint">Drop files here to install mods!</sys:String>

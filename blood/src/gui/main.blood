@@ -522,12 +522,16 @@ pub struct ExecutorBox {
     /// after personal and environment. Memory only, never logged.
     pub bundled_curseforge_key: Option<str> = .None
     pub bundled_nexus_key: Option<str> = .None
-    /// Resolved DepotBox key (environment over bundled, set in
-    /// `run`) + endpoint (settings `defaultApiUrl`) for the
-    /// game-fix service (vía AF-1); same key the download pump
-    /// uses for manifests (vía AE). Memory only, never logged;
-    /// no personal-key provider exists for DepotBox.
+    /// Resolved DepotBox key (personal secure storage over
+    /// environment over bundled, AK-3; set in `run`, refreshed
+    /// when the personal key is saved/deleted) + endpoint
+    /// (settings `defaultApiUrl`) for the game-fix service
+    /// (vía AF-1); same key the download pump uses for manifests
+    /// (vía AE). Memory only, never logged.
     pub bundled_depotbox_key: Option<str> = .None
+    /// Raw bundled DepotBox key, kept only to re-resolve after
+    /// the personal key is deleted. Memory only, never logged.
+    pub depotbox_bundled_key: Option<str> = .None
     /// Bundled community-ratings worker base (`emulatorRatingsUrl`
     /// from `bluestar.dat`, vía AI): lowest precedence after
     /// `BLUESTAR_RATINGS_URL`. Memory only, never logged.
@@ -660,6 +664,31 @@ pub struct HostJob {
         bluestar.storage.empty_instance()
 }
 
+/// Snapshot de loaders para el tab Mods (vía AK): ambos backends
+/// vía el servicio (gate BLU adentro); sin membresía devuelve
+/// vacío y el tab muestra el aviso BLU, no un estado inventado.
+priv fn loader_status_snapshot(
+    membership: bluestar.core.blu.BluMembership,
+    install_path: str,
+    separator: str,
+) -> Vec<bluestar.gui.detail.LoaderStatus> needs { std.sys.Fs } {
+    let items: Vec<bluestar.gui.detail.LoaderStatus> = []
+    for backend in ["bepinex", "ue4ss"] {
+        let outcome = bluestar.services.host_mods.loader_status(
+            membership, backend, install_path, separator)
+        if outcome.ok {
+            items.push(bluestar.gui.detail.LoaderStatus {
+                backend: outcome.backend.clone(),
+                installed: outcome.installed,
+                enabled: outcome.enabled,
+                version: outcome.version.clone(),
+                source: outcome.source.clone(),
+            })
+        }
+    }
+    move items
+}
+
 /// Host execution outcome folded back into the GUI state.
 pub struct HostResult {
     pub kind: str = ""
@@ -687,6 +716,9 @@ pub struct HostResult {
     /// Prerequisites scan result for the Detail tab.
     pub prerequisites: Vec<bluestar.launcher.prerequisites.PrerequisiteItem> = []
     pub has_prerequisites: bool = false
+    /// Loader status snapshot for the Detail Mods tab (vía AK).
+    pub loader_statuses: Vec<bluestar.gui.detail.LoaderStatus> = []
+    pub has_loader_statuses: bool = false
     /// Install-modal fix catalog (vía AG): extra fix items,
     /// primary online fix and catalog code
     /// (`ok`/`empty`/`offline`).
@@ -1934,7 +1966,7 @@ pub fn host_pump(box_id: u64) -> u64
     }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, Vec<InstallJob>, u64, bluestar.services.download_pump.PumpHost, Option<str>, Option<str>, bool, Option<str>, Vec<(str, str)>, str, str, Option<str>, str, bool, Option<str>, bluestar.services.community_ratings.RatingsState)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, Vec<InstallJob>, u64, bluestar.services.download_pump.PumpHost, Option<str>, Option<str>, bool, Option<str>, Vec<(str, str)>, str, str, Option<str>, str, bool, Option<str>, bluestar.services.community_ratings.RatingsState, Option<str>)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
         let renew = box.blu_renew_pending
@@ -1952,7 +1984,7 @@ pub fn host_pump(box_id: u64) -> u64
          box.facts.steam_root.clone(), box.self_path.clone(),
          box.bundled_depotbox_key.clone(), box.depotbox_base_url.clone(),
          box.use_fixtures, box.bundled_ratings_url.clone(),
-         box.ratings_state.clone())
+         box.ratings_state.clone(), box.depotbox_bundled_key.clone())
     }) {
         .Some(values) => values
         .None => return 0
@@ -1963,7 +1995,8 @@ pub fn host_pump(box_id: u64) -> u64
         depot_manifest_file, depot_key_hex, catalog_sync,
         catalog_manifest_url, env_snapshot, steam_root,
         host_self_path, depotbox_key, depotbox_base,
-        use_fixtures, bundled_ratings_url, ratings_state) = job
+        use_fixtures, bundled_ratings_url, ratings_state,
+        depotbox_bundled_key) = job
     if jobs.len() == 0 && mutations.len() == 0 && !blu_renew
         && install_jobs.len() == 0 && !catalog_sync { return 0 }
     let blu_now = std.sys.Clock.wall().ns / 1000000000
@@ -2035,6 +2068,11 @@ pub fn host_pump(box_id: u64) -> u64
             })
         }
     }
+    // AK-3: re-resolved DepotBox key after a personal-key
+    // save/delete in this pump, written back to the mailbox
+    // (game fixes read it there; the pump box keeps its own
+    // PumpHost copy, so manifests pick it up on next start).
+    let depotbox_resolved: Option<Option<str>> = .None
     for host_job in jobs {
         let effect = host_job.effect
         let record = host_job.record
@@ -2225,6 +2263,34 @@ pub fn host_pump(box_id: u64) -> u64
                 }
             }
             "personal_api_key_save" => {
+                // Personal DepotBox key (AK-3): same secure
+                // storage, target `depotbox`; on success the
+                // resolved key refreshes without a restart.
+                if bluestar.services.personal_keys
+                    .is_depotbox_id(effect.target) {
+                    match (try bluestar.services.personal_keys
+                        .save_depotbox_key(secret_store, effect.value)) {
+                        .Ok(outcome) => {
+                            result.ok = true
+                            depotbox_resolved = .Some(
+                                bluestar.services.personal_keys
+                                    .resolve_depotbox_key(
+                                        secret_store,
+                                        env_from(env_snapshot,
+                                            "BLUESTAR_DEPOTBOX_API_KEY"),
+                                        depotbox_bundled_key.clone()))
+                            result.notice = if outcome.warning is .Some(_) {
+                                "DepotBox API key saved in secure storage (encrypted file; no keyring available)."
+                            } else {
+                                "DepotBox API key saved in secure storage."
+                            }
+                        }
+                        .Err(error) => {
+                            result.notice =
+                                "Could not save the DepotBox API key: ${error.message}"
+                        }
+                    }
+                } else {
                 // Personal CurseForge/Nexus/Steam key into secure
                 // storage (vía W). The value comes only from the
                 // effect and is never logged or echoed: notices
@@ -2255,8 +2321,31 @@ pub fn host_pump(box_id: u64) -> u64
                         }
                     }
                 }
+                }
             }
             "personal_api_key_delete" => {
+                if bluestar.services.personal_keys
+                    .is_depotbox_id(effect.target) {
+                    match (try bluestar.services.personal_keys
+                        .delete_depotbox_key(secret_store)) {
+                        .Ok(_) => {
+                            result.ok = true
+                            depotbox_resolved = .Some(
+                                bluestar.services.personal_keys
+                                    .resolve_depotbox_key(
+                                        secret_store,
+                                        env_from(env_snapshot,
+                                            "BLUESTAR_DEPOTBOX_API_KEY"),
+                                        depotbox_bundled_key.clone()))
+                            result.notice =
+                                "DepotBox personal API key deleted."
+                        }
+                        .Err(error) => {
+                            result.notice =
+                                "Could not delete the DepotBox API key: ${error.message}"
+                        }
+                    }
+                } else {
                 let provider = bluestar.services.personal_keys
                     .provider_from_id(effect.target)
                 if provider is .None {
@@ -2277,6 +2366,7 @@ pub fn host_pump(box_id: u64) -> u64
                                 "Could not delete the ${label} API key: ${error.message}"
                         }
                     }
+                }
                 }
             }
             "file_picker" => {
@@ -2758,6 +2848,9 @@ pub fn host_pump(box_id: u64) -> u64
                                 )
                             result.ok = outcome.ok
                             result.notice = outcome.message.clone()
+                            result.loader_statuses = loader_status_snapshot(
+                                membership, record.install_path, separator)
+                            result.has_loader_statuses = true
                         }
                         .None => {
                             result.notice = "No stable ${effect.value} release available."
@@ -2772,6 +2865,28 @@ pub fn host_pump(box_id: u64) -> u64
                 )
                 result.ok = outcome.ok
                 result.notice = outcome.message.clone()
+                result.loader_statuses = loader_status_snapshot(
+                    membership, record.install_path, separator)
+                result.has_loader_statuses = true
+            }
+            "loader_status" => {
+                // Refresh silencioso al entrar al tab Mods.
+                result.loader_statuses = loader_status_snapshot(
+                    membership, record.install_path, separator)
+                result.has_loader_statuses = true
+                result.ok = true
+            }
+            "loader_toggle" => {
+                // `value` backend, `checked` destino (enable).
+                let outcome = bluestar.services.host_mods.set_loader_enabled(
+                    membership, effect.value, record.install_path,
+                    separator, effect.checked,
+                )
+                result.ok = outcome.ok
+                result.notice = outcome.message.clone()
+                result.loader_statuses = loader_status_snapshot(
+                    membership, record.install_path, separator)
+                result.has_loader_statuses = true
             }
             "emulator_vote" => {
                 // Vía AI: community rating vote, local first then
@@ -2842,6 +2957,10 @@ pub fn host_pump(box_id: u64) -> u64
                 box.pending_post.push(item.clone())
             }
         }
+        if depotbox_resolved is .Some(resolved) {
+            box.bundled_depotbox_key = resolved.clone()
+            box.pump_host.depotbox_api_key = resolved.clone()
+        }
         box.ratings_state = ratings_state.clone()
         box.blu_state = blu_state
         box.blu_last_verify = blu_last_verify
@@ -2855,14 +2974,16 @@ pub fn host_pump(box_id: u64) -> u64
 /// instance removal, picker answers routed to the open dialog.
 pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
     if box_id == 0 { return }
-    let drained = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostResult>, Vec<(str, str)>, Option<str>, Option<str>)>(box_id, { mut box =>
+    let drained = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostResult>, Vec<(str, str)>, Option<str>, Option<str>, Option<str>)>(box_id, { mut box =>
         (std.mem.take(mut box.host_results), box.env_snapshot.clone(),
-         box.bundled_curseforge_key.clone(), box.bundled_nexus_key.clone())
+         box.bundled_curseforge_key.clone(), box.bundled_nexus_key.clone(),
+         box.depotbox_bundled_key.clone())
     }) {
         .Some(values) => values
         .None => return
     }
-    let (results, env_snapshot, bundled_curseforge, bundled_nexus) = drained
+    let (results, env_snapshot, bundled_curseforge, bundled_nexus,
+        bundled_depotbox) = drained
     // Effective source after deleting a personal key, per provider,
     // computed once from the mailbox snapshot (values never leave
     // this scope; Steam has no bundled key: personal > env only).
@@ -2883,6 +3004,12 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
             .None,
             env_from(env_snapshot, "BLUESTAR_STEAM_API_KEY"),
             .None,
+        )
+    let depotbox_source_after_delete =
+        bluestar.services.personal_keys.key_source(
+            .None,
+            env_from(env_snapshot, "BLUESTAR_DEPOTBOX_API_KEY"),
+            bundled_depotbox,
         )
     for result in results {
         if result.has_membership {
@@ -2963,6 +3090,9 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
                 curseforge_source_after_delete.clone()
             } else if result.target == "steam" {
                 steam_source_after_delete.clone()
+            } else if bluestar.services.personal_keys
+                .is_depotbox_id(result.target) {
+                depotbox_source_after_delete.clone()
             } else {
                 nexus_source_after_delete.clone()
             }
@@ -3035,6 +3165,13 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
                 .SetPrerequisites { items: result.prerequisites.clone() },
             )
             state.notice = state.detail.notice.clone()
+        }
+        if result.has_loader_statuses && state.detail.present
+            && state.detail.record.id == result.target {
+            let _ = bluestar.gui.detail.on(
+                mut state.detail,
+                .SetLoaderStatuses { items: result.loader_statuses.clone() },
+            )
         }
         if result.kind == "install_fixes_load" && result.has_fixes {
             // Solo al modal de Detail del mismo juego; stale,
@@ -5677,6 +5814,9 @@ pub fn run(
     state.settings_state.steam_personal_configured =
         bluestar.services.personal_keys.personal_key_configured(
             secret_store, .Steam)
+    state.settings_state.depotbox_personal_configured =
+        bluestar.services.personal_keys.depotbox_key_configured(
+            secret_store)
     let self_path: Option<str> = try { std.sys.Process.self_path()? }
     let exe_dir = match self_path {
         .Some(path) => bluestar.services.shortcuts.parent_dir(path)
@@ -5702,14 +5842,23 @@ pub fn run(
             secret_store, .Steam,
             env_value("BLUESTAR_STEAM_API_KEY"), .None,
         )
+    // DepotBox row status (AK glue): configured/source only,
+    // never the value; same precedence as the resolution below.
+    state.settings_state.depotbox_key_source =
+        bluestar.services.personal_keys.depotbox_key_source_for(
+            secret_store,
+            env_value("BLUESTAR_DEPOTBOX_API_KEY"), bundled.2.clone(),
+        )
     // DepotBox key, one precedence for both consumers (pump
-    // manifests vía AE, game fixes vía AF): environment over
-    // bundled; no personal-key provider exists for DepotBox
-    // (settings exposes only a flag), memory only, never logged.
-    let depotbox_key: Option<str> = match env_value("BLUESTAR_DEPOTBOX_API_KEY") {
-        .Some(value) => .Some(value)
-        .None => bundled.2.clone()
-    }
+    // manifests vía AE, game fixes vía AF): personal secure
+    // storage over environment over bundled (AK-3), memory
+    // only, never logged.
+    let depotbox_key = bluestar.services.personal_keys
+        .resolve_depotbox_key(
+            secret_store,
+            env_value("BLUESTAR_DEPOTBOX_API_KEY"),
+            bundled.2.clone(),
+        )
     let box_id = executor_box_new(state.facts)
     // Pump de descargas (vía AA): host facts como el CLI + settings
     // de descarga; la cola vive en su propio mailbox compartido.
@@ -5758,6 +5907,7 @@ pub fn run(
         box.bundled_curseforge_key = bundled.0.clone()
         box.bundled_nexus_key = bundled.1.clone()
         box.bundled_depotbox_key = depotbox_key.clone()
+        box.depotbox_bundled_key = bundled.2.clone()
         box.bundled_ratings_url = bundled.3.clone()
         box.depotbox_base_url =
             state.settings_state.settings.default_api_url.clone()
@@ -5768,7 +5918,8 @@ pub fn run(
         box.bigpicture_active = state.screen is .BigPicture
         for name in [
             "BLUESTAR_CURSEFORGE_API_KEY", "BLUESTAR_NEXUSMODS_API_KEY",
-            "BLUESTAR_STEAM_API_KEY", "BLUESTAR_ARCHIVE_EXTRACTOR",
+            "BLUESTAR_STEAM_API_KEY", "BLUESTAR_DEPOTBOX_API_KEY",
+            "BLUESTAR_ARCHIVE_EXTRACTOR",
             "BLUESTAR_RATINGS_URL",
             "HOME", "USERPROFILE", "APPDATA",
             "ProgramData", "SystemDrive", "ProgramFiles",

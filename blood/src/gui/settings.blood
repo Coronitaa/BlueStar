@@ -32,7 +32,7 @@
 /// legacy `accent_id` / `secondary_color_id` fields are not
 /// resurrected. Animations stay free for everyone, as in .NET.
 ///
-/// Personal CurseForge/Nexus/Steam API keys (vía W): the Advanced rows
+/// Personal CurseForge/Nexus/Steam/DepotBox API keys (vía W + AK): the Advanced rows
 /// show only whether a personal key is configured (state booleans
 /// the host fills from secure storage, never the value) and open
 /// an inline editor whose draft lives only until Save/Cancel.
@@ -164,6 +164,7 @@ pub enum Control {
     CurseForgeKey
     NexusKey
     SteamKey
+    DepotBoxKey
     CacheCleanup
     BluActivation
 }
@@ -205,6 +206,7 @@ pub fn Control.id(control: Control) -> str {
         .CurseForgeKey => "curseforge_api_key"
         .NexusKey => "nexusmods_api_key"
         .SteamKey => "steam_api_key"
+        .DepotBoxKey => "depotbox_api_key"
         .CacheCleanup => "cache_cleanup"
         .BluActivation => "blu_activation"
     }
@@ -258,6 +260,7 @@ pub fn controls(section: Section) -> Vec<Control> {
             .CurseForgeKey,
             .NexusKey,
             .SteamKey,
+            .DepotBoxKey,
             .CacheCleanup,
         ]
     }
@@ -342,7 +345,7 @@ pub enum Msg {
     SetDownloadServerCell(i64)
     HostAction { action: str }
     /// Opens the inline personal-key editor (`curseforge` /
-    /// `nexusmods` / `steam`); the draft always starts empty.
+    /// `nexusmods` / `steam` / `depotbox`); draft starts empty.
     EditPersonalKey { provider: str }
     PersonalKeyDraftChanged { value: str }
     SavePersonalKey
@@ -384,13 +387,15 @@ pub struct State {
     pub curseforge_personal_configured: bool = false
     pub nexus_personal_configured: bool = false
     pub steam_personal_configured: bool = false
+    pub depotbox_personal_configured: bool = false
     /// Effective key source per provider (`personal` > `env` >
     /// `bundled` > `none`), host-filled like the flags above.
     pub curseforge_key_source: str = "none"
     pub nexus_key_source: str = "none"
     pub steam_key_source: str = "none"
+    pub depotbox_key_source: str = "none"
     /// Provider whose inline editor is open (`curseforge` /
-    /// `nexusmods` / `steam`), empty when closed, plus its transient draft.
+    /// `nexusmods` / `steam` / `depotbox`), empty when closed, plus draft.
     /// The draft is cleared on save, cancel and section change,
     /// and is never persisted or logged.
     pub api_key_editing: str = ""
@@ -603,6 +608,7 @@ pub fn control_msg(control: Control, reverse: bool) -> Msg {
         .CurseForgeKey => .EditPersonalKey { provider: "curseforge" }
         .NexusKey => .EditPersonalKey { provider: "nexusmods" }
         .SteamKey => .EditPersonalKey { provider: "steam" }
+        .DepotBoxKey => .EditPersonalKey { provider: "depotbox" }
         .CacheCleanup => .HostAction { action: "clear_cache" }
         .BluActivation => .HostAction { action: "blu_activation" }
         _ => .Back
@@ -677,6 +683,11 @@ pub fn control_label(s: State, control: Control) -> str {
             "Steam API key (personal, Workshop)",
             "Clave API de Steam (personal, Workshop)",
         )
+        .DepotBoxKey => fb(
+            s,
+            "DepotBox API key (personal)",
+            "Clave API de DepotBox (personal)",
+        )
         .CacheCleanup => t(s, "String_CacheCleanupTitle")
         .BluActivation => t_or(s, "String_BluTitle", "BLU")
     }
@@ -731,17 +742,19 @@ pub fn personal_key_source(s: State, provider: str) -> str {
         "curseforge" => s.curseforge_key_source.clone()
         "nexusmods" => s.nexus_key_source.clone()
         "steam" => s.steam_key_source.clone()
+        "depotbox" => s.depotbox_key_source.clone()
         _ => "none"
     }
 }
 
 /// Whether the personal key of `provider` (`curseforge` /
-/// `nexusmods` / `steam`) is configured, per the host-filled status.
+/// `nexusmods` / `steam` / `depotbox`) is configured (host status).
 pub fn personal_key_configured(s: State, provider: str) -> bool {
     match provider {
         "curseforge" => s.curseforge_personal_configured
         "nexusmods" => s.nexus_personal_configured
         "steam" => s.steam_personal_configured
+        "depotbox" => s.depotbox_personal_configured
         _ => false
     }
 }
@@ -1008,6 +1021,11 @@ pub fn control_value(s: State, control: Control) -> str {
             s,
             s.steam_personal_configured,
             s.steam_key_source,
+        )
+        .DepotBoxKey => personal_key_status_label(
+            s,
+            s.depotbox_personal_configured,
+            s.depotbox_key_source,
         )
         .CacheCleanup => fb(s, "Host action", "Acción del anfitrión")
         .BluActivation => blu_status_label(s)
@@ -1352,7 +1370,7 @@ priv fn select_section(mut s: State, section: Section) {
 /// loaded back into the screen.
 priv fn apply_edit_personal_key(mut s: State, provider: str) -> Vec<Effect> {
     if provider != "curseforge" && provider != "nexusmods"
-        && provider != "steam" {
+        && provider != "steam" && provider != "depotbox" {
         s.notice = fb(s, "Unknown provider.", "Proveedor desconocido.")
         return [.Notice { code: "unknown_provider", message: s.notice.clone() }]
     }
@@ -1391,7 +1409,7 @@ priv fn apply_save_personal_key(mut s: State) -> Vec<Effect> {
 
 priv fn apply_delete_personal_key(mut s: State, provider: str) -> Vec<Effect> {
     if provider != "curseforge" && provider != "nexusmods"
-        && provider != "steam" {
+        && provider != "steam" && provider != "depotbox" {
         s.notice = fb(s, "Unknown provider.", "Proveedor desconocido.")
         return [.Notice { code: "unknown_provider", message: s.notice.clone() }]
     }
@@ -1590,6 +1608,10 @@ priv fn apply_msg(mut s: State, move msg: Msg) -> Vec<Effect> {
                     s.steam_personal_configured = configured
                     s.steam_key_source = source.clone()
                 }
+                "depotbox" => {
+                    s.depotbox_personal_configured = configured
+                    s.depotbox_key_source = source.clone()
+                }
                 _ => {}
             }
         }
@@ -1694,6 +1716,7 @@ priv fn personal_key_editor(mut v: ui.View<Msg>, s: State) {
     let provider_name = match provider {
         "curseforge" => "CurseForge"
         "steam" => "Steam"
+        "depotbox" => "DepotBox"
         _ => "Nexus Mods"
     }
     let configured = personal_key_configured(s, provider)
@@ -2154,15 +2177,19 @@ test "settings gui personal api keys show status only and emit host effects" {
     assert control_value(s, .CurseForgeKey) == "No configurada"
     assert control_value(s, .NexusKey) == "No configurada"
     assert control_value(s, .SteamKey) == "No configurada"
+    assert control_value(s, .DepotBoxKey) == "No configurada"
     assert control_msg(.CurseForgeKey, false)
         == .EditPersonalKey { provider: "curseforge" }
     assert control_msg(.NexusKey, false)
         == .EditPersonalKey { provider: "nexusmods" }
     assert control_msg(.SteamKey, false)
         == .EditPersonalKey { provider: "steam" }
+    assert control_msg(.DepotBoxKey, false)
+        == .EditPersonalKey { provider: "depotbox" }
     assert controls(.Advanced).contains(.CurseForgeKey)
     assert controls(.Advanced).contains(.NexusKey)
     assert controls(.Advanced).contains(.SteamKey)
+    assert controls(.Advanced).contains(.DepotBoxKey)
 
     // Abrir el editor: draft vacío aunque ya hubiera una guardada.
     let _ = on(mut s, .SetPersonalKeyStatus {
@@ -2266,6 +2293,54 @@ test "settings gui personal api keys show status only and emit host effects" {
     })
     assert control_value(s, .SteamKey)
         == "No configurada (usa la del entorno)"
+
+    // DepotBox sigue el mismo patrón (AK): estado solo, efecto
+    // al host con provider `depotbox`, sin valor en notice/log, y
+    // tras borrar la fuente cae a bundled si la hay.
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "depotbox", configured: false, source: "bundled",
+    })
+    assert control_value(s, .DepotBoxKey)
+        == "No configurada (usa la bundled)"
+    assert personal_key_configured(s, "depotbox") == false
+    assert personal_key_source(s, "depotbox") == "bundled"
+    let _ = on(mut s, .EditPersonalKey { provider: "depotbox" })
+    assert s.api_key_editing == "depotbox"
+    assert s.api_key_draft == ""
+    let _ = on(mut s, .PersonalKeyDraftChanged {
+        value: "fixture-depotbox-personal",
+    })
+    let depotbox_saved = on(mut s, .SavePersonalKey)
+    assert has_kind(depotbox_saved, "save_personal_key")
+    if depotbox_saved[0] is .SavePersonalKey { provider, value } {
+        assert provider == "depotbox"
+        assert value == "fixture-depotbox-personal"
+    } else {
+        assert false
+    }
+    assert s.api_key_draft == "" && s.api_key_editing == ""
+    assert !s.notice.contains("fixture-depotbox-personal")
+    for effect in s.effects {
+        assert !(effect is .SavePersonalKey { .. })
+    }
+    // El flag no cambia hasta que el host confirma.
+    assert control_value(s, .DepotBoxKey)
+        == "No configurada (usa la bundled)"
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "depotbox", configured: true, source: "personal",
+    })
+    assert control_value(s, .DepotBoxKey) == "Configurada (personal)"
+    assert personal_key_configured(s, "depotbox")
+    let depotbox_deleted = on(mut s, .DeletePersonalKey {
+        provider: "depotbox",
+    })
+    assert has_kind(depotbox_deleted, "delete_personal_key")
+    assert control_value(s, .DepotBoxKey) == "Configurada (personal)"
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "depotbox", configured: false, source: "bundled",
+    })
+    assert control_value(s, .DepotBoxKey)
+        == "No configurada (usa la bundled)"
 
     // Cancelar y cambiar de sección descartan el draft.
     let _ = on(mut s, .EditPersonalKey { provider: "nexusmods" })

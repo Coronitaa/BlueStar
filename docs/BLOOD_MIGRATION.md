@@ -1446,3 +1446,39 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     verificación en vivo/Windows/arm64/WebView2/gamepad/
     claves reales/paridad pixel pendientes de CI y prueba
     física de Valen.
+49. Vía AK restos finales (2027-01-01, sobre `c48b0ec`):
+    fan-out en tres frentes + pegamento. Loader toggle/versión:
+    `loader_status`/`set_loader_enabled` en `host_mods` con gate
+    BLU (versión del manifiesto propio; preexistente corroborado
+    sin versión inventada; proxy suelto no se reclama ni se
+    togglea), deshabilitar renombra el entrypoint
+    (`winhttp.dll`/`dwmapi.dll`) a `.disabled` sin tocar
+    mods/config, CLI `mods loader-status|loader-toggle` y fila
+    estado+versión+Enable/Disable en tab Mods. Progreso por
+    perfil y `sync.ini`: contrato .NET relevado (BlueStar solo
+    lee ambos; el escritor es ReFix y el swap no los toca),
+    parser/render `sync.ini` byte-fiel, progreso/logros
+    fusionando `Stats/<appid>/stats.ini` con el schema cacheado,
+    CLI `refix profile-progress` y `sync:{...}` en
+    `refix profiles` sin Steam ids. Clave DepotBox personal en
+    secure storage con precedencia personal > env > bundled
+    unificada en pump de manifests y game fixes, fila GUI en
+    Advanced junto a CurseForge/Nexus/Steam (fixes la toman en
+    caliente; el pump al reiniciar). Journal de rollback
+    persistente del executor ReFix: blobs de bytes previos +
+    manifest `.recovery` atómicos 0600 fuera del árbol del
+    juego, fail-closed si no persiste, `recover_suite_journal`
+    con verificación sha256 y wiring en
+    `execute_suite_plan_for_instance` (journal derivado bajo
+    profile root, recovery previa a ejecutar, dry-run no
+    muta). i18n 2202 → 2207 claves ×2 (Enabled/Disabled/
+    Enable/Disable/NotInstalled). Comandos CLI 72 → 75.
+    Evidencia: `blood check` ok, suite completa 703/703
+    (687 base + 16 nuevos), `blood lint` exit 0 solo advices,
+    IR linux-arm64 y windows-x64 de 278 shards cada uno. Brechas: versión de loader preexistente
+    desconocida por diseño, progreso sin superficie GUI,
+    journal derivado solo si el caller pasa `profile_root`
+    (sin callers de producción todavía), crash a mitad del
+    swap de saves sin atomicidad garantizada, ACL Windows del
+    journal sin verificar, y verificación en vivo/Windows/
+    arm64/claves reales pendiente de CI y prueba física.

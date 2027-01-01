@@ -1433,6 +1433,18 @@ pub fn install_loader(
         outcome.target_directory = target.clone()
         return outcome
     }
+    // Instalar/actualizar re-habilita: el `.disabled` viejo del
+    // entrypoint recién escrito se retira para que no convivan.
+    if loader_contains_ci(applied.written, loader_entrypoint(backend)) {
+        match (try std.sys.Fs.remove(loader_join(
+            separator,
+            target,
+            "${loader_entrypoint(backend)}.disabled",
+        ))) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
     // Carpetas del layout que .NET crea siempre.
     if backend == "bepinex" {
         for folder in ["BepInEx/plugins", "BepInEx/config"] {
@@ -1639,7 +1651,15 @@ pub fn uninstall_loader(
     let name = if backend == "ue4ss" { "UE4SS" } else { "BepInEx" }
     let manifest = loader_read_manifest(separator, backend, target)
     if manifest is .Some(found) {
-        let removed = loader_remove_files(separator, target, found.files)
+        // Deshabilitado, el entrypoint vive como `.disabled`: se va
+        // con el resto del manifiesto, no queda huérfano.
+        let claimed = found.files.clone()
+        let twin = "${loader_entrypoint(backend)}.disabled"
+        if loader_contains_ci(claimed, loader_entrypoint(backend))
+            && !loader_contains_ci(claimed, twin) {
+            claimed.push(twin)
+        }
+        let removed = loader_remove_files(separator, target, claimed)
         match (try std.sys.Fs.remove(
             loader_join(separator, target, loader_manifest_name(backend)),
         )) {
@@ -1682,7 +1702,8 @@ pub fn uninstall_loader(
     }
     // Legacy BepInEx sin manifiesto: barrido conocido de .NET.
     let hooks: Vec<str> = [
-        "winhttp.dll", "doorstop_config.ini", "doorstop_config.json",
+        "winhttp.dll", "winhttp.dll.disabled",
+        "doorstop_config.ini", "doorstop_config.json",
         "changelog.txt", "run_bepinex.sh", "doorstop_version",
     ]
     let present = false
@@ -1724,6 +1745,336 @@ pub fn uninstall_loader(
         backend: backend.clone(),
         target_directory: target.clone(),
         files_removed: removed,
+    }
+}
+
+/// Estado de un loader instalado (o preexistente) sin tocar disco:
+/// `installed` con `source` `manifest` (instalado por BlueStar, la
+/// `version` sale de `bluestar-bepinex.json`/`bluestar-ue4ss.json`)
+/// o `preexisting` (detectado por entrypoint + marcador del loader,
+/// versión desconocida y declarada vacía, nunca inventada).
+/// `enabled` es el entrypoint proxy presente con su nombre real
+/// (`winhttp.dll` BepInEx / `dwmapi.dll` UE4SS); deshabilitado es
+/// el mismo archivo renombrado `<entrypoint>.disabled`, la misma
+/// convención `.disabled` del toggle de mods. Un proxy suelto sin
+/// marcador no se reclama como loader (`installed=false`,
+/// `entrypoint_present=true`): puede ser de otra herramienta.
+/// `code`: `ok` en la lectura, `enabled`/`disabled` tras el
+/// toggle; `blu_required`, `unsupported_loader`, `not_found`,
+/// `not_installed`, `entrypoint_missing`, `conflict`,
+/// `install_blocked` e `io_error` en refusal.
+pub struct LoaderStatusOutcome {
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub backend: str = ""
+    pub installed: bool = false
+    pub enabled: bool = false
+    pub version: str = ""
+    pub source: str = ""
+    pub entrypoint: str = ""
+    pub entrypoint_present: bool = false
+    pub target_directory: str = ""
+}
+
+priv fn loader_entrypoint(backend: str) -> str {
+    if backend == "ue4ss" { "dwmapi.dll" } else { "winhttp.dll" }
+}
+
+priv fn loader_status_refusal(
+    backend: str,
+    code: str,
+    message: str,
+) -> LoaderStatusOutcome {
+    LoaderStatusOutcome {
+        ok: false,
+        code: code.clone(),
+        message: message.clone(),
+        backend: backend.clone(),
+        entrypoint: loader_entrypoint(backend),
+    }
+}
+
+priv fn loader_status_gate(
+    membership: bluestar.core.blu.BluMembership,
+    backend: str,
+    operation: bluestar.services.mods.ModOperation,
+) -> Option<LoaderStatusOutcome> {
+    match (try bluestar.services.mods.authorize_operation(
+        membership,
+        operation,
+    )) {
+        .Ok(_) => .None
+        .Err(error) => .Some(LoaderStatusOutcome {
+            ok: false,
+            code: error.code.clone(),
+            message: error.message.clone(),
+            backend: backend.clone(),
+            entrypoint: loader_entrypoint(backend),
+        })
+    }
+}
+
+/// Nombre real (case-insensitive) de un archivo de `target`, para
+/// no asumir la capitalización que dejó otro instalador.
+priv fn loader_find_file(
+    separator: str,
+    target: str,
+    name: str,
+) -> Option<str> needs { std.sys.Fs } {
+    for entry in loader_list(target) {
+        if !entry.is_dir && eq_ci(entry.name, name) {
+            return .Some(entry.name.clone())
+        }
+    }
+    let _ = separator
+    .None
+}
+
+/// Marcador que corrobora un loader preexistente: sin esto, un
+/// `winhttp.dll`/`dwmapi.dll` suelto no se toca (puede ser el proxy
+/// de ReFix u otra herramienta).
+priv fn loader_has_marker(
+    separator: str,
+    backend: str,
+    target: str,
+) -> bool needs { std.sys.Fs } {
+    if backend == "ue4ss" {
+        return loader_is_file(loader_join(separator, target, "ue4ss/UE4SS.dll"))
+            || loader_is_file(loader_join(separator, target, "UE4SS.dll"))
+    }
+    loader_is_dir(loader_join(separator, target, "BepInEx/core"))
+        || loader_is_file(loader_join(separator, target, "doorstop_config.ini"))
+        || loader_is_file(loader_join(separator, target, "doorstop_config.json"))
+}
+
+priv struct LoaderProbe {
+    outcome: LoaderStatusOutcome
+    entrypoint_name: Option<str>
+    disabled_name: Option<str>
+}
+
+/// Resuelve destino y lee el estado sin gate (el gate lo pone cada
+/// entrada pública antes de tocar disco). `target` vacío solo en
+/// UE4SS sin shipping exe: no hay dónde mirar, no instalado.
+priv fn loader_probe(
+    backend: str,
+    install_path: str,
+    separator: str,
+) -> LoaderProbe needs { std.sys.Fs } {
+    let name = if backend == "ue4ss" { "UE4SS" } else { "BepInEx" }
+    let entrypoint = loader_entrypoint(backend)
+    let target = if backend == "ue4ss" {
+        loader_unreal_target(separator, install_path)
+    } else {
+        loader_unity_root(separator, install_path)
+    }
+    if target.len() == 0 {
+        return LoaderProbe {
+            outcome: LoaderStatusOutcome {
+                ok: true,
+                code: "ok",
+                message: "${name} is not installed here (no shipping executable found).",
+                backend: backend.clone(),
+                entrypoint: entrypoint.clone(),
+            },
+            entrypoint_name: .None,
+            disabled_name: .None,
+        }
+    }
+    let live = loader_find_file(separator, target, entrypoint)
+    let disabled = loader_find_file(
+        separator, target, "${entrypoint}.disabled")
+    let manifest = loader_read_manifest(separator, backend, target)
+    let outcome = LoaderStatusOutcome {
+        ok: true,
+        code: "ok",
+        backend: backend.clone(),
+        entrypoint: entrypoint.clone(),
+        entrypoint_present: live is .Some(_) || disabled is .Some(_),
+        target_directory: target.clone(),
+    }
+    if manifest is .Some(found) {
+        outcome.installed = true
+        outcome.source = "manifest"
+        outcome.version = found.version.clone()
+        outcome.enabled = live is .Some(_)
+        let version_note = if found.version.len() > 0 {
+            " ${found.version}"
+        } else {
+            ""
+        }
+        outcome.message = if outcome.enabled {
+            "${name}${version_note} is installed and enabled."
+        } else if disabled is .Some(_) {
+            "${name}${version_note} is installed and disabled."
+        } else {
+            "${name}${version_note} is installed but its entrypoint ${entrypoint} is missing; reinstall to repair it."
+        }
+    } else if outcome.entrypoint_present
+        && loader_has_marker(separator, backend, target) {
+        outcome.installed = true
+        outcome.source = "preexisting"
+        outcome.enabled = live is .Some(_)
+        outcome.message = if outcome.enabled {
+            "${name} is installed (not by BlueStar; version unknown) and enabled."
+        } else {
+            "${name} is installed (not by BlueStar; version unknown) and disabled."
+        }
+    } else if outcome.entrypoint_present {
+        outcome.message = "A ${entrypoint} proxy is present but no ${name} files corroborate it; it is not treated as a ${name} install."
+    } else {
+        outcome.message = "${name} is not installed here."
+    }
+    LoaderProbe {
+        outcome: outcome,
+        entrypoint_name: live,
+        disabled_name: disabled,
+    }
+}
+
+priv fn loader_status_precheck(
+    membership: bluestar.core.blu.BluMembership,
+    backend_input: str,
+    install_path: str,
+    separator_input: str,
+    operation: bluestar.services.mods.ModOperation,
+) -> (str, str, Option<LoaderStatusOutcome>) {
+    let backend = lower(backend_input.trim())
+    if loader_status_gate(membership, backend, operation)
+        is .Some(refused) {
+        return (backend, "/", .Some(refused))
+    }
+    if backend != "bepinex" && backend != "ue4ss" {
+        return (backend, "/", .Some(loader_status_refusal(
+            backend,
+            "unsupported_loader",
+            "That mod loader is not supported.",
+        )))
+    }
+    let separator = if separator_input.len() == 0 {
+        "/"
+    } else {
+        separator_input.clone()
+    }
+    (backend, separator, .None)
+}
+
+/// Estado + versión instalada del loader tras el gate BLU
+/// (`.List`, antes de disco): manifiesto propio primero,
+/// preexistente corroborado después, sin inventar versión.
+pub fn loader_status(
+    membership: bluestar.core.blu.BluMembership,
+    backend_input: str,
+    install_path: str,
+    separator_input: str,
+) -> LoaderStatusOutcome needs { std.sys.Fs } {
+    let (backend, separator, refused) = loader_status_precheck(
+        membership, backend_input, install_path, separator_input, .List)
+    if refused is .Some(outcome) {
+        return outcome
+    }
+    if install_path.trim().len() == 0 || !loader_is_dir(install_path) {
+        return loader_status_refusal(
+            backend,
+            "not_found",
+            "The game folder does not exist: '${install_path}'.",
+        )
+    }
+    loader_probe(backend, install_path, separator).outcome
+}
+
+/// Habilita/deshabilita el loader sin desinstalar, tras el gate
+/// BLU (`.Toggle`): renombra solo el entrypoint proxy a
+/// `<entrypoint>.disabled` o de vuelta, sin tocar mods, config ni
+/// el resto del loader. Idempotente; rehúsa si el loader no está
+/// instalado (incluido un proxy sin corroborar), si el entrypoint
+/// falta, o si conviven el vivo y el `.disabled` (`conflict`,
+/// nunca pisa ninguno de los dos).
+pub fn set_loader_enabled(
+    membership: bluestar.core.blu.BluMembership,
+    backend_input: str,
+    install_path: str,
+    separator_input: str,
+    enable: bool,
+) -> LoaderStatusOutcome needs { std.sys.Fs } {
+    let (backend, separator, refused) = loader_status_precheck(
+        membership, backend_input, install_path, separator_input, .Toggle)
+    if refused is .Some(outcome) {
+        return outcome
+    }
+    if install_path.trim().len() == 0 || !loader_is_dir(install_path) {
+        return loader_status_refusal(
+            backend,
+            "not_found",
+            "The game folder does not exist: '${install_path}'.",
+        )
+    }
+    let name = if backend == "ue4ss" { "UE4SS" } else { "BepInEx" }
+    let probe = loader_probe(backend, install_path, separator)
+    let outcome = probe.outcome
+    if !outcome.installed {
+        outcome.ok = false
+        outcome.code = "not_installed"
+        outcome.message = if outcome.entrypoint_present {
+            "A ${outcome.entrypoint} proxy is present but no ${name} files corroborate it; refusing to rename a file that may belong to another tool."
+        } else {
+            "${name} is not installed here; nothing to ${if enable { "enable" } else { "disable" }}."
+        }
+        return outcome
+    }
+    if loader_in_windows_apps(separator, outcome.target_directory) {
+        outcome.ok = false
+        outcome.code = "install_blocked"
+        outcome.message = "This game is installed in WindowsApps, which Windows protects: files there are read-only and encrypted, so the loader cannot be toggled."
+        return outcome
+    }
+    if probe.entrypoint_name is .Some(_)
+        && probe.disabled_name is .Some(_) {
+        outcome.ok = false
+        outcome.code = "conflict"
+        outcome.message = "Both ${outcome.entrypoint} and ${outcome.entrypoint}.disabled exist; remove one of them manually and retry. Nothing was renamed."
+        return outcome
+    }
+    if enable == outcome.enabled
+        && (probe.entrypoint_name is .Some(_)
+            || probe.disabled_name is .Some(_)) {
+        outcome.code = if enable { "enabled" } else { "disabled" }
+        outcome.message = "${name} is already ${outcome.code}."
+        return outcome
+    }
+    let from_name = if enable {
+        probe.disabled_name.clone()
+    } else {
+        probe.entrypoint_name.clone()
+    }
+    if from_name is .None {
+        outcome.ok = false
+        outcome.code = "entrypoint_missing"
+        outcome.message = "${name} is installed but its entrypoint ${outcome.entrypoint} is missing; reinstall to repair it."
+        return outcome
+    }
+    let from = loader_join(
+        separator, outcome.target_directory, from_name ?? "")
+    let to_name = if enable {
+        outcome.entrypoint.clone()
+    } else {
+        "${from_name ?? ""}.disabled"
+    }
+    let to = loader_join(separator, outcome.target_directory, to_name)
+    match (try std.sys.Fs.rename(from, to)) {
+        .Ok(_) => {
+            outcome.enabled = enable
+            outcome.code = if enable { "enabled" } else { "disabled" }
+            outcome.message = "${name} ${outcome.code}."
+            outcome
+        }
+        .Err(_) => {
+            outcome.ok = false
+            outcome.code = "io_error"
+            outcome.message = "The ${name} entrypoint could not be renamed; it may be in use by a running game."
+            outcome
+        }
     }
 }
 
@@ -4429,5 +4780,135 @@ test "loader release digest parsed from github asset, builtin has none" {
     }
     for release in bluestar.services.mods_online.ue4ss_builtin_releases() {
         assert release.digest == ""
+    }
+}
+
+test "loader status and toggle: manifest version, disable/enable, gates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/unity/Game/Game_Data/Managed")?
+        std.sys.Fs.make_dir_all("/games/unity/Game/BepInEx/plugins")?
+        std.sys.Fs.write("/games/unity/Game/UnityPlayer.dll", b"unity")?
+        std.sys.Fs.write("/games/unity/Game/winhttp.dll", b"doorstop")?
+        std.sys.Fs.write(
+            "/games/unity/Game/BepInEx/plugins/UserMod.dll", b"user-mod")?
+        std.sys.Fs.write(
+            "/games/unity/Game/bluestar-bepinex.json",
+            std.bytes.of_str(
+                "{\"version\":\"5.4.23.3\",\"files\":[\"winhttp.dll\"]}"),
+        )?
+        // Gate antes de disco, en status y en toggle.
+        let gated = loader_status(free_member(), "bepinex", "/games/unity", "/")
+        assert !gated.ok && gated.code == "blu_required"
+        let gated_toggle = set_loader_enabled(
+            free_member(), "bepinex", "/games/unity", "/", false)
+        assert !gated_toggle.ok && gated_toggle.code == "blu_required"
+        assert std.sys.Fs.exists("/games/unity/Game/winhttp.dll")?
+        let status = loader_status(
+            active_member(), "BepInEx", "/games/unity", "/")
+        assert status.ok && status.installed && status.enabled
+        assert status.version == "5.4.23.3" && status.source == "manifest"
+        assert status.entrypoint == "winhttp.dll"
+        assert status.target_directory == "/games/unity/Game"
+        // Deshabilitar renombra solo el entrypoint; mods quedan.
+        let disabled = set_loader_enabled(
+            active_member(), "bepinex", "/games/unity", "/", false)
+        assert disabled.ok && disabled.code == "disabled" && !disabled.enabled
+        assert !(std.sys.Fs.exists("/games/unity/Game/winhttp.dll")?)
+        assert std.sys.Fs.read_text(
+            "/games/unity/Game/winhttp.dll.disabled")? == "doorstop"
+        assert std.sys.Fs.read_text(
+            "/games/unity/Game/BepInEx/plugins/UserMod.dll")? == "user-mod"
+        // Idempotente y status refleja el twin.
+        let again = set_loader_enabled(
+            active_member(), "bepinex", "/games/unity", "/", false)
+        assert again.ok && again.code == "disabled"
+        let off = loader_status(active_member(), "bepinex", "/games/unity", "/")
+        assert off.installed && !off.enabled && off.version == "5.4.23.3"
+        let enabled = set_loader_enabled(
+            active_member(), "bepinex", "/games/unity", "/", true)
+        assert enabled.ok && enabled.code == "enabled" && enabled.enabled
+        assert std.sys.Fs.exists("/games/unity/Game/winhttp.dll")?
+        // Conflicto vivo+.disabled: rehúsa sin pisar ninguno.
+        std.sys.Fs.write(
+            "/games/unity/Game/winhttp.dll.disabled", b"stale")?
+        let conflict = set_loader_enabled(
+            active_member(), "bepinex", "/games/unity", "/", false)
+        assert !conflict.ok && conflict.code == "conflict"
+        assert std.sys.Fs.read_text("/games/unity/Game/winhttp.dll")?
+            == "doorstop"
+        assert std.sys.Fs.read_text(
+            "/games/unity/Game/winhttp.dll.disabled")? == "stale"
+        // Desinstalar deshabilitado se lleva el twin del manifiesto.
+        std.sys.Fs.remove("/games/unity/Game/winhttp.dll")?
+        let removed = uninstall_loader(
+            active_member(), "bepinex", "/games/unity", "/", true)
+        assert removed.ok && removed.code == "uninstalled"
+        assert !(std.sys.Fs.exists(
+            "/games/unity/Game/winhttp.dll.disabled")?)
+        let gone = loader_status(
+            active_member(), "bepinex", "/games/unity", "/")
+        assert gone.ok && !gone.installed && gone.source == ""
+        let toggle_gone = set_loader_enabled(
+            active_member(), "bepinex", "/games/unity", "/", true)
+        assert !toggle_gone.ok && toggle_gone.code == "not_installed"
+    }
+}
+
+test "loader status detects preexisting installs, refuses bare proxies" {
+    provide { std.sys.MemFs } {
+        // UE4SS manual: dwmapi + ue4ss/UE4SS.dll, sin manifiesto.
+        std.sys.Fs.make_dir_all("/games/ue/Pal/Binaries/Win64/ue4ss")?
+        std.sys.Fs.write(
+            "/games/ue/Pal/Binaries/Win64/Pal-Win64-Shipping.exe", b"game")?
+        std.sys.Fs.write(
+            "/games/ue/Pal/Binaries/Win64/dwmapi.dll", b"proxy")?
+        std.sys.Fs.write(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/UE4SS.dll", b"ue4ss")?
+        let status = loader_status(active_member(), "ue4ss", "/games/ue", "/")
+        assert status.ok && status.installed && status.enabled
+        assert status.source == "preexisting" && status.version == ""
+        assert status.entrypoint == "dwmapi.dll"
+        let disabled = set_loader_enabled(
+            active_member(), "ue4ss", "/games/ue", "/", false)
+        assert disabled.ok && !disabled.enabled
+        assert std.sys.Fs.exists(
+            "/games/ue/Pal/Binaries/Win64/dwmapi.dll.disabled")?
+        assert std.sys.Fs.exists(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/UE4SS.dll")?
+        let enabled = set_loader_enabled(
+            active_member(), "ue4ss", "/games/ue", "/", true)
+        assert enabled.ok && enabled.enabled
+        // Proxy suelto sin marcador: no se reclama ni se renombra.
+        std.sys.Fs.make_dir_all("/games/bare")?
+        std.sys.Fs.write("/games/bare/UnityPlayer.dll", b"unity")?
+        std.sys.Fs.write("/games/bare/winhttp.dll", b"someone-else")?
+        let bare = loader_status(active_member(), "bepinex", "/games/bare", "/")
+        assert bare.ok && !bare.installed && bare.entrypoint_present
+        let refused = set_loader_enabled(
+            active_member(), "bepinex", "/games/bare", "/", false)
+        assert !refused.ok && refused.code == "not_installed"
+        assert std.sys.Fs.read_text("/games/bare/winhttp.dll")?
+            == "someone-else"
+        // Manifiesto sin entrypoint: instalado pero roto, toggle rehúsa.
+        std.sys.Fs.make_dir_all("/games/broken")?
+        std.sys.Fs.write("/games/broken/UnityPlayer.dll", b"unity")?
+        std.sys.Fs.write(
+            "/games/broken/bluestar-bepinex.json",
+            std.bytes.of_str("{\"version\":\"5.0\",\"files\":[]}"),
+        )?
+        let broken = loader_status(
+            active_member(), "bepinex", "/games/broken", "/")
+        assert broken.installed && !broken.enabled
+        assert broken.message.contains("missing")
+        let repair = set_loader_enabled(
+            active_member(), "bepinex", "/games/broken", "/", true)
+        assert !repair.ok && repair.code == "entrypoint_missing"
+        // Backend desconocido y carpeta ausente.
+        let unknown = loader_status(
+            active_member(), "melonloader", "/games/bare", "/")
+        assert !unknown.ok && unknown.code == "unsupported_loader"
+        let missing = loader_status(
+            active_member(), "bepinex", "/games/nope", "/")
+        assert !missing.ok && missing.code == "not_found"
     }
 }
