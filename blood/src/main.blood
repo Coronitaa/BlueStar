@@ -338,10 +338,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     let emulator_payload_root: Option<str> = .None
     let dlc_payload_root: Option<str> = .None
     if app_data is .Some(dir) {
+        // Fresh install (vía AB): app-data suite first, then the
+        // bundle staged beside the executable (packaging/Setup);
+        // when neither exists, `emulator deploy` / `dlc install`
+        // provision verified payloads on demand.
+        let exe_payload: Option<str> = try { std.sys.Process.self_path()? }
+        let exe_dir = match exe_payload {
+            .Some(path) => bluestar.services.shortcuts.parent_dir(path)
+            .None => ""
+        }
         emulator_payload_root = first_existing_dir([
             "${dir}${separator}tools${separator}ReFix_deploy",
+            "${exe_dir}${separator}tools${separator}ReFix_deploy",
         ])
         dlc_payload_root = first_existing_dir([
+            "${dir}${separator}tools${separator}dlc${separator}smoke",
+            "${dir}${separator}tools${separator}dlc${separator}cream",
             "${dir}${separator}tools${separator}dlc",
             "${dir}${separator}cache${separator}smokeapi",
             "${dir}${separator}cache${separator}creamapi",

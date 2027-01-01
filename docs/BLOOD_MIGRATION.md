@@ -144,7 +144,7 @@ conflicten; la cronología conserva la historia.
 | # | Brecha | Evidencia | Esfuerzo |
 |---|---|---|---|
 | 1 | **Instalar desde la GUI no descarga**: el diálogo encola en la cola pura de Detail y el host solo persiste `status=1`; ningún pump corre el runner/sidecar, Pause/Resume/Cancel/Retry y el flyout operan sobre la cola en memoria, no hay pantalla Downloads ni historial GUI, y el `InstallPlan` completo se drena como notice | `gui/detail.blood`, `gui/main.blood` (`host_pump`, `queue_screen_effects`), `gui/home.blood` (`sync_tasks`) | 3–5 slices (cola global + runner con progreso/cancel real + pantalla + post-pasos del plan) |
-| 2 | **Instalación fresca sin catálogo ni payloads**: nadie descarga/importa el snapshot del catálogo (`snapshot_update_needed`/`zstd_decompress` sin caller, packaging no bundlea `catalog.db`), y ReFix/Smoke/Cream solo funcionan si `appData/tools/…` ya existía de .NET | `catalog/builder.blood`, `cli.blood` (`payload_unavailable`) | catálogo 1 slice; payload ReFix/DLC 1–2 |
+| 2 | ~~**Instalación fresca sin catálogo ni payloads**~~ cerrado en vía AB: sync semanal del snapshot al arrancar la GUI (due con catálogo vacío), import atómico verificado, community-stats, y provisión lazy digest-verificada de ReFix/Smoke + Cream por commit en `emulator deploy`/`dlc install`; queda verificación en vivo (red real, Windows) | `services/fresh_install.blood`, `gui/main.blood`, `cli.blood` | verificación |
 | 3 | **BigPicture inalcanzable**: no es `Screen`, no hay entrada en nav, la acción de palette muere en notice, datos fixture y gamepad sin coordinador que le alimente eventos | `gui/home.blood`, `gui/bigpicture.blood` | 2–3 slices + hardware |
 | 4 | **Importar no importa**: Steam/Epic/Microsoft = notice; ZIP/carpeta abren picker y muestran la ruta. Sin duplicado real ni drag-and-drop | `gui/home.blood` (`apply_import_source`) | 2–3 slices |
 | 5 | **Acciones Detail muertas con servicio existente**: Import DLCs, deploy/uninstall emulador, scan prerequisites, OpenFolder, FindSimilar, CopyLogs, LaunchAdditional devuelven `host_required` y nunca llegan a un executor; filas Settings muertas (`clear_cache`, download-dir, api-keys) muestran el id crudo pese a existir picker/host | `gui/detail.blood:on`, `gui/home.blood` | 1 slice (routing + jobs) |
@@ -1026,3 +1026,38 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     sin verificar en Windows real, import de cookies solo
     primitiva, firma/MSIX pendientes, bloqueantes de paridad
     restante y verificación arm64/Windows/claves reales).
+35. Vía AB instalación fresca (2027-01-01, sobre `4c943a0`):
+    nuevo `services/fresh_install.blood` — sync del snapshot del
+    catálogo (`CheckAndUpdateSnapshotAsync`: gate semanal
+    domingo 04:30 UTC / 7 días / conteo 0, manifest con default
+    BlueStar-Catalog o `catalogManifestUrl`, descarga
+    `catalog.sqlite.zst` con SHA-256 obligatorio —divergencia
+    deliberada, .NET aceptaba sin digest—, zstd con cap,
+    validación del candidato, promoción atómica
+    staging/.bak/rollback retirando `-wal`/`-shm`, estampado de
+    metadata + `catalog-state.json`, community-stats con
+    frescura 12 h) encolado una vez al arrancar la GUI (nunca
+    fixture) con recarga de filas de Explore tras importar;
+    decisión `snapshot_update_needed` corregida (sha remoto
+    vacío no dispara, comparación case-insensitive). Payloads:
+    ReFix (Coronitaa/ReFix) y SmokeAPI (acidicoala/smoke) desde
+    releases con digest SHA-256 obligatorio —.NET no verificaba
+    nada—, extracción confinada anti Zip-Slip/duplicados con
+    caps, swap atómico sobre `tools/ReFix_deploy` /
+    `tools/dlc/smoke` y sellos de versión; CreamAPI por commit
+    resuelto vía API (nunca la rama móvil) a `tools/dlc/cream`
+    con hashes registrados. Cableado lazy en CLI
+    `emulator deploy`/`dlc install` reales (dry-run sin red),
+    fallback bundleado `<exe>/tools/ReFix_deploy` y roots DLC
+    por método en el entry. Evidencia: `blood check` ok,
+    focalizados fresh 11/11, suite completa 587/587 (581 base +
+    6 nuevos), lint solo advices (1 nuevo menor), IR
+    linux-arm64 y windows-x64 de 278 shards cada uno. Brechas:
+    sin verificación en vivo contra la release real del
+    catálogo ni releases ReFix/Smoke (stub/MemFs; egress VM con
+    DNS fake-IP), descompresión/hash en memoria con caps
+    1 GiB, progreso/bloqueo de Explore y retry forzado GUI sin
+    portar, auto-update de suite al arranque y selector manual
+    de versión sin portar, XStore/Scream sin instalador,
+    bundlear la suite (~86 MB) sigue siendo decisión de
+    packaging, Windows/arm64 solo IR.

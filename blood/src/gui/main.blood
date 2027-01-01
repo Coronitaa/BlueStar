@@ -458,6 +458,12 @@ pub struct ExecutorBox {
         bluestar.services.blu_activation.RefreshState {}
     pub blu_renew_pending: bool = false
     pub blu_last_verify: i64 = 0
+    /// Fresh-install catalog sync (vía AB): queued once at
+    /// startup (never in fixture mode), executed by host_pump;
+    /// a fresh install is always due, so Explore populates on
+    /// first launch. `catalog_manifest_url` is the raw setting.
+    pub catalog_sync_pending: bool = false
+    pub catalog_manifest_url: Option<str> = .None
 }
 
 /// One Detail surface request plus the record snapshot the host
@@ -510,6 +516,10 @@ pub struct HostResult {
         bluestar.core.blu.BluMembership.none()
     pub has_membership: bool = false
     pub blu_result: str = ""
+    /// Catalog sync outcome rows (vía AB): fresh Explore rows
+    /// loaded by the executor after a snapshot import.
+    pub has_catalog_rows: bool = false
+    pub catalog_rows: Vec<bluestar.catalog.CatalogApp> = []
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -790,7 +800,7 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
     }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for job in jobs { box.host_queue.push(job.clone()) }
-        for mutation in mutations { box.mutation_queue.push(mutation.clone()) }
+    for mutation in mutations { box.mutation_queue.push(mutation.clone()) }
         box.host_drained = state.host_effects.len()
         box.kill_drained = state.kill_log.len()
         box.mutation_drained = state.detail_mutations.len()
@@ -892,23 +902,27 @@ pub fn host_pump(box_id: u64) -> u64
     }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, bool, Option<str>)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
         let renew = box.blu_renew_pending
         box.blu_renew_pending = false
+        let catalog_sync = box.catalog_sync_pending
+        box.catalog_sync_pending = false
         (jobs, mutations, box.app_data.clone(), box.separator.clone(),
          box.membership.clone(), box.running.clone(),
          box.blu_config.clone(), box.blu_state, renew,
-         box.blu_last_verify, box.secret_store.clone())
+         box.blu_last_verify, box.secret_store.clone(), catalog_sync,
+         box.catalog_manifest_url.clone())
     }) {
         .Some(values) => values
         .None => return 0
     }
     let (jobs, mutations, app_data, separator, membership, running,
         blu_config, blu_state, blu_renew, blu_last_verify,
-        secret_store) = job
-    if jobs.len() == 0 && mutations.len() == 0 && !blu_renew { return 0 }
+        secret_store, catalog_sync, catalog_manifest_url) = job
+    if jobs.len() == 0 && mutations.len() == 0 && !blu_renew
+        && !catalog_sync { return 0 }
     let blu_now = std.sys.Clock.wall().ns / 1000000000
     let blu_membership = membership.clone()
     let results: Vec<HostResult> = []
@@ -925,6 +939,27 @@ pub fn host_pump(box_id: u64) -> u64
                 membership: blu_membership.clone(),
                 has_membership: true,
                 blu_result: outcome.name(),
+            })
+        }
+    }
+        if catalog_sync && app_data.len() > 0 {
+        let outcome = bluestar.services.fresh_install.check_and_update_catalog(
+            app_data, separator, catalog_manifest_url, false, blu_now)
+        if outcome.updated {
+            results.push(HostResult {
+                kind: "catalog_sync", target: "",
+                ok: true,
+                notice: outcome.message.clone(),
+                picked_path: "", deleted: false,
+                has_catalog_rows: true,
+                catalog_rows: load_explore_apps(app_data, separator),
+            })
+        } else if !outcome.ok {
+            results.push(HostResult {
+                kind: "catalog_sync", target: "",
+                ok: false,
+                notice: outcome.message.clone(),
+                picked_path: "", deleted: false,
             })
         }
     }
@@ -1283,6 +1318,12 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
         }
         if result.notice.len() > 0 {
             state.notice = result.notice.clone()
+        }
+        if result.has_catalog_rows && result.catalog_rows.len() > 0 {
+            let _ = bluestar.gui.explore.on(
+                mut state.explore_state,
+                .SetRows { apps: result.catalog_rows.clone(), meta: [] },
+            )
         }
         if result.deleted {
             let cards: Vec<bluestar.gui.library.GameCard> = []
@@ -3514,6 +3555,10 @@ pub fn run(
         box.membership = state.membership.clone()
         box.blu_config = blu_config.clone()
         box.blu_renew_pending = !use_fixtures
+        box.catalog_sync_pending = !use_fixtures
+            && state.facts.app_data.len() > 0
+        box.catalog_manifest_url =
+            state.settings_state.settings.catalog_manifest_url.clone()
         box.use_fixtures = use_fixtures
         box.self_path = host_self_path.clone() ?? ""
         box.appimage_path = host_appimage.clone()
