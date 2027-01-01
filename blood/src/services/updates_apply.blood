@@ -35,9 +35,10 @@
 ///   /CLOSEAPPLICATIONS`; relaunch depends on the installer
 ///   (the .NET `[Run] skipifsilent` behaviour is a packaging
 ///   gap, `docs/PACKAGING_WINDOWS.md`).
-/// - Linux tarball has no tar extractor in Blood yet: apply
-///   downloads+verifies and reports `manual_required` honestly
-///   instead of faking success. MSIX/packaged refuses with
+/// - Linux tarball apply (vía AG) extracts through the pure
+///   tar reader in `services/archive_extract`, stages and
+///   swaps exactly like the portable ZIP, restoring the
+///   executable bit the tar recorded. MSIX/packaged refuses with
 ///   `packaged_store` (Store owns updates there).
 /// - Restart: there is no window-quit API in `ui` yet, so a
 ///   successful portable/AppImage swap reports
@@ -743,6 +744,13 @@ priv fn parse_sums(text: str) -> Map<str, str> {
             } else {
                 path.clone()
             }
+            // Linux packaging lists `./bluestar` (find .); the
+            // staged tree is keyed without the prefix.
+            let clean = if clean.starts_with("./") {
+                clean[2..clean.len()].clone()
+            } else {
+                clean.clone()
+            }
             if clean.len() > 0 {
                 sums.insert_str_view(lower(clean), digest)
             }
@@ -751,84 +759,49 @@ priv fn parse_sums(text: str) -> Map<str, str> {
     move sums
 }
 
-/// Extracts the verified portable ZIP into a fresh staging
-/// sibling of the install dir and validates the tree. Returns
+/// Extracts the verified update archive (portable ZIP or
+/// Linux tar.gz, vía AG) into a fresh staging sibling of the
+/// install dir and validates the tree. Returns
 /// (staging_dir, relative file list). Nothing in the install
 /// dir is touched here.
-priv fn stage_portable_zip(
+priv fn stage_update_archive(
     facts: InstallFacts,
     plan: ApplyPlan,
-    zip_path: str,
+    archive_path: str,
     on_progress: (ApplyProgress) -> ApplyControl,
-) -> (str, Vec<str>) needs { std.sys.Fs } fails { UpdateError } {
-    let bytes = match (try std.sys.Fs.read(zip_path)) {
-        .Ok(value) => value
-        .Err(error) => {
-            fail err("io_error", "Cannot read '${zip_path}': ${error}")
-        }
+) -> (str, Vec<str>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { UpdateError } {
+    let extracted = bluestar.services.archive_extract
+        .extract_archive_file(
+            archive_path, facts.separator,
+            parent_of(facts.install_dir),
+            facts.separator == "\\", .None,
+            bluestar.services.archive_extract.ArchiveLimits {
+                max_entries: MAX_UPDATE_ENTRIES,
+                max_entry_bytes: MAX_UPDATE_ENTRY,
+                max_total_bytes: MAX_UPDATE_INFLATED,
+                max_archive_bytes: plan.file_size,
+            })
+    if !extracted.ok {
+        fail err(extracted.code, extracted.message)
     }
-    let options = zip.Options {
-        max_entries: MAX_UPDATE_ENTRIES,
-        max_archive_bytes: plan.file_size,
-        max_entry_bytes: MAX_UPDATE_ENTRY,
-        max_inflated_bytes: MAX_UPDATE_INFLATED,
-        max_inflate_bytes: MAX_UPDATE_ENTRY,
-    }
-    let archive = match (try zip.Archive.from_bytes_with(
-        bytes.view_of(),
-        options,
-    )) {
-        .Ok(value) => value
-        .Err(error) => {
-            fail err("invalid_archive", "Not a valid zip archive: ${error}")
-        }
-    }
-    let entries = archive.entries()
-    if entries.len() > MAX_UPDATE_ENTRIES {
-        fail err("invalid_archive", "Update ZIP has too many entries.")
-    }
-    // Validate every name before inflating anything.
+    let entries = extracted.entries
     let index_of: Map<str, u64> = Map.new()
     let names: Vec<str> = []
     for i in 0..entries.len() {
-        let entry = entries[i].clone()
-        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
-            if !bluestar.downloads.runner.entry_path_is_safe(entry.path) {
-                fail err(
-                    "unsafe_path",
-                    "Blocked unsafe Zip-Slip entry path: ${entry.path}",
-                )
-            }
-            continue
-        }
-        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
-            entry.path,
-        ) {
-            .Some(path) => path
-            .None => {
-                fail err(
-                    "unsafe_path",
-                    "Blocked unsafe Zip-Slip entry path: ${entry.path}",
-                )
-            }
-        }
+        let normalized = entries[i].path.clone()
         if !entry_name_ok(normalized) {
             fail err(
                 "unsafe_path",
-                "Blocked unsafe entry name: ${entry.path}",
-            )
-        }
-        if index_of.lookup(lower(normalized)) is .Some(_) {
-            fail err(
-                "duplicate_entry",
-                "Update ZIP contains '${normalized}' twice.",
+                "Blocked unsafe entry name: ${normalized}",
             )
         }
         index_of.insert_str_view(lower(normalized), i)
         names.push(normalized)
     }
     if names.len() == 0 {
-        fail err("invalid_archive", "Update ZIP is empty.")
+        fail err("invalid_archive", "Update archive is empty.")
     }
     // Unwrap a single wrapper folder when every file lives in it.
     let prefix = ""
@@ -898,24 +871,26 @@ priv fn stage_portable_zip(
             fail err("cancelled", "Update staging cancelled.")
         }
         let index = index_of.lookup(lower("${prefix}${file}")) ?? 0
-        let data = match (try archive.bytes_at(index, options)) {
-            .Ok(value) => value
-            .Err(error) => {
-                remove_quiet(staging)
-                fail err(
-                    "invalid_archive",
-                    "Cannot extract '${file}': ${error}",
-                )
-            }
-        }
+        let entry = entries[index].clone()
         let dest = join_relative(facts.separator, staging, file)
         make_dirs(parent_of(dest))?
-        match (try std.sys.Fs.write(dest, data.clone())) {
+        match (try std.sys.Fs.write(dest, entry.bytes.clone())) {
             .Ok(_) => {}
             .Err(error) => {
                 remove_quiet(staging)
                 fail err("io_error", "Cannot write '${dest}': ${error}")
             }
+        }
+        // Fs.write lands 0600/0644; a tar-recorded executable
+        // bit must survive staging or the swapped binary
+        // cannot run. Failure aborts before the swap.
+        if entry.executable && facts.separator == "/"
+            && !bluestar.services.host_desktop.set_executable_bit(dest) {
+            remove_quiet(staging)
+            fail err(
+                "install_not_writable",
+                "Cannot mark '${file}' executable in staging.",
+            )
         }
         done += 1
     }
@@ -1005,6 +980,11 @@ priv fn swap_staged(
                     path[1..path.len()].clone()
                 } else {
                     path.clone()
+                }
+                let clean = if clean.starts_with("./") {
+                    clean[2..clean.len()].clone()
+                } else {
+                    clean.clone()
                 }
                 if clean.len() > 0
                     && old_sums.lookup(lower(clean)) is .Some(_)
@@ -1111,7 +1091,7 @@ priv fn apply_appimage(
     facts: InstallFacts,
     plan: ApplyPlan,
     asset_path: str,
-) -> str needs { std.sys.Fs } fails { UpdateError } {
+) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
     let target = facts.appimage_path ?? ""
     if target.len() == 0 {
         fail err("dev_install", "No AppImage path to replace.")
@@ -1139,6 +1119,13 @@ priv fn apply_appimage(
     if !verify_file(staged, plan.file_size, plan.sha256) {
         remove_quiet(staged)
         fail err("hash_mismatch", "Staged AppImage failed verification.")
+    }
+    if !bluestar.services.host_desktop.set_executable_bit(staged) {
+        remove_quiet(staged)
+        fail err(
+            "install_not_writable",
+            "Cannot mark the staged AppImage executable.",
+        )
     }
     rename_path(target, old)?
     match (try std.sys.Fs.rename(staged, target)) {
@@ -1232,8 +1219,7 @@ priv fn launch_setup(
 
 /// Full apply: plan -> verified download -> pending marker ->
 /// kind-specific apply -> outcome. The asset is re-verified
-/// immediately before the swap/launch. Tarball installs stop
-/// at `manual_required` with the verified file in place.
+/// immediately before the swap/launch.
 pub fn apply_update(
     facts: InstallFacts,
     info: bluestar.services.updates.UpdateInfo,
@@ -1268,7 +1254,7 @@ pub fn apply_update(
     }
     match plan.kind {
         .WindowsPortable => {
-            let (staging, files) = stage_portable_zip(
+            let (staging, files) = stage_update_archive(
                 facts,
                 plan,
                 asset_path,
@@ -1345,13 +1331,42 @@ pub fn apply_update(
             }
         }
         .LinuxTarball => {
+            let (staging, files) = stage_update_archive(
+                facts,
+                plan,
+                asset_path,
+                on_progress,
+            )?
+            let backup = swap_staged(
+                facts,
+                plan,
+                staging,
+                files,
+                on_progress,
+            )?
+            write_pending(plan.marker_path, PendingUpdate {
+                version: plan.version.clone(),
+                file_path: asset_path.clone(),
+                sha256: plan.sha256.clone(),
+                flavor: flavor_id(plan.flavor),
+                phase: "swapped",
+                backup_dir: backup.clone(),
+            })?
+            let _ = on_progress(ApplyProgress {
+                phase: .Done,
+                bytes_done: plan.file_size,
+                bytes_total: plan.file_size,
+                files_done: files.len(),
+                files_total: files.len(),
+                current: "",
+            })
             ApplyOutcome {
-                code: "manual_required",
+                code: "applied_restart_required",
                 version: plan.version.clone(),
                 asset_path: asset_path.clone(),
-                backup_dir: "",
-                restart_program: "",
-                message: "BlueStar ${plan.version} downloaded and verified at ${asset_path}; extract it over the install folder to finish (no tar extractor in Blood yet).",
+                backup_dir: backup,
+                restart_program: facts.self_path.clone(),
+                message: "BlueStar ${plan.version} installed. Restart to finish updating.",
             }
         }
         .Packaged => {
@@ -1372,6 +1387,36 @@ pub fn apply_update(
 // ---------------------------------------------------------------------
 // Tests (MemFs + stub client fixtures)
 // ---------------------------------------------------------------------
+
+
+/// Test Process: chmod succeeds, everything else denied.
+priv layer ChmodOk: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output
+        fails { std.sys.IoError } {
+        if cmd.program == "chmod" {
+            return std.sys.Output {
+                status: .Code { code: 0 },
+                stdout: "",
+                stderr: "",
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "")
+    }
+    fn pid() -> u32 { 4242 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: 1 }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
 
 priv fn test_facts(kind: InstallKind) -> InstallFacts {
     InstallFacts {
@@ -1668,7 +1713,7 @@ test "updates apply swap failure rolls back journal" {
 }
 
 test "updates apply appimage swap and setup command spec" {
-    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, ChmodOk } {
         std.sys.Fs.make_dir_all("/apps")?
         std.sys.write_text("/apps/BlueStar.AppImage", "old-appimage")?
         let wire = std.bytes.of_str("new-appimage-bytes")
@@ -1722,4 +1767,136 @@ test "updates apply pending marker roundtrip" {
         && found.file_path == "C:\\Users\\Valen\\updates\\setup.exe"
     assert parse_pending("not json") is .None
     assert parse_pending("{}") is .None
+}
+
+priv fn tar_entry_fixture(
+    name: str,
+    body: Vec<u8>,
+    mode: u64,
+) -> Vec<u8> {
+    let header: Vec<u8> = []
+    for _i in 0..512 {
+        header.push(0)
+    }
+    for i in 0..name.len() {
+        header[i] = name.byte(i)
+    }
+    let mode_text = "0000${mode} "
+    for i in 0..mode_text.len() {
+        if i < 8 {
+            header[100 + i] = mode_text.byte(i)
+        }
+    }
+    let size = body.len()
+    let digits: Vec<u8> = []
+    let rest = size
+    if rest == 0 {
+        digits.push(48)
+    }
+    while rest > 0 {
+        digits.push((48 + rest % 8).to_u8())
+        rest = rest / 8
+    }
+    let at = 124 + (11 - digits.len())
+    for i in 0..digits.len() {
+        header[at + i] = digits[digits.len() - 1 - i]
+    }
+    header[156] = 48
+    let magic = b"ustar"
+    for i in 0..5 {
+        header[257 + i] = magic[i]
+    }
+    header[263] = 48
+    header[264] = 48
+    for i in 148..156 {
+        header[i] = 32
+    }
+    let sum: u64 = 0
+    for i in 0..512 {
+        sum += header[i].to_u64()
+    }
+    let sum_digits: Vec<u8> = []
+    let sum_rest = sum
+    while sum_rest > 0 {
+        sum_digits.push((48 + sum_rest % 8).to_u8())
+        sum_rest = sum_rest / 8
+    }
+    let sum_at = 148 + (6 - sum_digits.len())
+    for i in 0..sum_digits.len() {
+        header[sum_at + i] = sum_digits[sum_digits.len() - 1 - i]
+    }
+    header[154] = 0
+    header[155] = 32
+    let out = header
+    for byte in body {
+        out.push(byte)
+    }
+    let padded = ((size + 511) / 512) * 512
+    for _i in size..padded {
+        out.push(0)
+    }
+    move out
+}
+
+priv fn linux_targz_bytes(version: str) -> Vec<u8> {
+    let exe = std.bytes.of_str("new-linux-exe")
+    let ver = std.bytes.of_str(version)
+    let sums = std.bytes.of_str(
+        "${bluestar.catalog.sha256_hex(exe.clone())}  ./bluestar\n${bluestar.catalog.sha256_hex(ver.clone())}  ./VERSION\n")
+    let image: Vec<u8> = []
+    for entry in [
+        tar_entry_fixture(
+            "bluestar-v${version}-linux-x64/bluestar", exe, 755),
+        tar_entry_fixture(
+            "bluestar-v${version}-linux-x64/VERSION", ver, 644),
+        tar_entry_fixture(
+            "bluestar-v${version}-linux-x64/SHA256SUMS", sums, 644),
+    ] {
+        for byte in entry {
+            image.push(byte)
+        }
+    }
+    for _i in 0..1024 {
+        image.push(0)
+    }
+    std.compress.gzip.compress(image.view_of())
+}
+
+test "updates apply linux tarball swap sums dot-slash user files kept" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, ChmodOk } {
+        std.sys.Fs.make_dir_all("/apps/bluestar")?
+        std.sys.write_text("/apps/bluestar/bluestar", "old-linux-exe")?
+        std.sys.write_text("/apps/bluestar/VERSION", "1.9.1")?
+        std.sys.write_text("/apps/bluestar/SHA256SUMS",
+            "${bluestar.catalog.sha256_hex(std.bytes.of_str("old-linux-exe"))}  ./bluestar\n")?
+        std.sys.write_text("/apps/bluestar/my-settings.json", "mine")?
+        let wire = linux_targz_bytes("2.0.0")
+        let digest = bluestar.catalog.sha256_hex(wire.clone())
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Coronitaa/BlueStar/releases/download/v2.0.0/BlueStar-v2.0.0-linux-x64.tar.gz" },
+            200,
+            http.ClientHeaders.new(),
+            wire.clone(),
+        ))
+        let info = test_info(
+            .LinuxTarGz,
+            "BlueStar-v2.0.0-linux-x64.tar.gz",
+            wire.len(),
+            .Some(digest.clone()),
+        )
+        let outcome = apply_update(
+            test_facts(.LinuxTarball),
+            info,
+            continue_progress,
+        )?
+        assert outcome.code == "applied_restart_required"
+        assert std.sys.Fs.read_text("/apps/bluestar/bluestar")?
+            == "new-linux-exe"
+        assert std.sys.Fs.read_text("/apps/bluestar/VERSION")? == "2.0.0"
+        assert std.sys.Fs.read_text("/apps/bluestar/my-settings.json")?
+            == "mine"
+        assert std.sys.Fs.read_text("${outcome.backup_dir}/bluestar")?
+            == "old-linux-exe"
+    }
 }

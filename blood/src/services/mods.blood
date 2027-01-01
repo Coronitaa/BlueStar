@@ -168,6 +168,11 @@ pub struct ModsContext {
     pub instance_id: str
     pub install_path: str
     pub now_unix: i64
+    /// `BLUESTAR_ARCHIVE_EXTRACTOR` resolved by the caller for
+    /// RAR/7z mod packages (vía AG); staging lands under
+    /// `instances_root` when `staging_root` is empty.
+    pub extractor_override: Option<str> = .None
+    pub staging_root: str = ""
 }
 
 /// One row of `list_mods`: a ledger mod (`managed`) or a legacy file or
@@ -721,16 +726,17 @@ priv fn zip_options() -> zip.Options {
     }
 }
 
-/// Reads a local source into staged files: a folder as-is, a `.zip`
-/// extracted in memory with every entry validated before anything is
-/// used (Zip-Slip entries refuse the whole package), any other file as
-/// a single payload file. `rar`/`7z`/`tar` family archives have no
-/// extractor in Blood yet and answer `unsupported_archive` instead of
-/// installing garbage.
+/// Reads a local source into staged files: a folder as-is, an
+/// archive (ZIP/tar/tar.gz in Blood, RAR/7z through a system
+/// extractor, vía AG) extracted with every entry confined
+/// before anything is used, any other file as a single payload
+/// file. `.bz2`/`.xz`/bare `.gz` stay `unsupported_archive`.
 priv fn stage_source(
     context: ModsContext,
     source_path: str,
-) -> Vec<StagedFile> needs { std.sys.Fs } fails { ModsError } {
+) -> Vec<StagedFile>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { ModsError } {
     let stat = match (try std.sys.Fs.stat(source_path)) {
         .Ok(value) => value
         .Err(_) => {
@@ -746,64 +752,45 @@ priv fn stage_source(
         fail mods_error("invalid_source", "Mod source is not a file or folder: '${source_path}'.")
     }
     let name = base_name(source_path)
-    let extension = extension_of(name)
-    if extension == ".rar" || extension == ".7z" || extension == ".tar"
-        || extension == ".gz" || extension == ".tgz" || extension == ".bz2"
-        || extension == ".xz" {
-        fail mods_error(
-            "unsupported_archive",
-            "Archive format '${extension}' is not supported yet; extract it or use a .zip.",
-        )
-    }
-    if extension != ".zip" {
-        return [StagedFile { relative: name, bytes: read_bytes(source_path)? }]
-    }
-    let bytes = read_bytes(source_path)?
-    let options = zip_options()
-    let archive = match (try zip.Archive.from_bytes_with(bytes.view_of(), options)) {
-        .Ok(value) => value
-        .Err(error) => {
-            fail mods_error("invalid_archive", "Not a valid zip archive: ${error}")
-        }
-    }
-    let entries = archive.entries()
-    for entry in entries {
-        if !bluestar.downloads.runner.entry_path_is_safe(entry.path) {
+    let lowered = lower(name)
+    let is_archive = lowered.ends_with(".zip")
+        || lowered.ends_with(".rar") || lowered.ends_with(".7z")
+        || lowered.ends_with(".tar") || lowered.ends_with(".tar.gz")
+        || lowered.ends_with(".tgz")
+    if !is_archive {
+        let extension = extension_of(name)
+        if extension == ".gz" || extension == ".bz2"
+            || extension == ".xz" {
             fail mods_error(
-                "unsafe_path",
-                "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+                "unsupported_archive",
+                "Archive format '${extension}' is not supported yet; extract it or use a .zip.",
             )
         }
+        return [StagedFile { relative: name, bytes: read_bytes(source_path)? }]
+    }
+    let staging_root = if context.staging_root.trim().len() > 0 {
+        context.staging_root.clone()
+    } else {
+        context.instances_root.clone()
+    }
+    let extracted = bluestar.services.archive_extract
+        .extract_archive_file(
+            source_path, context.separator, staging_root,
+            context.separator == "\\", context.extractor_override,
+            bluestar.services.archive_extract.ArchiveLimits {
+                max_entries: 20000,
+                max_entry_bytes: 2147483648,
+                max_total_bytes: 8589934592,
+                max_archive_bytes: 8589934592,
+            })
+    if !extracted.ok {
+        fail mods_error(extracted.code, extracted.message)
     }
     let files: Vec<StagedFile> = []
-    for i in 0..entries.len() {
-        let entry = entries[i].clone()
-        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
-            continue
-        }
-        let segments: Vec<str> = []
-        for segment in entry.path.split("/") {
-            for part in segment.split("\\") {
-                if part.len() > 0 && part != "." {
-                    segments.push(part.clone())
-                }
-            }
-        }
-        if segments.len() == 0 {
-            continue
-        }
-        let data = match (try archive.bytes_at(i, options)) {
-            .Ok(value) => value
-            .Err(error) => {
-                fail mods_error(
-                    "invalid_archive",
-                    "Cannot extract '${entry.path}': ${error}",
-                )
-            }
-        }
+    for entry in extracted.entries {
         files.push(StagedFile {
-            relative: std.text.join(segments, "/"),
-            bytes: data,
+            relative: entry.path.clone(),
+            bytes: entry.bytes.clone(),
         })
     }
     move files
@@ -1460,7 +1447,7 @@ priv fn apply_install(
 pub fn install_package(
     context: ModsContext,
     request: InstallPackageRequest,
-) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
+) -> InstallOutcome needs { std.sys.Fs, std.sys.Process } fails { ModsError } {
     gate(context.membership, .Install)?
     validate_context(context)?
     let mod_name = request.mod_name.trim().clone()
@@ -1565,7 +1552,7 @@ pub fn install_package(
 pub fn install_local(
     context: ModsContext,
     request: InstallRequest,
-) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
+) -> InstallOutcome needs { std.sys.Fs, std.sys.Process } fails { ModsError } {
     gate(context.membership, .Install)?
     let mod_name = match request.mod_name {
         .Some(name) => name.trim().clone()
@@ -1595,7 +1582,7 @@ pub fn install_local(
 pub fn update_local(
     context: ModsContext,
     request: InstallRequest,
-) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
+) -> InstallOutcome needs { std.sys.Fs, std.sys.Process } fails { ModsError } {
     gate(context.membership, .Install)?
     validate_context(context)?
     let mod_name = match request.mod_name {
@@ -2023,7 +2010,7 @@ priv fn install_request(source: str) -> InstallRequest {
 }
 
 test "gate refuses every operation without touching files, online included" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/game.exe", "game")?
         write_fixture("/src/Cool.dll", "dll")?
         let free = test_context(bluestar.core.blu.BluMembership.none())
@@ -2060,7 +2047,7 @@ test "gate refuses every operation without touching files, online included" {
 }
 
 test "install dll, toggle off and on, uninstall leaves nothing behind" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
         write_fixture("/src/Cool.dll", "cool-dll")?
         let context = test_context(active_membership())
@@ -2097,7 +2084,7 @@ test "install dll, toggle off and on, uninstall leaves nothing behind" {
 }
 
 test "replaced game file is backed up, restored on disable and uninstall" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/Data/Game.esm", "master")?
         write_fixture("/games/fixture/Data/x.esp", "original-bytes")?
         write_fixture("/src/BethMod/x.esp", "modded-bytes")?
@@ -2125,7 +2112,7 @@ test "replaced game file is backed up, restored on disable and uninstall" {
 }
 
 test "zip wrapper unwraps, evil and corrupt archives write nothing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
         let context = test_context(active_membership())
         let evil = zip.Archive.new()
@@ -2146,7 +2133,7 @@ test "zip wrapper unwraps, evil and corrupt archives write nothing" {
         if broken is .Err(error) {
             assert error.code == "invalid_archive"
         }
-        write_fixture("/src/Old.rar", "rar-bytes")?
+        std.sys.Fs.write("/src/Old.rar", b"Rar!\x1a\x07\x01\x00payload")?
         let rar = try install_local(context, install_request("/src/Old.rar"))
         assert rar.is_err()
         if rar is .Err(error) {
@@ -2168,7 +2155,7 @@ test "zip wrapper unwraps, evil and corrupt archives write nothing" {
 }
 
 test "low confidence needs confirmation, then installs with the flag" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture")?
         write_fixture("/src/mystery.bin", "data")?
         let context = test_context(active_membership())
@@ -2191,7 +2178,7 @@ test "low confidence needs confirmation, then installs with the flag" {
 }
 
 test "conflict refuses without writing, disabling the owner unblocks" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/Data/Game.esm", "master")?
         write_fixture("/src/ModA/x.esp", "from-a")?
         write_fixture("/src/ModB/x.esp", "from-b")?
@@ -2220,7 +2207,7 @@ test "conflict refuses without writing, disabling the owner unblocks" {
 }
 
 test "update same source drops removed files and keeps installedAt" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/Data/Game.esm", "master")?
         write_fixture("/games/fixture/Data/b.esp", "original-b")?
         write_fixture("/src/ModA/a.esp", "a-v1")?
@@ -2261,7 +2248,7 @@ test "update same source drops removed files and keeps installedAt" {
 }
 
 test "failure mid-install rolls back files, dirs and ledger" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/BepInEx/blocked", "i am a file")?
         write_fixture("/src/Pkg/BepInEx/a.txt", "first")?
         write_fixture("/src/Pkg/BepInEx/blocked/b.txt", "second")?
@@ -2283,7 +2270,7 @@ test "failure mid-install rolls back files, dirs and ledger" {
 }
 
 test "legacy entries list, toggle and uninstall without a ledger" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/mods/loose.txt", "loose")?
         write_fixture("/games/fixture/mods/Old.disabled", "old")?
         write_fixture("/games/fixture/BepInEx/plugins/Legacy.dll", "legacy")?
@@ -2313,7 +2300,7 @@ test "legacy entries list, toggle and uninstall without a ledger" {
 }
 
 test "unreal paks flatten into Paks tilde-mods" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture/Game/Content/Paks")?
         write_fixture("/src/PakMod/nested/cool.pak", "pak")?
         write_fixture("/src/PakMod/nested/cool.ucas", "ucas")?
@@ -2328,7 +2315,7 @@ test "unreal paks flatten into Paks tilde-mods" {
 }
 
 test "install_package records real source, dependencies and ledger id" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
         write_fixture("/src/CoolMod/plugins/Cool.dll", "cool")?
         write_fixture("/src/CoolMod/config/cool.cfg", "cfg")?
@@ -2387,7 +2374,7 @@ test "install_package records real source, dependencies and ledger id" {
 }
 
 test "steam workshop layout uses steam_settings when present, else low rules" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture/steam_settings")?
         write_fixture("/src/ws/content.bin", "ws-bytes")?
         let context = test_context(active_membership())
@@ -2414,7 +2401,7 @@ test "steam workshop layout uses steam_settings when present, else low rules" {
             "/games/fixture/steam_settings/mods/123456789/content.bin",
         )? == "ws-bytes"
     }
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture")?
         write_fixture("/src/ws/content.bin", "ws-bytes")?
         let context = test_context(active_membership())

@@ -137,6 +137,9 @@ pub enum Msg {
     UninstallMod(str)
     BrowseMods
     DeployEmulator(str)
+    InstallLoader(str)
+    UninstallLoader(str)
+    VoteEmulator { option: str, positive: bool }
     UninstallEmulator
     ToggleEmulator
     ScanPrerequisites
@@ -778,11 +781,36 @@ priv fn open_install_dialog(mut s: State) {
             steam_id: s.record.custom_emulator_steam_id.clone() ?? "",
             default_username: s.default_username.clone(),
             dlc_method: seed_dlc_method(s.record.dlc_unlocker_method),
+            online_fix_id: s.record.pending_redeploy_game_fix_id.clone() ?? "",
+            fixes_status: "loading",
             prereq_status: "unavailable",
             advanced: s.record.enable_advanced_build_options,
             version_mode: version_mode,
         },
     ))
+    // Catálogo de fixes (vía AG): el host lo carga y lo
+    // devuelve como FixesLoaded; una sola carga por apertura.
+    let already = false
+    for effect in s.host_effects {
+        if effect.kind == "install_fixes_load"
+            && effect.target == s.record.id {
+            already = true
+        }
+    }
+    if !already {
+        s.host_effects.push(bluestar.gui.dialogs.Effect {
+            kind: "install_fixes_load",
+            target: s.record.id.clone(),
+            confirmed: true,
+            ok: false,
+            code: "host_required",
+            message: s.record.name.clone(),
+            value: "",
+            path: s.record.install_path.clone(),
+            checked: false,
+            selected: [],
+        })
+    }
 }
 
 priv fn contains_u64(ids: Vec<u64>, id: u64) -> bool {
@@ -1553,6 +1581,31 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 )
             }
         }
+        .InstallLoader(backend) => {
+            if mods_gate(mut s, "loader_install") {
+                host_required_value(
+                    mut s, "loader_install", backend.clone(),
+                    backend.clone(), [],
+                )
+            }
+        }
+        .UninstallLoader(backend) => {
+            if mods_gate(mut s, "loader_uninstall") {
+                host_required_value(
+                    mut s, "loader_uninstall", backend.clone(),
+                    backend.clone(), [],
+                )
+            }
+        }
+        .VoteEmulator { option, positive } => {
+            host_required_value(
+                mut s,
+                "emulator_vote",
+                option.clone(),
+                "${option}|${if positive { "1" } else { "0" }}",
+                [],
+            )
+        }
         .UninstallEmulator => host_required(
             mut s,
             "emulator_uninstall",
@@ -1702,6 +1755,8 @@ priv fn theme_colors(s: State) -> ui.Theme {
         bg: bluestar.gui.library.parse_hex_color(s.theme.background),
         surface: bluestar.gui.library.parse_hex_color(s.theme.surface),
         accent: bluestar.gui.library.parse_hex_color(s.theme.primary),
+        border: bluestar.gui.library.parse_hex_color("#262630"),
+        muted: bluestar.gui.library.parse_hex_color("#8E8E9E"),
         ..base
     }
 }
@@ -1744,8 +1799,8 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
                 )
             } else {
                 let cover_style = v.style(ui.Style {
-                    radius: s.theme.radius,
-                    bg: .Some(theme.accent),
+                    radius: 12.0 * s.theme.radius,
+                    bg: .Some(bluestar.gui.library.parse_hex_color("#24242E")),
                     pad: ui.Insets.all(12.0),
                 })
                 v.col(
@@ -1763,7 +1818,7 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
                 v.text(
                     "detail-name",
                     s.record.name,
-                    v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD) }),
+                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
                 )
                 v.text(
                     "appid",
@@ -2096,6 +2151,17 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
                 .CycleModsSort,
             )
         }
+        v.row("loader-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text(
+                "loader-label",
+                t_or(s, "String_ModLoader", "Mod loader"),
+                v.style(ui.Style {}),
+            )
+            v.button("loader-install-bepinex", "BepInEx", .InstallLoader("bepinex"))
+            v.button("loader-uninstall-bepinex", "BepInEx ✕", .UninstallLoader("bepinex"))
+            v.button("loader-install-ue4ss", "UE4SS", .InstallLoader("ue4ss"))
+            v.button("loader-uninstall-ue4ss", "UE4SS ✕", .UninstallLoader("ue4ss"))
+        }
         v.field(
             "mod-search",
             t(s, "String_Search"),
@@ -2190,6 +2256,18 @@ priv fn emulator_tab(mut v: ui.View<Msg>, s: State) {
                     t(s, "String_Install"),
                     .DeployEmulator(option.id()),
                 )
+                v.row("vote-${option.id()}", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button(
+                        "vote-works-${option.id()}",
+                        t_or(s, "String_FeedbackWorks", "Works"),
+                        .VoteEmulator { option: option.id(), positive: true },
+                    )
+                    v.button(
+                        "vote-broken-${option.id()}",
+                        t_or(s, "String_FeedbackBroken", "Doesn't work"),
+                        .VoteEmulator { option: option.id(), positive: false },
+                    )
+                }
             }
         }
         v.row("emulator-actions", ui.Box { gap: 10.0 }) { mut v =>
@@ -2760,6 +2838,18 @@ test "detail install and delete open modal dialogs instead of host stubs" {
     let opened_install = on(mut s, .PrimaryAction)
     assert opened_install.code == "install_dialog_opened"
     assert bluestar.gui.dialogs.is_open(s.dialog)
+    // Vía AG: abrir el modal pide el catálogo de fixes una vez.
+    let fix_loads: u64 = 0
+    for effect in s.host_effects {
+        if effect.kind == "install_fixes_load"
+            && effect.target == s.record.id {
+            fix_loads += 1
+        }
+    }
+    assert fix_loads == 1
+    let install_top = bluestar.gui.dialogs.top(s.dialog)
+    assert install_top is .Some(d)
+        && d.install.fixes_status == "loading"
     // Confirmar install encola en la cola real.
     let _ = on(mut s, .Dialog(.ToggleCheckbox))
     let confirmed = on(mut s, .Dialog(.SelectAction(0)))

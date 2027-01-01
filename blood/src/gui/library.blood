@@ -588,7 +588,14 @@ pub struct GuiTheme {
     pub columns: u64
     pub sidebar_right: bool
     pub top_bar: bool
+    pub bottom_bar: bool
+    pub floating: bool
     pub compact: bool
+    pub effect: str
+    pub border_w: f32
+    pub skin_fill: str
+    pub skin_border: str
+    pub skin_shadow: str
 }
 
 priv fn layout_columns(layout_id: str, configured: i64) -> u64 {
@@ -615,13 +622,23 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
     let surface = "#16161B"
     let primary = "#1B90FF"
     let secondary = "#14B8A6"
-    let radius: f32 = 10.0
+    let radius: f32 = 1.0
+    let effect = "none"
+    let border_w: f32 = 1.0
+    let skin_fill = "Solid"
+    let skin_border = "Thin"
+    let skin_shadow = "None"
     if style is .Some(choice) {
         background = choice.background.clone()
         surface = choice.surface.clone()
         primary = choice.primary.clone()
         secondary = choice.secondary.clone()
         radius = choice.radius_tenths.to_f32() / 10.0
+        effect = choice.effect.clone()
+        border_w = choice.border_tenths.to_f32() / 10.0
+        skin_fill = choice.skin.fill.clone()
+        skin_border = choice.skin.border.clone()
+        skin_shadow = choice.skin.shadow.clone()
         if radius < 0.0 {
             radius = 0.0
         }
@@ -655,8 +672,15 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
         radius: radius,
         columns: layout_columns(layout_id, settings.instances_column_count),
         sidebar_right: layout_id == "right",
-        top_bar: layout_id == "top" || layout_id == "bottom",
+        top_bar: layout_id == "top",
+        bottom_bar: layout_id == "bottom",
+        floating: layout_id == "floating",
         compact: layout_id == "compact",
+        effect: effect,
+        border_w: border_w,
+        skin_fill: skin_fill,
+        skin_border: skin_border,
+        skin_shadow: skin_shadow,
     }
 }
 
@@ -1408,6 +1432,11 @@ test "theme resolves the BLU gate, overrides and layout numbers" {
     let member = resolve_theme(settings, true)
     assert member.layout_id == "theater"
     assert member.columns == 4
+    // Radius is a scale factor: classic 1.0 -> RadiusLg 12pt in draw.
+    assert free.radius == 1.0
+    assert 12.0 * free.radius == 12.0
+    assert !free.bottom_bar && !free.floating
+    assert free.effect == "none"
     let accent = parse_hex_color("#1B90FF")
     assert accent.a == 1.0
     let fallback = parse_hex_color("not-a-colour")

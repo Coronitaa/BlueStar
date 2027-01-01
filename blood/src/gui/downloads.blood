@@ -1218,7 +1218,7 @@ priv fn row_view(
 ) {
     let p = palette(s)
     let card_style = v.style(ui.Style {
-        radius: s.theme.radius,
+        radius: 12.0 * s.theme.radius,
         bg: .Some(p.surface),
         border_w: if focused { 2.0 } else { 1.0 },
         border: .Some(if focused { p.accent } else { p.border }),
@@ -1337,7 +1337,7 @@ priv fn section_view(
             "${section_id}-title",
             "${title} (${count})",
             v.style(ui.Style {
-                font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD),
+                font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
                 color: .Some(p.text),
             }),
         )

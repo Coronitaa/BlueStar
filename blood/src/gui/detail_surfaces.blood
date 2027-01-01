@@ -2143,7 +2143,7 @@ priv fn surface_title(s: State) -> str {
 pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
     let theme = theme_colors(s)
     let style = v.style(ui.Style {
-        radius: s.theme.radius,
+        radius: 12.0 * s.theme.radius,
         bg: .Some(theme.surface),
         border_w: 1.0,
         border: .Some(theme.accent),
@@ -2227,7 +2227,7 @@ pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
             let is_active = s.active_modpack is .Some(active) && eq_ci(active, pack.name)
             if s.modpack_view_blocks {
                 let card = v.style(ui.Style {
-                    radius: s.theme.radius,
+                    radius: 12.0 * s.theme.radius,
                     bg: .Some(theme.bg),
                     border_w: if is_active { 1.0 } else { 0.0 },
                     border: .Some(theme.accent),
@@ -2340,7 +2340,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     ) { mut v =>
         v.scroll("detail-surfaces-scroll", ui.Box { h: .Fill }) { mut v =>
             let card = v.style(ui.Style {
-                radius: s.theme.radius,
+                radius: 12.0 * s.theme.radius,
                 bg: .Some(theme.surface),
                 border_w: 1.0,
                 border: .Some(theme.accent),

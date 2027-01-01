@@ -164,6 +164,10 @@ pub struct InstallState {
     pub pending_dlc_method: str = ""
     pub online_fix_id: str = ""
     pub extra_fix_ids: Vec<str> = []
+    /// Catálogo de fixes (vía AG): `idle`|`loading`|`ok`|
+    /// `empty`|`offline`; cargando/sin fixes/offline no se
+    /// ven igual en el modal.
+    pub fixes_status: str = "idle"
     pub shortcut_desktop: bool = true
     pub shortcut_start_menu: bool = true
     pub shortcut_steam: bool = false
@@ -230,6 +234,7 @@ pub struct InstallSeed {
     pub dlc_method: str = ""
     pub online_fix_id: str = ""
     pub extra_fixes: Vec<DialogItem> = []
+    pub fixes_status: str = "idle"
     pub prereq_status: str = "unavailable"
     pub prereq_missing_count: u64 = 0
     pub advanced: bool = false
@@ -355,7 +360,7 @@ pub enum Msg {
     ImportManifests
     ManifestFilesPicked { paths: Vec<str> }
     PrereqScanDone { status: str, missing: u64 }
-    FixesLoaded { fixes: Vec<DialogItem>, online_fix_id: str }
+    FixesLoaded { fixes: Vec<DialogItem>, online_fix_id: str, code: str, online_label: str, online_detail: str }
     PresetsLoaded { available: bool }
     /// Resuelve el satélite forzar desbloqueador (33).
     ForceUnlocker { confirmed: bool }
@@ -1048,6 +1053,7 @@ pub fn install_dialog_full(seed: InstallSeed) -> Dialog {
             force_unlocker: dlc_method.len() > 0 && !any_dlc,
             online_fix_id: seed.online_fix_id.clone(),
             extra_fix_ids: extra_fix_ids,
+            fixes_status: seed.fixes_status.clone(),
             prereq_status: seed.prereq_status.clone(),
             prereq_missing_count: seed.prereq_missing_count,
             preset_available: version_mode == "recommended",
@@ -2332,13 +2338,25 @@ priv fn manifest_files_picked(mut s: State, paths: Vec<str>) {
     }
 }
 
-priv fn fixes_loaded(mut s: State, fixes: Vec<DialogItem>, online_fix_id: str) {
+priv fn fixes_loaded(mut s: State, fixes: Vec<DialogItem>, online_fix_id: str, code: str, online_label: str, online_detail: str) {
     let found = install_top_index(s)
     if found is .None {
         return
     }
     let index = if found is .Some(i) { i } else { 0 }
     let old_online = s.stack[index].install.online_fix_id.clone()
+    // Recarga: los checks extra que el usuario ya tocó mandan
+    // sobre la preselección del catálogo.
+    let prior_checked: Vec<str> = []
+    let had_prior_fixes = false
+    for item in s.stack[index].items {
+        if item.group == "fix" {
+            had_prior_fixes = true
+            if item.checked {
+                prior_checked.push(item.id.clone())
+            }
+        }
+    }
     let items: Vec<DialogItem> = []
     for item in s.stack[index].items {
         if item.group == "fix" {
@@ -2371,7 +2389,12 @@ priv fn fixes_loaded(mut s: State, fixes: Vec<DialogItem>, online_fix_id: str) {
                         id: online_fix_id.clone(),
                         group: "emulator",
                         label_key: "String_InstallModalEmulatorSpecific",
-                        label: "Game-specific online fix",
+                        label: if online_label.len() > 0 {
+                            online_label.clone()
+                        } else {
+                            "Game-specific online fix"
+                        },
+                        detail: online_detail.clone(),
                         checked: s.stack[index].emulator_id == online_fix_id,
                     })
                 }
@@ -2382,7 +2405,12 @@ priv fn fixes_loaded(mut s: State, fixes: Vec<DialogItem>, online_fix_id: str) {
                     id: online_fix_id.clone(),
                     group: "emulator",
                     label_key: "String_InstallModalEmulatorSpecific",
-                    label: "Game-specific online fix",
+                    label: if online_label.len() > 0 {
+                        online_label.clone()
+                    } else {
+                        "Game-specific online fix"
+                    },
+                    detail: online_detail.clone(),
                     checked: s.stack[index].emulator_id == online_fix_id,
                 })
             }
@@ -2393,12 +2421,20 @@ priv fn fixes_loaded(mut s: State, fixes: Vec<DialogItem>, online_fix_id: str) {
     for fix in fixes {
         let item = fix.clone()
         item.group = "fix"
+        if had_prior_fixes {
+            item.checked = prior_checked.contains(item.id)
+        }
         if item.checked {
             extra_fix_ids.push(item.id.clone())
         }
         items.push(item)
     }
     s.stack[index].items = items
+    s.stack[index].install.fixes_status = match code {
+        "ok" => "ok"
+        "offline" => "offline"
+        _ => "empty"
+    }
     s.stack[index].install.online_fix_id = online_fix_id.clone()
     s.stack[index].install.extra_fix_ids = extra_fix_ids
     if old_online.len() > 0 && s.stack[index].emulator_id == old_online
@@ -2544,8 +2580,8 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 s.stack[index].install.prereq_missing_count = missing
             }
         }
-        .FixesLoaded { fixes, online_fix_id } => {
-            fixes_loaded(mut s, fixes, online_fix_id)
+        .FixesLoaded { fixes, online_fix_id, code, online_label, online_detail } => {
+            fixes_loaded(mut s, fixes, online_fix_id, code, online_label, online_detail)
         }
         .PresetsLoaded { available } => presets_loaded(mut s, available)
         .ForceUnlocker { confirmed } => resolve_force_unlocker(mut s, confirmed)
@@ -2728,7 +2764,7 @@ priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
             let card = v.style(ui.Style {
                 overlay: true,
                 blocks_input: false,
-                radius: s.theme.radius,
+                radius: 12.0 * s.theme.radius,
                 border_w: 1.0,
                 border: .Some(accent),
                 pad: ui.Insets.all(10.0),
@@ -2911,6 +2947,15 @@ priv fn draw_install_body(
         s, d, focused, "emulator",
         "String_InstallModalEmulatorTitle", "Emulator", mut v,
     )
+    let fixes_line = match d.install.fixes_status {
+        "loading" => "Loading game fixes…"
+        "empty" => "No game fixes found for this game."
+        "offline" => "Game-fix catalogs unreachable; fixes unavailable."
+        _ => ""
+    }
+    if fixes_line.len() > 0 {
+        v.text("install-fixes-status", fixes_line, v.style(ui.Style {}))
+    }
     draw_group(s, d, focused, "depot", "String_SelectDepotsTitle", "Depots", mut v)
     draw_group(s, d, focused, "dlc", "String_InstallModalDlcsTitle", "DLCs", mut v)
     if has_group(d, "dlc") {
@@ -3726,13 +3771,32 @@ test "dialogs install fixes and presets loaded update surface honestly" {
     let _ = on(mut s, .FixesLoaded {
         fixes: [DialogItem { id: "fix_b", group: "fix", label: "Fix B", checked: true }],
         online_fix_id: "online2",
+        code: "ok",
+        online_label: "Online Fix B",
+        online_detail: "onlinefix",
     })
+    let loaded = top(s)
+    assert loaded is .Some(d) && d.install.fixes_status == "ok"
+    // Recarga: el usuario destilda fix_b y la recarga no lo
+    // vuelve a tildar; offline se refleja en el estado.
+    let _ = on(mut s, .ToggleAdvanced)
+    let fix_b = item_index(s, "fix", "fix_b")
+    let _ = on(mut s, .SelectItem(fix_b))
+    let _ = on(mut s, .FixesLoaded {
+        fixes: [DialogItem { id: "fix_b", group: "fix", label: "Fix B", checked: true }],
+        online_fix_id: "online2",
+        code: "offline",
+        online_label: "Online Fix B",
+        online_detail: "onlinefix",
+    })
+    let reloaded = top(s)
+    assert reloaded is .Some(d) && d.install.fixes_status == "offline"
+    assert reloaded is .Some(d) && d.install.extra_fix_ids.len() == 0
     assert item_index(s, "emulator", "online2") < 9999
     assert item_index(s, "fix", "fix_b") < 9999
     let current = top(s)
-    assert current is .Some(d) && d.install.extra_fix_ids.len() == 1
+    assert current is .Some(d) && d.install.extra_fix_ids.len() == 0
     // Preset disponible habilita Recomendada; al retirarlo vuelve.
-    let _ = on(mut s, .ToggleAdvanced)
     let _ = on(mut s, .PresetsLoaded { available: true })
     let recommended = item_index(s, "version", "recommended")
     let _ = on(mut s, .SelectItem(recommended))

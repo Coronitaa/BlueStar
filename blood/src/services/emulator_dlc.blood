@@ -1738,6 +1738,362 @@ pub fn switch_emulator(
     }
 }
 
+// ── ReFix profiles/saves service (per instance) ──────────────────────
+
+/// Maps a suite-layer failure onto this service's error type,
+/// keeping the stable code.
+priv fn suite_error(error: bluestar.services.refix_suite.SuiteError) -> EmulatorDlcError {
+    fail_with(error.code, error.message)
+}
+
+/// Confirmed ReFix profile/save root for the host: the `ReFix`
+/// sibling of the BlueStar app-data directory — `%APPDATA%\ReFix`
+/// on Windows, `$XDG_CONFIG_HOME/ReFix` or `~/.config/ReFix` on
+/// Linux — exactly where .NET `ReFixProfileSaveService` puts
+/// `profiles.ini`, `saves.ini` and `Profiles/<id>/`. `None` when
+/// the app-data dir cannot be resolved; never invented.
+pub fn refix_profile_root(
+    os: bluestar.platform.TargetOs,
+    app_data_dir: Option<str>,
+) -> Option<str> {
+    bluestar.services.refix_suite.refix_root_for(os, app_data_dir)
+}
+
+/// Root from raw environment values (`APPDATA` on Windows,
+/// `HOME` / `XDG_CONFIG_HOME` on Linux), mirroring the .NET
+/// constructor end to end.
+pub fn refix_profile_root_from_env(
+    os: bluestar.platform.TargetOs,
+    home: Option<str>,
+    appdata: Option<str>,
+    xdg_config_home: Option<str>,
+) -> Option<str> {
+    bluestar.services.refix_suite.refix_root_from_env(
+        os, home, appdata, xdg_config_home,
+    )
+}
+
+/// Every profile under `<root>/Profiles`, most recently used
+/// first. A missing root is an empty list, like .NET.
+pub fn list_profiles(
+    separator: str,
+    root: str,
+) -> Vec<bluestar.services.refix_suite.Profile> needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let result = try bluestar.services.refix_suite.read_profiles(
+        separator, root,
+    )
+    match result {
+        .Ok(profiles) => profiles
+        .Err(error) => fail suite_error(error)
+    }
+}
+
+/// Profiles and save entries for one stored instance: the
+/// game/importable split, the active profile id, and the save
+/// labels matching the instance (live path, owner, snapshots).
+pub struct InstanceProfilesOutcome {
+    pub root: str
+    pub game_profiles: Vec<bluestar.services.refix_suite.Profile>
+    pub importable_profiles: Vec<bluestar.services.refix_suite.Profile>
+    pub active_profile_id: Option<str>
+    pub save_entries: Vec<bluestar.services.refix_suite.SaveEntry>
+}
+
+/// `GetGameProfilesAsync` + `GetGameSaveEntriesAsync` for a
+/// record, using its name, AppID, executable and install path
+/// for the exe-key derivation.
+pub fn instance_profiles(
+    separator: str,
+    root: str,
+    record: bluestar.storage.GameInstanceRecord,
+) -> InstanceProfilesOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let install_path: Option<str> = if record.install_path.trim().len() > 0 {
+        .Some(record.install_path.clone())
+    } else {
+        .None
+    }
+    let split_result = try bluestar.services.refix_suite.game_profiles(
+        separator, root, record.app_id, record.name,
+        record.executable_path, install_path,
+    )
+    let split = match split_result {
+        .Ok(value) => value
+        .Err(error) => fail suite_error(error)
+    }
+    let entries_result = try bluestar.services.refix_suite
+        .game_save_entries(
+            separator, root, record.app_id, record.name,
+            record.executable_path,
+        )
+    let entries = match entries_result {
+        .Ok(value) => value
+        .Err(error) => fail suite_error(error)
+    }
+    InstanceProfilesOutcome {
+        root: root.clone(),
+        game_profiles: split.game_profiles,
+        importable_profiles: split.importable_profiles,
+        active_profile_id: split.active_profile_id,
+        save_entries: entries,
+    }
+}
+
+/// Creates a profile (`CreateProfileAsync`). `entropy` is at
+/// least 8 bytes from the host CSPRNG (the .NET service drew the
+/// id and SteamID64 internally; Blood services take randomness
+/// as data) and `now_unix` stamps `LastUsed`.
+pub fn create_profile(
+    separator: str,
+    root: str,
+    name: str,
+    avatar: Option<bluestar.services.refix_suite.ProfileAvatar>,
+    entropy: Vec<u8>,
+    now_unix: u64,
+) -> bluestar.services.refix_suite.Profile needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let result = try bluestar.services.refix_suite.create_profile(
+        separator, root, name, avatar, entropy, now_unix,
+    )
+    match result {
+        .Ok(profile) => profile
+        .Err(error) => fail suite_error(error)
+    }
+}
+
+/// Activates a profile for one instance (`SetActiveProfileForGameAsync`):
+/// transactional save swap per matching label, `saves.ini`
+/// owners, `profiles.ini` `[LastProfile]` exe keys and the
+/// profile's `LastUsed`/`[Games]` assignment.
+pub fn activate_profile_for_instance(
+    separator: str,
+    root: str,
+    record: bluestar.storage.GameInstanceRecord,
+    profile_id: str,
+    now_unix: u64,
+) -> bluestar.services.refix_suite.ActivateProfileOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let install_path: Option<str> = if record.install_path.trim().len() > 0 {
+        .Some(record.install_path.clone())
+    } else {
+        .None
+    }
+    let result = try bluestar.services.refix_suite
+        .activate_profile_for_game(
+            separator, root, record.app_id, record.name,
+            record.executable_path, install_path, profile_id, now_unix,
+        )
+    match result {
+        .Ok(outcome) => outcome
+        .Err(error) => fail suite_error(error)
+    }
+}
+
+/// Assigns an existing profile to one instance without activating
+/// it (`ImportProfileForGameAsync` with `setActive = false`):
+/// seeds `OriginGame` and the `[Games]` assignment. Returns the
+/// exe keys used.
+pub fn import_profile_for_instance(
+    separator: str,
+    root: str,
+    record: bluestar.storage.GameInstanceRecord,
+    profile_id: str,
+) -> Vec<str> needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let install_path: Option<str> = if record.install_path.trim().len() > 0 {
+        .Some(record.install_path.clone())
+    } else {
+        .None
+    }
+    let result = try bluestar.services.refix_suite
+        .import_profile_for_game(
+            separator, root, record.name, record.executable_path,
+            install_path, profile_id,
+        )
+    match result {
+        .Ok(keys) => keys
+        .Err(error) => fail suite_error(error)
+    }
+}
+
+/// Outcome of a save-only swap for one instance.
+pub struct InstanceSaveSwapOutcome {
+    pub target_profile_id: str
+    pub swapped_labels: Vec<str>
+    pub already_active_labels: Vec<str>
+}
+
+/// Swaps the live saves of one instance to a target profile
+/// without changing the active-profile pointers: every matching
+/// save label is swapped transactionally (previous live content
+/// stashed under its owner from `saves.ini` `[Owners]`, default
+/// `_pc`), then `[Owners]` is updated. If a label fails, labels
+/// already swapped are swapped back before the error returns, so
+/// `saves.ini` never disagrees with the live folders. Use
+/// `activate_profile_for_instance` for the full .NET activation
+/// (swap + `[LastProfile]` + `LastUsed`).
+pub fn swap_saves_for_instance(
+    separator: str,
+    root: str,
+    record: bluestar.storage.GameInstanceRecord,
+    target_profile_id: str,
+) -> InstanceSaveSwapOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let validate = try bluestar.services.refix_suite.validate_segment(
+        target_profile_id, "profile id",
+    )
+    match validate {
+        .Ok(_) => {}
+        .Err(error) => fail suite_error(error)
+    }
+    if !is_dir(under(
+        separator, root, "Profiles/${target_profile_id}",
+    )) {
+        fail fail_with(
+            "profile_not_found",
+            "ReFix profile '${target_profile_id}' not found under '${root}'",
+        )
+    }
+    let entries_result = try bluestar.services.refix_suite
+        .game_save_entries(
+            separator, root, record.app_id, record.name,
+            record.executable_path,
+        )
+    let entries = match entries_result {
+        .Ok(value) => value
+        .Err(error) => fail suite_error(error)
+    }
+    let swapped: Vec<str> = []
+    let already: Vec<str> = []
+    let done: Vec<(str, str, str)> = []
+    let failure: Option<EmulatorDlcError> = .None
+    for entry in entries {
+        if failure is .Some(_) {
+            break
+        }
+        let live_path = match entry.live_path {
+            .Some(path) => {
+                if path.trim().len() == 0 {
+                    continue
+                }
+                path.clone()
+            }
+            .None => continue
+        }
+        let owner = match entry.owner_profile_id {
+            .Some(value) => value.clone()
+            .None => "_pc"
+        }
+        if eq_ci(owner, target_profile_id) {
+            already.push(entry.label.clone())
+            continue
+        }
+        let stash_result = try bluestar.services.refix_suite
+            .save_stash_dir(separator, root, target_profile_id, entry.label)
+        let target_stash = match stash_result {
+            .Ok(path) => path
+            .Err(error) => {
+                failure = .Some(suite_error(error))
+                break
+            }
+        }
+        if !is_dir(live_path) && !is_dir(target_stash) {
+            continue
+        }
+        let swap_result = try bluestar.services.refix_suite
+            .swap_profile_saves(
+                separator, root, target_profile_id, .Some(owner.clone()),
+                entry.label, live_path,
+            )
+        match swap_result {
+            .Ok(_) => {
+                swapped.push(entry.label.clone())
+                done.push((entry.label.clone(), owner.clone(), live_path.clone()))
+            }
+            .Err(error) => failure = .Some(suite_error(error))
+        }
+    }
+    match failure {
+        .Some(error) => {
+            let problems: Vec<str> = []
+            let at = done.len()
+            loop {
+                if at == 0 {
+                    break
+                }
+                at = at - 1
+                let triple = done[at].clone()
+                let back = try bluestar.services.refix_suite
+                    .swap_profile_saves(
+                        separator, root, triple.1,
+                        .Some(target_profile_id.clone()), triple.0,
+                        triple.2,
+                    )
+                match back {
+                    .Ok(_) => {}
+                    .Err(rollback_error) => {
+                        problems.push(
+                            "${triple.0}: ${rollback_error.code}: ${rollback_error.message}",
+                        )
+                    }
+                }
+            }
+            if problems.len() > 0 {
+                fail fail_with(
+                    error.code,
+                    "${error.message}; save-swap rollback problems: ${std.text.join(problems, "; ")}",
+                )
+            }
+            fail error
+        }
+        .None => {}
+    }
+    if entries.len() > 0 || exists(under(separator, root, "saves.ini")) {
+        let saves_path = under(separator, root, "saves.ini")
+        let existing = match read_bytes(saves_path) {
+            .Some(bytes) => {
+                let decoded = try bluestar.services.refix_suite
+                    .decode_ini_bytes(bytes)
+                match decoded {
+                    .Ok(text) => text
+                    .Err(error) => fail suite_error(error)
+                }
+            }
+            .None => ""
+        }
+        let doc = bluestar.core.ini.parse(existing)
+        for entry in entries {
+            if entry.live_path is .Some(path) {
+                if path.trim().len() > 0 {
+                    doc = doc.set("Owners", entry.label, target_profile_id)
+                }
+            }
+        }
+        make_dirs(root)?
+        write_bytes(
+            saves_path,
+            bluestar.services.refix_suite.encode_ini_text(doc.render()),
+        )?
+    }
+    InstanceSaveSwapOutcome {
+        target_profile_id: target_profile_id.clone(),
+        swapped_labels: swapped,
+        already_active_labels: already,
+    }
+}
+
+/// Executes a suite plan against one instance's install path
+/// through the transactional executor. The context's game root
+/// and separator are forced to the instance's, so a plan can
+/// never be applied to a different tree by mistake; external
+/// Windows steps stay declarative in the outcome.
+pub fn execute_suite_plan_for_instance(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    plan: bluestar.services.refix_suite.SuitePlan,
+    ctx: bluestar.services.refix_suite.SuiteExecutionContext,
+) -> bluestar.services.refix_suite.SuiteExecutionOutcome needs { std.sys.Fs } {
+    let context = ctx.clone()
+    context.separator = separator.clone()
+    context.game_root = record.install_path.clone()
+    bluestar.services.refix_suite.execute_suite_plan(plan, context)
+}
+
 // ── Tests ────────────────────────────────────────────────────────────
 
 priv fn fixture_dlcs() -> Vec<DlcEntry> {
@@ -2503,5 +2859,90 @@ test "switch propagates suite detection and warnings" {
         assert std.text.join(switched.warnings, "\n").contains(
             "suite-detection:app-id-mismatch detected=1234560 requested=999000",
         )
+    }
+}
+
+test "profile service per instance lists creates activates and swaps saves" {
+    provide { std.sys.MemFs } {
+        assert refix_profile_root(
+            .Windows, .Some("C:\\Users\\valen\\AppData\\Roaming\\BlueStar"),
+        ) == .Some("C:\\Users\\valen\\AppData\\Roaming\\ReFix")
+        assert refix_profile_root_from_env(
+            .Linux, .Some("/home/valen"), .None, .None,
+        ) == .Some("/home/valen/.config/ReFix")
+
+        let record = bluestar.storage.empty_instance()
+        record.name = "Cool Game"
+        record.app_id = 1234560
+        record.install_path = "/games/cool"
+        record.executable_path = .Some("/games/cool/CoolGame.exe")
+
+        let first = create_profile(
+            "/", "/refix", "First", .None,
+            [1, 2, 3, 4, 5, 6, 7, 8], 1700000000,
+        )?
+        let second = create_profile(
+            "/", "/refix", "Second", .None,
+            [9, 10, 11, 12, 13, 14, 15, 16], 1700000100,
+        )?
+        assert list_profiles("/", "/refix")?.len() == 2
+        assert list_profiles("/", "/missing")?.len() == 0
+
+        std.sys.Fs.make_dir_all("/live/CoolGame")?
+        std.sys.Fs.write(
+            "/live/CoolGame/slot.sav", std.bytes.of_str("first-save"),
+        )?
+        std.sys.Fs.make_dir_all(
+            "/refix/Profiles/${second.id}/Saves/CoolGame",
+        )?
+        std.sys.Fs.write(
+            "/refix/Profiles/${second.id}/Saves/CoolGame/slot.sav",
+            std.bytes.of_str("second-save"),
+        )?
+        std.sys.Fs.write(
+            "/refix/saves.ini",
+            bluestar.services.refix_suite.encode_ini_text(
+                "[Owners]\nCoolGame = ${first.id}\n\n[Paths]\nCoolGame = /live/CoolGame\n",
+            ),
+        )?
+
+        let listed = instance_profiles("/", "/refix", record.clone())?
+        assert listed.game_profiles.len() == 2
+        assert listed.save_entries.len() == 1
+        assert listed.save_entries[0].owner_profile_id
+            == .Some(first.id.clone())
+
+        // Save-only swap: live changes, owners follow, no activation.
+        let swapped = swap_saves_for_instance(
+            "/", "/refix", record.clone(), second.id,
+        )?
+        assert swapped.swapped_labels == ["CoolGame"]
+        assert std.sys.Fs.read_text("/live/CoolGame/slot.sav")?
+            == "second-save"
+        assert std.sys.Fs.read_text(
+            "/refix/Profiles/${first.id}/Saves/CoolGame/slot.sav",
+        )? == "first-save"
+        assert !std.sys.Fs.exists("/refix/profiles.ini")?
+
+        // Full activation back to first.
+        let activated = activate_profile_for_instance(
+            "/", "/refix", record.clone(), first.id, 1700000200,
+        )?
+        assert activated.swapped_labels == ["CoolGame"]
+        assert std.sys.Fs.read_text("/live/CoolGame/slot.sav")?
+            == "first-save"
+        let after = instance_profiles("/", "/refix", record.clone())?
+        assert after.active_profile_id == .Some(first.id.clone())
+
+        let keys = import_profile_for_instance(
+            "/", "/refix", record.clone(), second.id,
+        )?
+        assert keys.contains("coolgame_exe")
+        assert (try swap_saves_for_instance(
+            "/", "/refix", record.clone(), "deadbeef",
+        )).is_err()
+        assert (try swap_saves_for_instance(
+            "/", "/refix", record, "../evil",
+        )).is_err()
     }
 }

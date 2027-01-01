@@ -758,6 +758,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             if arg == "--downloads" {
                 open_screen = "downloads"
             }
+            if arg == "--bigpicture" {
+                open_screen = "bigpicture"
+            }
         }
         let gui_facts = bluestar.gui.main.HostFacts {
             app_data: app_data.clone(),
@@ -919,6 +922,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         download_history: download_history,
         download_history_path: download_history_path,
         depot_engine_path: depot_engine_path,
+        archive_extractor: env_value("BLUESTAR_ARCHIVE_EXTRACTOR"),
         depot_manifest_file: env_value("BLUESTAR_DEPOT_MANIFEST_FILE"),
         depot_cdn_base: env_value("DDM_CDN_BASE"),
         depot_key_hex: env_value("DDM_DEPOT_KEY"),
