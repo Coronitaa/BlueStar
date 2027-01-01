@@ -209,7 +209,7 @@ echo "YOUR-CODE" | BlueStar cli blu activate --json
 
 | Command | Description |
 |---|---|
-| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut, and already-local artwork (custom grid banner, banner and icon) is deployed into each Steam profile's grid folder; downloading artwork from Steam's CDN is not ported yet. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
+| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut, and already-local artwork (custom grid banner, banner and icon) is deployed into each Steam profile's grid folder, and slots it does not cover (capsule, hero, logo, header) download from the Steam CDN into the app-data cache and deploy too; the icon has no public CDN asset and stays local-only. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
 | `settings show` | Current settings, secrets redacted. |
 | `settings get <key>` | One setting, secrets redacted. |
 | `settings set <key> <value> [--dry-run]` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`. Booleans accept `true/on/yes/1` and `false/off/no/0`. |
@@ -255,7 +255,9 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
   release choice is newest stable or `--version`.
 - ReFix profiles can be listed/created/activated/imported from the
   CLI and selected at launch with `instances launch --profile <id>`;
-  the GUI Detail tab has no profile section yet.
+  the GUI Detail Emulator tab has the same section (active profile,
+  achievement progress, create/activate/import; activation is
+  refused while the game is running).
 - `catalog search`/`suggest`/`explore` answer from the local catalog
   (offline); `metadata`/`dlc`/`events`/`tags` query Steam live.
 - Depot downloads need the Rust engine sidecar beside the executable

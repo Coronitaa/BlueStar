@@ -133,11 +133,15 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   `loader-status` muestra estado+versión y `loader-toggle
   --off/--on` renombra solo el entrypoint a `.disabled` sin tocar
   mods/config (fila estado+versión+Enable/Disable en tab Mods).
-- [ ] Perfiles ReFix (solo CLI hoy): `cli refix profiles <ref>
-  --json`, `profile-create`, `profile-activate`, `profile-import`,
+- [ ] Perfiles ReFix: `cli refix profiles <ref> --json`,
+  `profile-create`, `profile-activate`, `profile-import`,
   `profile-progress` (progreso/logros + `sync.ini`, sin Steam
   ids); swap de saves transaccional, root en el hermano `ReFix\`
-  de prueba. Sin superficie GUI: brecha conocida.
+  de prueba. GUI: sección perfiles en tab Emulator (activo,
+  progreso, crear/activar/importar; activar con el juego abierto
+  se rechaza). Artwork CDN: `shortcuts add --steam` sin artwork
+  local baja capsule/hero/logo/header de Steam y los despliega
+  en el grid; icono sigue local.
 - [ ] Clave DepotBox personal: Settings → Advanced, guardar y
   reiniciar: precedencia personal > env > bundled en pump de
   manifests y game fixes, sin aparecer en `settings.json`/logs.

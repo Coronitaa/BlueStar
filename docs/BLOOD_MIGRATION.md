@@ -226,8 +226,8 @@ toolchain Blood 0.0.29).
    `run_session` dado de baja como duplicado del supervisor
    (rescatado `wineserver -k`). Quedan huérfanas menores sin
    superficie (constructores de diálogos sin flujo, helpers
-   puros testeados, queue de `host_mods`, ratings) y la
-   descarga de artwork desde CDN Steam sin portar.
+   puros testeados, queue de `host_mods`, ratings). La descarga
+   de artwork desde CDN Steam cerró en vía AQ (entrada 57).
 5. **Settings sin consumidor** (cerrado en vía AN, entrada
    53): los 7 settings tienen consumidor real (pump pausa al
    jugar/power action con cuenta regresiva cancelable/cleanup
@@ -249,9 +249,9 @@ toolchain Blood 0.0.29).
    sana existentes sin depots); `dlc install --dlcs
    all|none|<ids>` con selección efectiva en list/status;
    `instances launch --profile <id>` activa el perfil antes del
-   spawn. Queda: perfiles ReFix sin superficie GUI (sección en
-   tab Emulator no encajó en esta vía), contents sin metadata
-   no preselecciona, y verificación en vivo con claves reales.
+   spawn. Perfiles ReFix con superficie GUI desde vía AQ
+   (entrada 57). Queda: contents sin metadata no preselecciona
+   y verificación en vivo con claves reales.
 7. **Descargas directas**: sin camino segmentado (single-stream a
    cualquier tamaño) y extracción ZIP en memoria; cola activa solo
    en memoria (paridad .NET, divergencia aceptable si Valen lo
@@ -261,8 +261,8 @@ toolchain Blood 0.0.29).
    `nxm://` del entry (vía AM). Loader toggle/versión, progreso/logros por
    perfil + `sync.ini` y clave DepotBox personal cerrados en vía
    AK (quedan: versión de loader preexistente desconocida por
-   diseño, progreso sin superficie GUI, pump toma la clave al
-   reiniciar).
+   diseño, pump toma la clave al reiniciar; progreso con
+   superficie GUI desde vía AQ).
 9. **GUI**: sin hover/pressed ni Play aqua (kit `ui`), iconos
    vectoriales, toggles/tiles visuales de Settings,
    `animations_enabled` y campos de tema sin consumir en el draw,
@@ -1826,3 +1826,33 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     single-instance de protocolos, motor, GUI del kit `ui`),
     pendientes de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+
+57. Vía AQ perfiles GUI + artwork CDN (2027-01-01, sobre
+    `22cc25f`): sección perfiles ReFix en el tab Emulator de
+    Detail con el molde LoaderStatus (snapshot `ProfileItem`
+    empujado por el host al entrar al tab y tras cada acción;
+    lista del juego con activo/progreso de logros/playtime,
+    importables con botón Import, activar con swap
+    transaccional del servicio, crear con nombre y entropía
+    `std.sys.Random`, claves i18n `String_ReFix*` ya existentes
+    en la tabla, sin gate BLU como el CLI). Artwork CDN:
+    `shortcuts.artwork_cdn_urls`/`download_artwork_to_cache`
+    descargan capsule/hero/logo/header desde
+    `shared.cloudflare.steamstatic.com/store_item_assets` con
+    fallback al host legacy, por el fetch acotado de
+    `explore_online` (HTTPS, magic JPEG/PNG, cap 8 MiB, reactor
+    sin relajar) a `<cache>/artwork/`, y `shortcuts add --steam`
+    despliega los slots que el artwork local no cubre; el icono
+    no tiene asset CDN público y sigue local. Brechas: sin
+    rename/delete de perfil en GUI (el servicio tiene rename,
+    sin superficie .NET equivalente relevada), avatar de perfil
+    sin mostrar, artwork CDN sin verificar en vivo (DNS fake-IP
+    de la VM) ni en Windows real, y slots que Steam no sirve
+    quedan salteados y declarados. `shortcuts` corre bajo el
+    reactor estricto en el entry (la descarga CDN no relaja
+    `allow_private_ips`). Evidencia toolchain 0.0.29: `blood
+    check` ok, suite completa 734/734 (732 base + 2 nuevos;
+    primera corrida muerta por OOM con vías hermanas en
+    paralelo, re-corrida verde), `blood lint` exit 0 con 577
+    advices y 0 warnings, IR linux-arm64 y windows-x64 de 278
+    shards cada uno.

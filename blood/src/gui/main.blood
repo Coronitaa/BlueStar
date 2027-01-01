@@ -812,6 +812,80 @@ priv fn loader_status_snapshot(
     move items
 }
 
+/// Snapshot de perfiles ReFix para el tab Emulator (vía AQ):
+/// perfiles del juego + importables con progreso de logros por
+/// perfil (solo lectura). Raíz irresoluble o error de lectura =
+/// lista vacía con `has_profiles` igual, para que la GUI muestre
+/// el hint y no un estado inventado; el notice lo pone el caller.
+priv fn profiles_snapshot(
+    app_data: str,
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    spanish: bool,
+) -> Vec<bluestar.gui.detail.ProfileItem> needs { std.sys.Fs } {
+    let items: Vec<bluestar.gui.detail.ProfileItem> = []
+    let root = match bluestar.services.emulator_dlc.refix_profile_root(
+        bluestar.platform.current_os(),
+        if app_data.len() > 0 { .Some(app_data.clone()) } else { .None },
+    ) {
+        .Some(value) => value
+        .None => return move items
+    }
+    let outcome = match (try bluestar.services.emulator_dlc
+        .instance_profiles(separator, root, record)) {
+        .Ok(value) => value
+        .Err(_) => return move items
+    }
+    let active_id = outcome.active_profile_id.clone() ?? ""
+    for profile in outcome.game_profiles {
+        let progress = match (try bluestar.services.emulator_dlc
+            .profile_progress_for_instance(
+                separator, root, record, profile.id, spanish)) {
+            .Ok(value) => value
+            .Err(_) => bluestar.services.refix_suite.ProfileGameProgress {
+                profile_id: profile.id.clone(),
+                app_id: record.app_id,
+                unlocked_count: 0,
+                total_count: 0,
+                completion_percent: 0.0,
+                playtime_seconds: 0,
+                stat_count: 0,
+                has_schema: false,
+                has_stats_file: false,
+                unlocked_achievements: [],
+                locked_achievements: [],
+            }
+        }
+        items.push(bluestar.gui.detail.ProfileItem {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            active: profile.id == active_id,
+            importable: false,
+            playtime_seconds: profile.playtime_seconds,
+            progress_percent: if progress.total_count > 0 {
+                progress.completion_percent.to_i64()
+            } else {
+                -1
+            },
+            unlocked_count: progress.unlocked_count,
+            total_count: progress.total_count,
+        })
+    }
+    for profile in outcome.importable_profiles {
+        items.push(bluestar.gui.detail.ProfileItem {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            active: false,
+            importable: true,
+            playtime_seconds: profile.playtime_seconds,
+            progress_percent: -1,
+            unlocked_count: 0,
+            total_count: 0,
+        })
+    }
+    move items
+}
+
 /// Host execution outcome folded back into the GUI state.
 pub struct HostResult {
     pub kind: str = ""
@@ -842,6 +916,9 @@ pub struct HostResult {
     /// Loader status snapshot for the Detail Mods tab (vía AK).
     pub loader_statuses: Vec<bluestar.gui.detail.LoaderStatus> = []
     pub has_loader_statuses: bool = false
+    /// ReFix profile snapshot for the Detail Emulator tab (vía AQ).
+    pub profiles: Vec<bluestar.gui.detail.ProfileItem> = []
+    pub has_profiles: bool = false
     /// Install-modal fix catalog (vía AG): extra fix items,
     /// primary online fix and catalog code
     /// (`ok`/`empty`/`offline`).
@@ -3246,6 +3323,85 @@ pub fn host_pump(box_id: u64) -> u64
                     membership, record.install_path, separator)
                 result.has_loader_statuses = true
             }
+            "profile_list" => {
+                // Refresh silencioso al entrar al tab Emulator.
+                result.profiles = profiles_snapshot(
+                    app_data, separator, record, box_spanish(an3.2))
+                result.has_profiles = true
+                result.ok = true
+            }
+            "profile_create" | "profile_activate" | "profile_import" => {
+                // Vía AQ: crear/activar/importar perfil ReFix por
+                // el servicio (swap transaccional en activate);
+                // siempre refresca el snapshot al volver.
+                let root = bluestar.services.emulator_dlc
+                    .refix_profile_root(
+                        bluestar.platform.current_os(),
+                        if app_data.len() > 0 {
+                            .Some(app_data.clone())
+                        } else {
+                            .None
+                        })
+                match root {
+                    .None => {
+                        result.notice = "ReFix profile root unavailable: no app data directory."
+                    }
+                    .Some(root_path) => {
+                        if effect.kind == "profile_create" {
+                            let entropy = match (try std.sys.Random.bytes(16)) {
+                                .Ok(value) => value
+                                .Err(_) => []
+                            }
+                            if entropy.len() < 8 {
+                                result.notice = "Profile creation refused: no entropy available."
+                            } else {
+                                match (try bluestar.services.emulator_dlc
+                                    .create_profile(
+                                        separator, root_path,
+                                        effect.value, .None, entropy,
+                                        blu_now.to_u64())) {
+                                    .Ok(profile) => {
+                                        result.ok = true
+                                        result.notice = "Profile '${profile.name}' created."
+                                    }
+                                    .Err(error) => {
+                                        result.notice = "Profile creation failed: ${error.message}"
+                                    }
+                                }
+                            }
+                        } else if effect.kind == "profile_activate" {
+                            match (try bluestar.services.emulator_dlc
+                                .activate_profile_for_instance(
+                                    separator, root_path, record,
+                                    effect.value, blu_now.to_u64())) {
+                                .Ok(_) => {
+                                    result.ok = true
+                                    result.notice = "Active profile for ${record.name} updated."
+                                }
+                                .Err(error) => {
+                                    result.notice = "Profile activation failed: ${error.message}"
+                                }
+                            }
+                        } else {
+                            match (try bluestar.services.emulator_dlc
+                                .import_profile_for_instance(
+                                    separator, root_path, record,
+                                    effect.value)) {
+                                .Ok(_) => {
+                                    result.ok = true
+                                    result.notice = "Profile imported for ${record.name}."
+                                }
+                                .Err(error) => {
+                                    result.notice = "Profile import failed: ${error.message}"
+                                }
+                            }
+                        }
+                    }
+                }
+                result.profiles = profiles_snapshot(
+                    app_data, separator, record, box_spanish(an3.2))
+                result.has_profiles = true
+            }
             "emulator_vote" => {
                 // Vía AI: community rating vote, local first then
                 // best-effort POST; base env over bundled, never
@@ -3529,6 +3685,13 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
             let _ = bluestar.gui.detail.on(
                 mut state.detail,
                 .SetLoaderStatuses { items: result.loader_statuses.clone() },
+            )
+        }
+        if result.has_profiles && state.detail.present
+            && state.detail.record.id == result.target {
+            let _ = bluestar.gui.detail.on(
+                mut state.detail,
+                .SetProfiles { items: result.profiles.clone() },
             )
         }
         if result.kind == "install_fixes_load" && result.has_fixes {

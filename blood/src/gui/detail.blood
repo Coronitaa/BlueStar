@@ -116,6 +116,22 @@ pub struct LoaderStatus {
     pub source: str = ""
 }
 
+/// Snapshot de un perfil ReFix para la sección perfiles del tab
+/// Emulator (vía AQ), empujado por el host tras
+/// `instance_profiles` + progreso por perfil: la GUI no lee
+/// disco. `progress_percent` -1 = sin datos de logros;
+/// `importable` = perfil de otro juego, asignable con Import.
+pub struct ProfileItem {
+    pub id: str = ""
+    pub name: str = ""
+    pub active: bool = false
+    pub importable: bool = false
+    pub playtime_seconds: u64 = 0
+    pub progress_percent: i64 = -1
+    pub unlocked_count: u64 = 0
+    pub total_count: u64 = 0
+}
+
 pub enum Msg {
     SwitchTab(Tab)
     NextTab
@@ -155,6 +171,12 @@ pub enum Msg {
     ToggleLoader { backend: str, enable: bool }
     SetLoaderStatuses { items: Vec<LoaderStatus> }
     VoteEmulator { option: str, positive: bool }
+    SetProfiles { items: Vec<ProfileItem> }
+    ProfileNameChanged { value: str }
+    CreateProfile
+    ActivateProfile(str)
+    ImportProfile(str)
+    RefreshProfiles
     UninstallEmulator
     RemoveFixLayer(str)
     ToggleEmulator
@@ -220,6 +242,11 @@ pub struct State {
     /// refrescado por el host al entrar al tab y tras cada
     /// install/uninstall/toggle; vacío = aún sin leer.
     pub loader_statuses: Vec<LoaderStatus> = []
+    /// Perfiles ReFix del tab Emulator (vía AQ), refrescados por
+    /// el host al entrar al tab y tras crear/activar/importar.
+    pub profiles: Vec<ProfileItem> = []
+    pub profiles_loaded: bool = false
+    pub profile_name_input: str = ""
     pub logs: Vec<str> = []
     pub effects: Vec<Effect> = []
     pub notice: str = ""
@@ -1329,6 +1356,9 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 if tab is .Mods {
                     request_loader_status(mut s)
                 }
+                if tab is .Emulator {
+                    request_profiles(mut s)
+                }
             }
         }
         .NextTab => {
@@ -1347,6 +1377,9 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             if s.tab is .Mods {
                 request_loader_status(mut s)
             }
+            if s.tab is .Emulator {
+                request_profiles(mut s)
+            }
         }
         .PrevTab => {
             let tabs = visible_tabs(s)
@@ -1363,6 +1396,9 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             }
             if s.tab is .Mods {
                 request_loader_status(mut s)
+            }
+            if s.tab is .Emulator {
+                request_profiles(mut s)
             }
         }
         .PrimaryAction => {
@@ -1677,6 +1713,56 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 "scanned",
                 "${t_or(s, "String_ModLoader", "Mod loader")}: ${s.loader_statuses.len()}",
             )
+        }
+        .SetProfiles { items } => {
+            s.profiles = items.clone()
+            s.profiles_loaded = true
+            record_effect(
+                mut s,
+                "profile_list",
+                true,
+                "scanned",
+                "${t_or(s, "String_ReFixProfileManagerTitle", "Profiles & Saves")}: ${s.profiles.len()}",
+            )
+        }
+        .ProfileNameChanged { value } => {
+            s.profile_name_input = value.clone()
+        }
+        .CreateProfile => {
+            let name = s.profile_name_input.trim().clone()
+            if name.len() == 0 {
+                record_effect(
+                    mut s,
+                    "profile_create",
+                    false,
+                    "profile_name_required",
+                    t_or(s, "String_ReFixNewProfilePlaceholder", "New profile name..."),
+                )
+            } else {
+                profile_host_effect(mut s, "profile_create", name)
+                s.profile_name_input = ""
+            }
+        }
+        .ActivateProfile(id) => {
+            // Swap de saves con el juego abierto: se rechaza, el
+            // proceso vivo pisaría los saves al salir.
+            if is_running(s) {
+                record_effect(
+                    mut s,
+                    "profile_activate",
+                    false,
+                    "game_running",
+                    t_or(s, "String_ReFixProfileManagerTitle", "Profiles & Saves"),
+                )
+            } else {
+                profile_host_effect(mut s, "profile_activate", id.clone())
+            }
+        }
+        .ImportProfile(id) => {
+            profile_host_effect(mut s, "profile_import", id.clone())
+        }
+        .RefreshProfiles => {
+            request_profiles(mut s)
         }
         .VoteEmulator { option, positive } => {
             host_required_value(
@@ -2338,6 +2424,47 @@ priv fn request_loader_status(mut s: State) {
     })
 }
 
+/// Pide al host los perfiles ReFix de la instancia sin ensuciar
+/// el notice: el resultado vuelve como `SetProfiles`.
+priv fn request_profiles(mut s: State) {
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: "profile_list",
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: s.record.name.clone(),
+        value: "",
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: [],
+    })
+}
+
+/// Efecto host de perfiles: `value` lleva el id (activate/import)
+/// o el nombre nuevo (create); el host refresca el snapshot.
+priv fn profile_host_effect(mut s: State, kind: str, value: str) {
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: kind.clone(),
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: value.clone(),
+        value: value.clone(),
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: [],
+    })
+    record_effect(
+        mut s,
+        kind,
+        false,
+        "host_required",
+        "${value}: ${t_or(s, "String_NotPortedYet", "not executed by the GUI yet; host step required")}",
+    )
+}
+
 priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
     v.col("tab-mods", ui.Box { gap: 10.0 }) { mut v =>
         v.scope(
@@ -2529,6 +2656,92 @@ priv fn emulator_tab(mut v: ui.View<Msg>, s: State) {
         v.row("emulator-actions", ui.Box { gap: 10.0 }) { mut v =>
             v.button("emulator-toggle", t(s, "String_RailEmulator"), .ToggleEmulator)
             v.button("emulator-uninstall", t(s, "String_EngineUninstallBtn"), .UninstallEmulator)
+        }
+        profiles_section(mut v, s)
+    }
+}
+
+/// Sección perfiles ReFix (vía AQ): lista del host con activo,
+/// progreso de logros y playtime, activar/importar, y crear con
+/// nombre. Sin snapshot aún muestra el estado de carga; sin
+/// perfiles del juego, el hint .NET.
+priv fn profiles_section(mut v: ui.View<Msg>, s: State) {
+    v.col("profiles-section", ui.Box { gap: 8.0 }) { mut v =>
+        v.text(
+            "profiles-title",
+            t_or(s, "String_ReFixProfileManagerTitle", "Profiles & Saves (ReFix Mixed)"),
+            v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
+        )
+        v.text(
+            "profiles-desc",
+            t_or(s, "String_ReFixProfileManagerDesc", "Assign the active ReFix profile for this game and isolate saves per profile."),
+            v.style(ui.Style {}),
+        )
+        if !s.profiles_loaded {
+            v.text("profiles-loading", "...", v.style(ui.Style {}))
+        } else {
+            let game_count: u64 = 0
+            for item in s.profiles {
+                if !item.importable {
+                    game_count += 1
+                }
+            }
+            if game_count == 0 {
+                v.text(
+                    "profiles-empty",
+                    t_or(s, "String_ReFixNoGameProfilesHint", "No ReFix profiles linked to this game yet. Import one from another game or create a new profile."),
+                    v.style(ui.Style {}),
+                )
+            }
+            for item in s.profiles {
+                v.row("profile-${item.id}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    let progress = if item.progress_percent >= 0 {
+                        " · ${item.unlocked_count}/${item.total_count} (${item.progress_percent}%)"
+                    } else {
+                        ""
+                    }
+                    let hours = item.playtime_seconds / 3600
+                    let label = if item.active {
+                        "● ${item.name}${progress} · ${hours}h"
+                    } else {
+                        "${item.name}${progress} · ${hours}h"
+                    }
+                    v.text("profile-name-${item.id}", label, v.style(ui.Style {}))
+                    v.space()
+                    if item.importable {
+                        v.button(
+                            "profile-import-${item.id}",
+                            t_or(s, "String_ReFixImportProfileBtn", "Import profile"),
+                            .ImportProfile(item.id.clone()),
+                        )
+                    } else if !item.active && !is_running(s) {
+                        v.button(
+                            "profile-activate-${item.id}",
+                            t_or(s, "String_ReFixApplyProfileBtn", "Use for game"),
+                            .ActivateProfile(item.id.clone()),
+                        )
+                    }
+                }
+            }
+        }
+        v.row("profile-create-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.field(
+                "profile-name",
+                t_or(s, "String_ReFixNewProfilePlaceholder", "New profile name..."),
+                s.profile_name_input,
+                ui.FieldSpec { w: .Fixed { pt: 220.0 } },
+                |move value| .ProfileNameChanged { value: move value },
+            )
+            v.button(
+                "profile-create",
+                t_or(s, "String_ReFixCreateProfileBtn", "New profile"),
+                .CreateProfile,
+            )
+            v.button(
+                "profiles-refresh",
+                t_or(s, "String_ReScanBtn", "Re-Scan"),
+                .RefreshProfiles,
+            )
         }
     }
 }
@@ -3194,4 +3407,55 @@ test "detail loader status snapshot renders and toggle emits host effect" {
     })
     assert !refused.ok && refused.code == "blu_required"
     assert free.host_effects.len() == 0
+}
+
+test "detail profiles section snapshot and host effects" {
+    let s = fixture_state("en", false)
+    // Entrar a Emulator pide perfiles al host (sin gate BLU).
+    let _ = on(mut s, .SwitchTab(.Emulator))
+    assert s.tab is .Emulator
+    assert s.host_effects.len() == 1
+    assert s.host_effects[0].kind == "profile_list"
+    assert s.host_effects[0].target == s.record.id
+    assert !s.profiles_loaded
+    // Snapshot: uno activo con progreso, uno importable.
+    let scanned = on(mut s, .SetProfiles { items: [
+        ProfileItem {
+            id: "p1", name: "Main", active: true,
+            playtime_seconds: 7200, progress_percent: 40,
+            unlocked_count: 4, total_count: 10,
+        },
+        ProfileItem {
+            id: "p2", name: "Alt", importable: true,
+        },
+    ] })
+    assert scanned.ok && scanned.code == "scanned"
+    assert s.profiles_loaded && s.profiles.len() == 2
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    assert w.a11y.speak(
+        ui.key("root").child("detail").child("detail-body").child("tab-scroll")
+            .child("tab-emulator").child("profiles-section")
+            .child("profile-p1").child("profile-name-p1"),
+    ).contains("Main")
+    // Activar/importar emiten el id en value.
+    let activate = on(mut s, .ActivateProfile("p1"))
+    assert !activate.ok && activate.code == "host_required"
+    let sent = s.host_effects[s.host_effects.len() - 1].clone()
+    assert sent.kind == "profile_activate" && sent.value == "p1"
+    let _ = on(mut s, .ImportProfile("p2"))
+    let sent_import = s.host_effects[s.host_effects.len() - 1].clone()
+    assert sent_import.kind == "profile_import" && sent_import.value == "p2"
+    // Crear sin nombre rechaza sin efecto; con nombre emite y limpia.
+    let before = s.host_effects.len()
+    let refused = on(mut s, .CreateProfile)
+    assert !refused.ok && refused.code == "profile_name_required"
+    assert s.host_effects.len() == before
+    let _ = on(mut s, .ProfileNameChanged { value: "Nuevo" })
+    let _ = on(mut s, .CreateProfile)
+    let sent_create = s.host_effects[s.host_effects.len() - 1].clone()
+    assert sent_create.kind == "profile_create" && sent_create.value == "Nuevo"
+    assert s.profile_name_input == ""
 }

@@ -1131,12 +1131,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         blu_command = true
     }
     // Commands carrying API keys in headers (mods/modpack/workshop)
-    // or fetching installable/store content (catalog/refix) run
+    // or fetching installable/store content (catalog/refix, and
+    // shortcuts since vía AQ downloads Steam CDN artwork) run
     // under the strict reactor too; only direct-archive downloads
     // keep the permissive loopback path.
     if words.len() >= 1 && (words[0] == "mods" || words[0] == "modpack"
         || words[0] == "workshop" || words[0] == "catalog"
-        || words[0] == "refix") {
+        || words[0] == "refix" || words[0] == "shortcuts"
+        || words[0] == "shortcut") {
         blu_command = true
     }
     // Interactive REPL: `BlueStar cli` with no command reads

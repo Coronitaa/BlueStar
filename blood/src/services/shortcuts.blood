@@ -1611,9 +1611,9 @@ pub struct ArtworkDeployResult {
 /// the cover cache) into every Steam profile's
 /// `userdata/<id>/config/grid/` under the names Steam reads
 /// (`deployed_grid_file_names`). This is the cached-artwork half
-/// of .NET's artwork deploy; downloading artwork from Steam's CDN
-/// is still not ported, so a slot with no local file is skipped
-/// and reported, never faked. Writes stay inside the injected
+/// of .NET's artwork deploy; the CDN half is
+/// `download_artwork_to_cache` (vía AQ). A slot with no local
+/// file is skipped and reported, never faked. Writes stay inside the injected
 /// Steam root; dry-run writes nothing.
 pub fn deploy_artwork_to_steam_grid(
     steam_root: Option<str>,
@@ -1710,6 +1710,72 @@ pub fn deploy_artwork_to_steam_grid(
         result.profiles = profiles.len()
     }
     move result
+}
+
+/// Steam CDN file name per artwork slot (vía AQ). Icon has no
+/// public CDN asset, so it stays local-only (honest empty).
+pub fn artwork_cdn_file(slot: ArtworkSlot) -> str {
+    match slot {
+        .Capsule => "library_600x900.jpg"
+        .Hero => "library_hero.jpg"
+        .Logo => "logo.png"
+        .Header => "header.jpg"
+        .Icon => ""
+    }
+}
+
+/// Canonical Steam CDN URLs for one slot, newest host first with
+/// the legacy host as fallback. Empty for app 0 / icon slot.
+pub fn artwork_cdn_urls(app_id: u64, slot: ArtworkSlot) -> Vec<str> {
+    let file = artwork_cdn_file(slot)
+    if app_id == 0 || file.len() == 0 {
+        return []
+    }
+    [
+        "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${app_id}/${file}",
+        "https://cdn.cloudflare.steamstatic.com/steam/apps/${app_id}/${file}",
+    ]
+}
+
+/// Downloads the CDN artwork slots into `<cache>/artwork/` (vía
+/// AQ), reusing the bounded image cache fetch (HTTPS only,
+/// JPEG/PNG magic, size cap, reactor policy untouched). Returns
+/// one `(slot, local path)` per downloaded/cached slot; slots
+/// Steam does not serve are absent, never faked. The caller
+/// deploys the paths with `deploy_artwork_to_steam_grid`.
+pub fn download_artwork_to_cache(
+    app_id: u64,
+    cache_dir: str,
+    separator: str,
+) -> Vec<(ArtworkSlot, Option<str>)>
+    needs { std.sys.Fs, http.Client }
+{
+    let out: Vec<(ArtworkSlot, Option<str>)> = []
+    if app_id == 0 || cache_dir.trim().len() == 0 {
+        return move out
+    }
+    for slot in [ArtworkSlot.Capsule, ArtworkSlot.Hero, ArtworkSlot.Logo, ArtworkSlot.Header] {
+        let file = artwork_cdn_file(slot)
+        let path = "${cache_dir}${separator}artwork${separator}${app_id}_${file}"
+        let found = false
+        for url in artwork_cdn_urls(app_id, slot) {
+            let bytes = bluestar.services.explore_online
+                .fetch_image_to_cache(
+                    url,
+                    path,
+                    separator,
+                    bluestar.services.explore_online.IMAGE_MAX_BYTES,
+                )
+            if bytes is .Some(_) {
+                found = true
+                break
+            }
+        }
+        if found {
+            out.push((slot, .Some(path)))
+        }
+    }
+    move out
 }
 
 /// `EnsureIcoPath` without the GUI image converter: an existing `.ico`
@@ -2625,6 +2691,18 @@ test "game executable discovery and ranking" {
         assert find_game_executables("", "Fixture Game").len() == 0
         assert find_game_executables("/missing", "Fixture Game").len() == 0
     }
+}
+
+test "artwork cdn urls per slot and icon stays local" {
+    let capsule = artwork_cdn_urls(730, .Capsule)
+    assert capsule.len() == 2
+    assert capsule[0] == "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/730/library_600x900.jpg"
+    assert capsule[1].contains("/steam/apps/730/library_600x900.jpg")
+    assert artwork_cdn_urls(730, .Hero)[0].ends_with("/library_hero.jpg")
+    assert artwork_cdn_urls(730, .Logo)[0].ends_with("/logo.png")
+    assert artwork_cdn_urls(730, .Header)[0].ends_with("/header.jpg")
+    assert artwork_cdn_urls(730, .Icon).len() == 0
+    assert artwork_cdn_urls(0, .Header).len() == 0
 }
 
 test "artwork deploy writes grid names per profile and skips missing" {
