@@ -189,6 +189,12 @@ pub struct Context {
     /// entry point with the `BlueStar*` name rule. `None` keeps
     /// shortcuts pointed at the game exe, like .NET.
     pub launcher_path: Option<str> = .None
+    /// This executable's own path and `$APPIMAGE` (vía U):
+    /// `updates check|install` detect the install channel
+    /// (Setup/portable/AppImage/packaged) from them instead of
+    /// assuming portable.
+    pub self_path: Option<str> = .None
+    pub appimage_path: Option<str> = .None
     /// OS user name stamped into a deployed `ReFix.ini` when the
     /// instance has no custom emulator username.
     pub user_name: Option<str> = .None
@@ -279,6 +285,7 @@ pub fn usage_lines() -> Vec<str> {
         "",
         "App / shortcuts / settings:",
         "  updates check                          BlueStar update check",
+        "  updates install --yes [--dry-run]      download, verify and apply the update",
         "  shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]",
         "  settings show                          settings (secrets redacted)",
         "  settings get <key>                     one setting (secrets redacted)",
@@ -312,7 +319,8 @@ pub fn known_commands() -> Vec<str> {
         "workshop info", "workshop support",
         "blu status", "blu activate", "blu verify",
         "shortcuts add", "settings show", "settings get", "settings set",
-        "updates check", "engine detect", "prerequisites check",
+        "updates check", "updates install",
+        "engine detect", "prerequisites check",
     ]
 }
 
@@ -1252,17 +1260,48 @@ priv fn settings_set_outcome(json: bool, tail: Vec<str>, context: Context) -> Ou
         "Set ${result.key} = ${result.value}.")
 }
 
-/// `updates check`: exact .NET fields/messages; a failed check is
-/// `unavailable`, never a fake up-to-date.
-priv fn updates_check_outcome(json: bool, context: Context) -> Outcome needs { http.Client } {
-    let command = "updates check"
-    let os = if context.os_name == "Windows" {
+priv fn updates_os(context: Context) -> bluestar.platform.TargetOs {
+    if context.os_name == "Windows" {
         bluestar.platform.TargetOs.Windows
     } else {
         bluestar.platform.TargetOs.Linux
     }
-    let flavor = bluestar.services.updates.flavor_for(os, false)
-    let check = bluestar.services.updates.check_for_updates(VERSION, flavor, context.architecture, false)
+}
+
+/// Install facts for the update commands (vía U): real channel
+/// detection from the exe path/`$APPIMAGE` instead of the old
+/// always-portable assumption.
+priv fn updates_facts(
+    context: Context,
+) -> bluestar.services.updates_apply.InstallFacts needs { std.sys.Fs } {
+    bluestar.services.updates_apply.detect_install(
+        updates_os(context),
+        context.architecture,
+        context.separator,
+        context.self_path ?? "",
+        context.appimage_path,
+        context.app_data ?? "",
+    )
+}
+
+/// `updates check`: exact .NET fields/messages; a failed check is
+/// `unavailable`, never a fake up-to-date.
+priv fn updates_check_outcome(
+    json: bool,
+    context: Context,
+) -> Outcome needs { http.Client, std.sys.Fs } {
+    let command = "updates check"
+    let os = updates_os(context)
+    let facts = updates_facts(context)
+    let flavor = bluestar.services.updates_apply.flavor_for_kind(
+        facts.kind,
+    ) ?? bluestar.services.updates.flavor_for(os, false)
+    let check = bluestar.services.updates.check_for_updates(
+        VERSION,
+        flavor,
+        context.architecture,
+        facts.kind is .Packaged,
+    )
     if check.status is .Unavailable {
         return failure(json, command, "unavailable", check.message,
             "{\"updateAvailable\":false,\"isPackaged\":false,\"latest\":null}")
@@ -1275,6 +1314,99 @@ priv fn updates_check_outcome(json: bool, context: Context) -> Outcome needs { h
     success(json, command,
         "{\"updateAvailable\":${available},\"isPackaged\":${check.is_packaged},\"latest\":${latest}}",
         check.message)
+}
+
+/// `updates install --yes [--dry-run]` (vía U): check, then the
+/// verified download + per-channel apply of
+/// `services.updates_apply`. Confirmation is explicit (`--yes`,
+/// exit 2 without it) because apply replaces this install;
+/// `--dry-run` reports the validated plan and downloads
+/// nothing. The entry point runs update commands under the
+/// strict reactor (HTTPS, no private IPs).
+priv fn updates_install_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Process } {
+    let command = "updates install"
+    let dry_run = tail.contains("--dry-run")
+    if !dry_run && !tail.contains("--yes") {
+        return failure(
+            json,
+            command,
+            "confirmation_required",
+            "Installing an update replaces this BlueStar install. Re-run with --yes to confirm, or --dry-run to preview.",
+            "null",
+        )
+    }
+    let os = updates_os(context)
+    let facts = updates_facts(context)
+    let flavor = bluestar.services.updates_apply.flavor_for_kind(
+        facts.kind,
+    ) ?? bluestar.services.updates.flavor_for(os, false)
+    let check = bluestar.services.updates.check_for_updates(
+        VERSION,
+        flavor,
+        context.architecture,
+        facts.kind is .Packaged,
+    )
+    if check.status is .Unavailable {
+        return failure(
+            json, command, "unavailable", check.message, "null",
+        )
+    }
+    if check.status is .UpToDate || check.update is .None {
+        return success(
+            json,
+            command,
+            "{\"installed\":false,\"code\":\"already_current\",\"version\":${json_string(VERSION)}}",
+            check.message,
+        )
+    }
+    let info = check.update ?? bluestar.services.updates.UpdateInfo {
+        version: "",
+        release_notes: "",
+        download_url: "",
+        file_size: 0,
+        sha256: .None,
+        published_at: "",
+        asset_name: "",
+        flavor: flavor,
+    }
+    if dry_run {
+        let plan = match (try bluestar.services.updates_apply.plan_apply(
+            facts, info,
+        )) {
+            .Ok(value) => value
+            .Err(error) => return failure(
+                json, command, error.code, error.message, "null",
+            )
+        }
+        return success(
+            json,
+            command,
+            "{\"dryRun\":true,\"version\":${json_string(plan.version)},\"asset\":${json_string(plan.asset_name)},\"kind\":${json_string(plan.kind.id())},\"downloadPath\":${json_string(plan.download_path)}}",
+            "Dry run: would download ${plan.asset_name} (${plan.file_size} bytes, SHA-256 verified) and apply it as ${plan.kind.id()}.",
+        )
+    }
+    let outcome = match (try bluestar.services.updates_apply.apply_update(
+        facts,
+        info,
+        { _progress =>
+            bluestar.services.updates_apply.ApplyControl.Continue
+        },
+    )) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json, command, error.code, error.message, "null",
+        )
+    }
+    success(
+        json,
+        command,
+        "{\"installed\":true,\"code\":${json_string(outcome.code)},\"version\":${json_string(outcome.version)},\"assetPath\":${json_string(outcome.asset_path)},\"backupDir\":${json_string(outcome.backup_dir)},\"restartProgram\":${json_string(outcome.restart_program)}}",
+        outcome.message,
+    )
 }
 
 /// Catalog summary shape: exactly the .NET `catalog search` result
@@ -4481,6 +4613,7 @@ needs {
                     "settings get" => return settings_get_outcome(json, tail, context)
                     "settings set" => return settings_set_outcome(json, tail, context)
                     "updates check" => return updates_check_outcome(json, context)
+                    "updates install" => return updates_install_outcome(json, tail, context)
                     "catalog search" => return catalog_search_outcome(json, tail, context)
                     "catalog show" => return catalog_show_outcome(json, tail, context)
                     "catalog explore" => return catalog_explore_outcome(json, tail, context)
@@ -4600,7 +4733,22 @@ test "help lists every group" {
     let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 55
+    assert known_commands().len() == 56
+}
+
+test "updates install requires confirmation, dry-run stays honest" {
+    let refused = dispatch_test(
+        ["updates", "install", "--json"], test_context(),
+    )
+    assert refused.exit_code == 2
+    assert refused.stderr.contains("\"code\":\"confirmation_required\"")
+    // Empty stub: the check fails, so dry-run reports
+    // unavailable instead of inventing a plan.
+    let dry = dispatch_test(
+        ["updates", "install", "--dry-run", "--json"], test_context(),
+    )
+    assert dry.exit_code != 0
+    assert dry.stderr.contains("\"code\":\"unavailable\"")
 }
 
 test "doctor reports real fields from the context" {

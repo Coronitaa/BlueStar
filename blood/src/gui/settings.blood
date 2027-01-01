@@ -32,10 +32,25 @@
 /// legacy `accent_id` / `secondary_color_id` fields are not
 /// resurrected. Animations stay free for everyone, as in .NET.
 ///
+/// Personal CurseForge/Nexus/Steam API keys (vía W): the Advanced rows
+/// show only whether a personal key is configured (state booleans
+/// the host fills from secure storage, never the value) and open
+/// an inline editor whose draft lives only until Save/Cancel.
+/// Saving emits `SavePersonalKey` for the host to write into
+/// secure storage (`bluestar.services.personal_keys`); the value
+/// is never persisted in settings.json, never logged (the effect
+/// log skips it) and never shown again once saved. Deleting
+/// emits `DeletePersonalKey`; the configured flag only flips when
+/// the host reports back via `SetPersonalKeyStatus`, so a failed
+/// save (e.g. Windows DPAPI not ported yet) never fakes success.
+/// The legacy `*_configured` flags in the record stay untouched:
+/// they describe the old plain settings.json values, which this
+/// screen neither reads nor writes.
+///
 /// Named gaps (host work, surfaced as `HostRequired` effects, never
-/// faked): BLU activation-code entry, API-key editing (only the
-/// configured flags from storage are shown; secret values never
-/// enter this state), the download-directory picker, the download
+/// faked): BLU activation-code entry, the default/mod.io/
+/// Thunderstore API keys (only their configured flags are shown),
+/// the download-directory picker, the download
 /// server catalog (no Blood catalog yet; `SetDownloadServerCell`
 /// is the host's way in), cache cleanup / data wipe, per-colour
 /// hex editing and reset, page-section variants, and the
@@ -146,6 +161,9 @@ pub enum Control {
     HideForceDlcWarning
     ApiKeys
     ModApiKeys
+    CurseForgeKey
+    NexusKey
+    SteamKey
     CacheCleanup
     BluActivation
 }
@@ -184,6 +202,9 @@ pub fn Control.id(control: Control) -> str {
         .HideForceDlcWarning => "hide_force_dlc_warning"
         .ApiKeys => "api_keys"
         .ModApiKeys => "mod_api_keys"
+        .CurseForgeKey => "curseforge_api_key"
+        .NexusKey => "nexusmods_api_key"
+        .SteamKey => "steam_api_key"
         .CacheCleanup => "cache_cleanup"
         .BluActivation => "blu_activation"
     }
@@ -234,6 +255,9 @@ pub fn controls(section: Section) -> Vec<Control> {
             .HideForceDlcWarning,
             .ApiKeys,
             .ModApiKeys,
+            .CurseForgeKey,
+            .NexusKey,
+            .SteamKey,
             .CacheCleanup,
         ]
     }
@@ -260,6 +284,13 @@ pub enum Effect {
     BlockedBlu { control: str, attempted: str }
     Notice { code: str, message: str }
     HostRequired { action: str }
+    /// Host writes the personal key into secure storage. The
+    /// value travels only in this effect, is kept out of the
+    /// state effect log, and the host clears it after queueing
+    /// (same treatment as the BLU activation code).
+    SavePersonalKey { provider: str, value: str }
+    /// Host deletes the personal key from secure storage.
+    DeletePersonalKey { provider: str }
     Back
 }
 
@@ -272,6 +303,8 @@ pub fn Effect.kind(effect: Effect) -> str {
         .BlockedBlu { .. } => "blocked_blu"
         .Notice { .. } => "notice"
         .HostRequired { .. } => "host_required"
+        .SavePersonalKey { .. } => "save_personal_key"
+        .DeletePersonalKey { .. } => "delete_personal_key"
         .Back => "back"
     }
 }
@@ -308,6 +341,17 @@ pub enum Msg {
     SetScheduleEndHour(i64)
     SetDownloadServerCell(i64)
     HostAction { action: str }
+    /// Opens the inline personal-key editor (`curseforge` /
+    /// `nexusmods` / `steam`); the draft always starts empty.
+    EditPersonalKey { provider: str }
+    PersonalKeyDraftChanged { value: str }
+    SavePersonalKey
+    DeletePersonalKey { provider: str }
+    CancelPersonalKeyEdit
+    /// Host report after save/delete (or at startup): status only
+    /// (`source`: `personal`/`env`/`bundled`/`none`, the source
+    /// that would win resolution; never a value).
+    SetPersonalKeyStatus { provider: str, configured: bool, source: str }
     Back
 }
 
@@ -335,6 +379,22 @@ pub struct State {
     pub focus_index: u64 = 0
     pub notice: str = ""
     pub effects: Vec<Effect> = []
+    /// Personal-key status from secure storage (host-filled,
+    /// status only — the values never enter this state).
+    pub curseforge_personal_configured: bool = false
+    pub nexus_personal_configured: bool = false
+    pub steam_personal_configured: bool = false
+    /// Effective key source per provider (`personal` > `env` >
+    /// `bundled` > `none`), host-filled like the flags above.
+    pub curseforge_key_source: str = "none"
+    pub nexus_key_source: str = "none"
+    pub steam_key_source: str = "none"
+    /// Provider whose inline editor is open (`curseforge` /
+    /// `nexusmods` / `steam`), empty when closed, plus its transient draft.
+    /// The draft is cleared on save, cancel and section change,
+    /// and is never persisted or logged.
+    pub api_key_editing: str = ""
+    pub api_key_draft: str = ""
 }
 
 pub fn default_state() -> State {
@@ -540,6 +600,9 @@ pub fn control_msg(control: Control, reverse: bool) -> Msg {
         .DownloadServer => .HostAction { action: "download_server_catalog" }
         .ApiKeys => .HostAction { action: "edit_api_keys" }
         .ModApiKeys => .HostAction { action: "edit_mod_api_keys" }
+        .CurseForgeKey => .EditPersonalKey { provider: "curseforge" }
+        .NexusKey => .EditPersonalKey { provider: "nexusmods" }
+        .SteamKey => .EditPersonalKey { provider: "steam" }
         .CacheCleanup => .HostAction { action: "clear_cache" }
         .BluActivation => .HostAction { action: "blu_activation" }
         _ => .Back
@@ -599,6 +662,21 @@ pub fn control_label(s: State, control: Control) -> str {
         )
         .ApiKeys => t(s, "String_ApiConfigHeader")
         .ModApiKeys => t(s, "String_ModApiKeysHeader")
+        .CurseForgeKey => fb(
+            s,
+            "CurseForge API key (personal)",
+            "Clave API de CurseForge (personal)",
+        )
+        .NexusKey => fb(
+            s,
+            "Nexus Mods API key (personal)",
+            "Clave API de Nexus Mods (personal)",
+        )
+        .SteamKey => fb(
+            s,
+            "Steam API key (personal, Workshop)",
+            "Clave API de Steam (personal, Workshop)",
+        )
         .CacheCleanup => t(s, "String_CacheCleanupTitle")
         .BluActivation => t_or(s, "String_BluTitle", "BLU")
     }
@@ -617,6 +695,54 @@ pub fn blu_status_label(s: State) -> str {
         .Invalid => t_or(s, "String_BluStatusInvalid", "Invalid licence")
         .ClockWrong => t_or(s, "String_BluStatusClockWrong", "Clock is wrong")
         .None => t_or(s, "String_BluStatusNone", "No BLU membership")
+    }
+}
+
+/// Personal-key row status: whether a personal key is configured
+/// plus the effective source, nothing else (never a value).
+pub fn personal_key_status_label(
+    s: State,
+    configured: bool,
+    source: str,
+) -> str {
+    match source {
+        "personal" => fb(s, "Configured (personal)", "Configurada (personal)")
+        "env" => fb(
+            s,
+            "Not configured (using environment key)",
+            "No configurada (usa la del entorno)",
+        )
+        "bundled" => fb(
+            s,
+            "Not configured (using bundled key)",
+            "No configurada (usa la bundled)",
+        )
+        _ => if configured {
+            fb(s, "Configured", "Configurada")
+        } else {
+            fb(s, "Not configured", "No configurada")
+        }
+    }
+}
+
+/// Effective key source of `provider`, per the host-filled status.
+pub fn personal_key_source(s: State, provider: str) -> str {
+    match provider {
+        "curseforge" => s.curseforge_key_source.clone()
+        "nexusmods" => s.nexus_key_source.clone()
+        "steam" => s.steam_key_source.clone()
+        _ => "none"
+    }
+}
+
+/// Whether the personal key of `provider` (`curseforge` /
+/// `nexusmods` / `steam`) is configured, per the host-filled status.
+pub fn personal_key_configured(s: State, provider: str) -> bool {
+    match provider {
+        "curseforge" => s.curseforge_personal_configured
+        "nexusmods" => s.nexus_personal_configured
+        "steam" => s.steam_personal_configured
+        _ => false
     }
 }
 
@@ -866,6 +992,23 @@ pub fn control_value(s: State, control: Control) -> str {
             }
             "${count}/5"
         }
+        // Personal keys: status only, never the value (and never
+        // the legacy settings.json flag, which is a different key).
+        .CurseForgeKey => personal_key_status_label(
+            s,
+            s.curseforge_personal_configured,
+            s.curseforge_key_source,
+        )
+        .NexusKey => personal_key_status_label(
+            s,
+            s.nexus_personal_configured,
+            s.nexus_key_source,
+        )
+        .SteamKey => personal_key_status_label(
+            s,
+            s.steam_personal_configured,
+            s.steam_key_source,
+        )
         .CacheCleanup => fb(s, "Host action", "Acción del anfitrión")
         .BluActivation => blu_status_label(s)
         _ => ""
@@ -1198,6 +1341,67 @@ priv fn cycle_schedule(mut s: State, start: bool, reverse: bool) -> Vec<Effect> 
 priv fn select_section(mut s: State, section: Section) {
     s.section = section
     s.focus_index = 0
+    // Leaving the section closes the key editor and drops the
+    // draft: a typed key must not linger in state.
+    s.api_key_editing = ""
+    s.api_key_draft = ""
+}
+
+/// Opens the inline editor for one personal key. The draft starts
+/// empty even when a key is configured: the stored value is never
+/// loaded back into the screen.
+priv fn apply_edit_personal_key(mut s: State, provider: str) -> Vec<Effect> {
+    if provider != "curseforge" && provider != "nexusmods"
+        && provider != "steam" {
+        s.notice = fb(s, "Unknown provider.", "Proveedor desconocido.")
+        return [.Notice { code: "unknown_provider", message: s.notice.clone() }]
+    }
+    s.api_key_editing = provider.clone()
+    s.api_key_draft = ""
+    s.notice = ""
+    []
+}
+
+/// Emits the save effect for the host (secure storage write) and
+/// clears the draft immediately. The configured flag does NOT
+/// flip here: the host reports back with `SetPersonalKeyStatus`
+/// once the write actually landed.
+priv fn apply_save_personal_key(mut s: State) -> Vec<Effect> {
+    let provider = s.api_key_editing.clone()
+    if provider.len() == 0 {
+        return []
+    }
+    let value = s.api_key_draft.trim().clone()
+    s.api_key_draft = ""
+    if value.len() == 0 || value == "YOUR-API-KEY" {
+        s.notice = fb(
+            s,
+            "Paste your API key first.",
+            "Pegá primero tu clave API.",
+        )
+        return [.Notice { code: "invalid_api_key", message: s.notice.clone() }]
+    }
+    s.api_key_editing = ""
+    s.notice = fb(s, "Saving API key…", "Guardando la clave API…")
+    [
+        .SavePersonalKey { provider: provider, value: value },
+        .Notice { code: "saving_personal_key", message: s.notice.clone() },
+    ]
+}
+
+priv fn apply_delete_personal_key(mut s: State, provider: str) -> Vec<Effect> {
+    if provider != "curseforge" && provider != "nexusmods"
+        && provider != "steam" {
+        s.notice = fb(s, "Unknown provider.", "Proveedor desconocido.")
+        return [.Notice { code: "unknown_provider", message: s.notice.clone() }]
+    }
+    s.api_key_editing = ""
+    s.api_key_draft = ""
+    s.notice = fb(s, "Deleting API key…", "Borrando la clave API…")
+    [
+        .DeletePersonalKey { provider: provider.clone() },
+        .Notice { code: "deleting_personal_key", message: s.notice.clone() },
+    ]
 }
 
 priv fn step_section(mut s: State, reverse: bool) {
@@ -1357,13 +1561,58 @@ priv fn apply_msg(mut s: State, move msg: Msg) -> Vec<Effect> {
             effects = [persist_effect(s, "download_server_cell_id")]
         }
         .HostAction { action } => effects = host_required(mut s, action)
-        .Back => effects = [.Back]
+        .EditPersonalKey { provider } =>
+            effects = apply_edit_personal_key(mut s, provider)
+        .PersonalKeyDraftChanged { value } => {
+            if s.api_key_editing.len() > 0 {
+                s.api_key_draft = value.clone()
+            }
+        }
+        .SavePersonalKey => effects = apply_save_personal_key(mut s)
+        .DeletePersonalKey { provider } =>
+            effects = apply_delete_personal_key(mut s, provider)
+        .CancelPersonalKeyEdit => {
+            s.api_key_editing = ""
+            s.api_key_draft = ""
+            s.notice = ""
+        }
+        .SetPersonalKeyStatus { provider, configured, source } => {
+            match provider {
+                "curseforge" => {
+                    s.curseforge_personal_configured = configured
+                    s.curseforge_key_source = source.clone()
+                }
+                "nexusmods" => {
+                    s.nexus_personal_configured = configured
+                    s.nexus_key_source = source.clone()
+                }
+                "steam" => {
+                    s.steam_personal_configured = configured
+                    s.steam_key_source = source.clone()
+                }
+                _ => {}
+            }
+        }
+        .Back => {
+            s.api_key_editing = ""
+            s.api_key_draft = ""
+            effects = [.Back]
+        }
     }
     move effects
 }
 
 pub fn on(mut s: State, move msg: Msg) -> Vec<Effect> {
-    emit(mut s, apply_msg(mut s, move msg))
+    let effects = apply_msg(mut s, move msg)
+    // The append-only effect log never retains a personal key
+    // value: `SavePersonalKey` is returned to the caller (the
+    // host queue) and kept out of `s.effects`.
+    for effect in effects {
+        if !(effect is .SavePersonalKey { .. }) {
+            s.effects.push(effect.clone())
+        }
+    }
+    move effects
 }
 
 priv fn theme_colors(s: State) -> ui.Theme {
@@ -1408,6 +1657,81 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
     }
 }
 
+/// Inline personal-key editor (Advanced): status line, an empty
+/// field for the new key (the stored value is never loaded back;
+/// `ui` has no masked field, so typed text is visible while
+/// typing, like the BLU activation code), Save, Delete when one
+/// is configured, and Cancel. The key is stored by the host in
+/// secure storage, never in settings.json.
+priv fn personal_key_editor(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    let provider = s.api_key_editing.clone()
+    let provider_name = match provider {
+        "curseforge" => "CurseForge"
+        "steam" => "Steam"
+        _ => "Nexus Mods"
+    }
+    let configured = personal_key_configured(s, provider)
+    v.col(
+        "personal-key-editor",
+        ui.Box {
+            gap: 8.0,
+            style: v.style(ui.Style {
+                radius: s.theme.radius,
+                bg: .Some(theme.surface),
+                border_w: 1.0,
+                border: .Some(theme.accent),
+                pad: ui.Insets.all(12.0),
+            }),
+        },
+    ) { mut v =>
+        v.text(
+            "personal-key-title",
+            fb(
+                s,
+                "${provider_name} API key (personal)",
+                "Clave API de ${provider_name} (personal)",
+            ),
+            v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
+        )
+        v.text(
+            "personal-key-status",
+            "${personal_key_status_label(s, configured, personal_key_source(s, provider))} · ${if provider == "steam" {
+                fb(s, "Stored in secure storage, never in settings.json. A personal key wins over the environment key and enables Workshop text search.", "Se guarda en secure storage, nunca en settings.json. La clave personal gana sobre la del entorno y habilita la búsqueda de texto de Workshop.")
+            } else {
+                fb(s, "Stored in secure storage, never in settings.json. A personal key wins over the environment and the bundled key.", "Se guarda en secure storage, nunca en settings.json. La clave personal gana sobre la del entorno y la bundled.")
+            }}",
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        v.field(
+            "personal-key-field",
+            fb(s, "Paste your API key", "Pegá tu clave API"),
+            s.api_key_draft,
+            ui.FieldSpec { w: .Fixed { pt: 420.0 } },
+            |move value| .PersonalKeyDraftChanged { value: move value },
+        )
+        v.row("personal-key-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.button(
+                "personal-key-save",
+                fb(s, "Save key", "Guardar clave"),
+                .SavePersonalKey,
+            )
+            if configured {
+                v.button(
+                    "personal-key-delete",
+                    fb(s, "Delete key", "Borrar clave"),
+                    .DeletePersonalKey { provider: provider.clone() },
+                )
+            }
+            v.button(
+                "personal-key-cancel",
+                t_or(s, "String_Cancel", "Cancel"),
+                .CancelPersonalKeyEdit,
+            )
+        }
+    }
+}
+
 priv fn section_panel(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
     v.col("section-${s.section.id()}", ui.Box { gap: 10.0 }) { mut v =>
@@ -1433,6 +1757,9 @@ priv fn section_panel(mut v: ui.View<Msg>, s: State) {
         let rows = controls(s.section)
         for i in 0..rows.len() {
             control_row(mut v, s, rows[i], i == s.focus_index)
+        }
+        if s.section is .Advanced && s.api_key_editing.len() > 0 {
+            personal_key_editor(mut v, s)
         }
         if s.notice.len() > 0 {
             v.text(
@@ -1794,4 +2121,151 @@ test "settings gui set accent and secondary colour by id with BLU gate" {
     assert member.theme.secondary == "#FACC15"
     let unknown = on(mut member, .SetAccentColour { id: "nope" })
     assert has_kind(unknown, "notice")
+}
+
+test "settings gui personal api keys show status only and emit host effects" {
+    let s = fixture_state("es", false)
+    // Estado inicial: no configuradas, sin valor en ninguna fila.
+    assert control_value(s, .CurseForgeKey) == "No configurada"
+    assert control_value(s, .NexusKey) == "No configurada"
+    assert control_value(s, .SteamKey) == "No configurada"
+    assert control_msg(.CurseForgeKey, false)
+        == .EditPersonalKey { provider: "curseforge" }
+    assert control_msg(.NexusKey, false)
+        == .EditPersonalKey { provider: "nexusmods" }
+    assert control_msg(.SteamKey, false)
+        == .EditPersonalKey { provider: "steam" }
+    assert controls(.Advanced).contains(.CurseForgeKey)
+    assert controls(.Advanced).contains(.NexusKey)
+    assert controls(.Advanced).contains(.SteamKey)
+
+    // Abrir el editor: draft vacío aunque ya hubiera una guardada.
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "curseforge", configured: true, source: "personal",
+    })
+    assert control_value(s, .CurseForgeKey) == "Configurada (personal)"
+    let _ = on(mut s, .SelectSection(.Advanced))
+    let open_effects = on(mut s, .EditPersonalKey { provider: "curseforge" })
+    assert open_effects.len() == 0
+    assert s.api_key_editing == "curseforge"
+    assert s.api_key_draft == ""
+
+    // Guardar vacío o placeholder: aviso, sin efecto de guardado.
+    let empty = on(mut s, .SavePersonalKey)
+    assert !has_kind(empty, "save_personal_key")
+    assert has_kind(empty, "notice")
+    let _ = on(mut s, .PersonalKeyDraftChanged { value: "YOUR-API-KEY" })
+    let placeholder = on(mut s, .SavePersonalKey)
+    assert !has_kind(placeholder, "save_personal_key")
+    assert s.api_key_draft == ""
+
+    // Guardar válido: efecto al host con el valor recortado, draft
+    // limpio, flag sin tocar hasta que el host confirme, y el log
+    // de efectos no retiene el valor.
+    let _ = on(mut s, .PersonalKeyDraftChanged {
+        value: "  fixture-personal-key  ",
+    })
+    let saved = on(mut s, .SavePersonalKey)
+    assert has_kind(saved, "save_personal_key")
+    assert !has_kind(saved, "persist_settings")
+    if saved[0] is .SavePersonalKey { provider, value } {
+        assert provider == "curseforge"
+        assert value == "fixture-personal-key"
+    } else {
+        assert false
+    }
+    assert s.api_key_draft == ""
+    assert s.api_key_editing == ""
+    assert !s.notice.contains("fixture-personal-key")
+    for effect in s.effects {
+        assert !(effect is .SavePersonalKey { .. })
+    }
+    // El record persistible tampoco lleva la clave ni sube el flag
+    // legacy de settings.json.
+    assert !s.settings.curseforge_key_configured
+    let json = bluestar.storage.save_settings_json(.None, s.settings, .None)?
+    assert !json.contains("fixture-personal-key")
+
+    // El host confirma: recién ahí cambia el estado visible.
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "nexusmods", configured: true, source: "personal",
+    })
+    assert control_value(s, .NexusKey) == "Configurada (personal)"
+
+    // Borrar emite el efecto y el estado cae con la confirmación.
+    let deleted = on(mut s, .DeletePersonalKey { provider: "nexusmods" })
+    assert has_kind(deleted, "delete_personal_key")
+    assert control_value(s, .NexusKey) == "Configurada (personal)"
+    // Tras borrar, la fuente cae a la del entorno si la hay.
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "nexusmods", configured: false, source: "env",
+    })
+    assert control_value(s, .NexusKey)
+        == "No configurada (usa la del entorno)"
+
+    // Steam sigue el mismo patrón: estado solo, sin valor, y tras
+    // borrar la fuente cae a la del entorno (sin bundled).
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "steam", configured: false, source: "env",
+    })
+    assert control_value(s, .SteamKey)
+        == "No configurada (usa la del entorno)"
+    let _ = on(mut s, .EditPersonalKey { provider: "steam" })
+    assert s.api_key_editing == "steam"
+    assert s.api_key_draft == ""
+    let _ = on(mut s, .PersonalKeyDraftChanged {
+        value: "fixture-steam-personal",
+    })
+    let steam_saved = on(mut s, .SavePersonalKey)
+    assert has_kind(steam_saved, "save_personal_key")
+    if steam_saved[0] is .SavePersonalKey { provider, value } {
+        assert provider == "steam"
+        assert value == "fixture-steam-personal"
+    } else {
+        assert false
+    }
+    assert s.api_key_draft == "" && s.api_key_editing == ""
+    assert !s.notice.contains("fixture-steam-personal")
+    for effect in s.effects {
+        assert !(effect is .SavePersonalKey { .. })
+    }
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "steam", configured: true, source: "personal",
+    })
+    assert control_value(s, .SteamKey) == "Configurada (personal)"
+    let steam_deleted = on(mut s, .DeletePersonalKey { provider: "steam" })
+    assert has_kind(steam_deleted, "delete_personal_key")
+    assert control_value(s, .SteamKey) == "Configurada (personal)"
+    let _ = on(mut s, .SetPersonalKeyStatus {
+        provider: "steam", configured: false, source: "env",
+    })
+    assert control_value(s, .SteamKey)
+        == "No configurada (usa la del entorno)"
+
+    // Cancelar y cambiar de sección descartan el draft.
+    let _ = on(mut s, .EditPersonalKey { provider: "nexusmods" })
+    let _ = on(mut s, .PersonalKeyDraftChanged { value: "fixture-draft" })
+    let _ = on(mut s, .CancelPersonalKeyEdit)
+    assert s.api_key_draft == "" && s.api_key_editing == ""
+    let _ = on(mut s, .EditPersonalKey { provider: "nexusmods" })
+    let _ = on(mut s, .PersonalKeyDraftChanged { value: "fixture-draft" })
+    let _ = on(mut s, .SelectSection(.General))
+    assert s.api_key_draft == "" && s.api_key_editing == ""
+
+    // Provider desconocido: aviso honesto, sin editor.
+    let unknown = on(mut s, .EditPersonalKey { provider: "modio" })
+    assert has_kind(unknown, "notice")
+    assert s.api_key_editing == ""
+
+    // El editor renderiza en Advanced sin mostrar ningún valor.
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    let _ = dispatch(mut w, mut s, .SelectSection(.Advanced), mut shell)
+    let _ = dispatch(
+        mut w, mut s, .EditPersonalKey { provider: "curseforge" }, mut shell)
+    assert w.a11y.speak(
+        ui.key("root").child("settings").child("settings-body")
+            .child("section-scroll").child("section-advanced")
+            .child("personal-key-editor").child("personal-key-status"),
+    ).contains("Configurada")
 }

@@ -1,4 +1,4 @@
-# WebView2Loader.dll — aviso de licencia (texto completo pendiente)
+# WebView2Loader.dll — aviso de licencia
 
 Este portable Windows incluye **WebView2Loader.dll**, el loader del
 runtime Microsoft Edge WebView2, junto a `bluestar.exe` (el shim
@@ -11,22 +11,21 @@ disponible).
   (`blood/tools/build-webview-native.ps1` lo extrae a
   `blood/native/webview/vendor/<arch>/`, gitignored; el packaging lo
   copia desde ahí o desde `-WebView2Loader`).
-- Licencia de redistribución: **BSD-3-Clause** (Microsoft), según
-  consta en `docs/WEBVIEW2_BRIDGE.md`.
+- Licencia de redistribución: **BSD-3-Clause** (Microsoft).
 
-## Brecha conocida
+## Texto completo vendorizado (vía V, 2026-12-31)
 
-En este repositorio todavía no está vendorizado el texto completo
-BSD-3-Clause con el aviso de copyright de Microsoft tal como lo
-distribuye el paquete NuGet. Este archivo es solo una referencia
-honesta, **no** el texto de la licencia: no inventarlo ni copiar el
-de otro proyecto.
+El paquete NuGet oficial trae el texto completo en su raíz
+(`LICENSE.txt`, declarado en el nuspec). Se vendorizó sin modificar
+en `blood/tools/licenses/WebView2Loader/LICENSE.txt`:
 
-Para cerrar la brecha: `build-webview-native.ps1` ya busca un archivo
-`LICENSE*` en la raíz del paquete NuGet extraído y, si existe, lo
-deja en `blood/native/webview/vendor/LICENSE-WebView2Loader.txt`;
-el packaging lo copia a `licenses/` del portable cuando está. Si el
-paquete no trae texto, hay que vendorizar el oficial en
-`blood/tools/licenses/WebView2Loader/` (los scripts también buscan
-ahí). Con `-StrictLicenses` el packaging Windows falla mientras solo
-viaje este aviso.
+- SHA-256 `0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55`
+- Fuente: `microsoft.web.webview2.1.0.2903.40.nupkg` de
+  https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/
+  (SHA-256 del paquete
+  `ef128016dd1e51c59178c827ed5b8aa3322c57afa8675d930f8109505542ad74`)
+
+El packaging lo copia a `licenses/` del portable y marca el
+componente `full-text`; con `-StrictLicenses` ya no falla por
+WebView2Loader. Al subir la versión del NuGet, re-extraer el
+`LICENSE.txt` del paquete nuevo y actualizar estos hashes.

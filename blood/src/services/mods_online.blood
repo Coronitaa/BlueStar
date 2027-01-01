@@ -17,6 +17,27 @@
 /// URLs, except mod.io validation where the API demands `api_key` in
 /// the query (that spec must be redacted before logging, see
 /// `redacted_url`). The Nexus `nxm` token is never echoed either.
+/// Nexus search (vía W) uses the GraphQL v2 endpoint on the same
+/// host (`POST /v2/graphql`, `mods(filter, offset, count)`): the v1
+/// REST API has no documented text-search endpoint (only feeds and
+/// metadata by id), while v2 accepts the personal API key in the
+/// same `apikey` header. Search requires that key here even though
+/// v2 also answers anonymously: the key identifies the application
+/// per Nexus' API acceptable-use policy and unlocks viewer-relative
+/// fields; without one the caller gets `missing_api_key`, never an
+/// anonymous request. Downloads still need the manual `nxm` link
+/// (or Premium); search results are not directly installable.
+/// Workshop text search is the one Steam call that needs a key:
+/// Valve documents `IPublishedFileService/QueryFiles` with a required
+/// user Web API key (`search_text`, query_type 12), while
+/// `ISteamRemoteStorage/GetPublishedFileDetails` (metadata by id) is
+/// keyless. So search takes the user's own optional Steam key
+/// (`ApiKeyProvider.Steam`, personal in secure storage or
+/// `BLUESTAR_STEAM_API_KEY`) in the
+/// `x-webapi-key` header Valve allows instead of the `key` query
+/// parameter; without it, id/URL lookup keeps working keyless and
+/// text search answers `missing_api_key`. No bundled Steam key is
+/// ever shipped: a user key is personal to its Steam account.
 /// Failures are structured `ModsError` codes (`missing_api_key`,
 /// `invalid_api_key`, `rate_limited`, `not_found`,
 /// `provider_unavailable`, `download_failed`,
@@ -146,16 +167,18 @@ pub const USER_AGENT: str = "BlueStar-ModManager/1.0"
 
 // ── API keys ─────────────────────────────────────────────────────────
 
-/// Providers with an API key (`ModApiProvider` in .NET). Thunderstore
-/// reading is public; its token only validates the account. mod.io has
-/// key management only — no search/download service exists in .NET, so
-/// none is invented here.
+/// Providers with an API key (`ModApiProvider` in .NET, plus Steam
+/// for Workshop text search — .NET had no text search to key).
+/// Thunderstore reading is public; its token only validates the
+/// account. mod.io has key management only — no search/download
+/// service exists in .NET, so none is invented here.
 @derive(Copy, Eq, Show)
 pub enum ApiKeyProvider {
     CurseForge
     NexusMods
     ModIo
     Thunderstore
+    Steam
 }
 
 pub fn ApiKeyProvider.id(provider: ApiKeyProvider) -> str {
@@ -164,6 +187,7 @@ pub fn ApiKeyProvider.id(provider: ApiKeyProvider) -> str {
         .NexusMods => "nexusmods"
         .ModIo => "modio"
         .Thunderstore => "thunderstore"
+        .Steam => "steam"
     }
 }
 
@@ -174,6 +198,7 @@ pub fn ApiKeyProvider.env_name(provider: ApiKeyProvider) -> str {
         .NexusMods => "BLUESTAR_NEXUSMODS_API_KEY"
         .ModIo => "BLUESTAR_MODIO_API_KEY"
         .Thunderstore => "BLUESTAR_THUNDERSTORE_API_KEY"
+        .Steam => "BLUESTAR_STEAM_API_KEY"
     }
 }
 
@@ -188,6 +213,7 @@ pub fn ApiKeyProvider.default_base_url(provider: ApiKeyProvider) -> str {
         .NexusMods => "https://api.nexusmods.com/v1"
         .ModIo => "https://api.mod.io/v1"
         .Thunderstore => "https://thunderstore.io/api"
+        .Steam => "https://api.steampowered.com"
     }
 }
 
@@ -203,6 +229,7 @@ pub fn api_base_url_allowed(provider: ApiKeyProvider, url: str) -> bool {
         .NexusMods => host == "api.nexusmods.com"
         .ModIo => host == "api.mod.io" || host.ends_with(".modapi.io")
         .Thunderstore => host == "thunderstore.io"
+        .Steam => host == "api.steampowered.com"
     }
 }
 
@@ -290,6 +317,16 @@ pub fn validate_key_request(
             [
                 accept,
                 ("Authorization", "Bearer ${key}"),
+                ("User-Agent", USER_AGENT),
+            ],
+        )
+        // Cheapest call that actually needs the key: a total-only
+        // QueryFiles. A keyless endpoint would validate nothing.
+        .Steam => get_spec(
+            "${base}/IPublishedFileService/QueryFiles/v1/?query_type=12&appid=480&search_text=BlueStar&numperpage=1&totalonly=true",
+            [
+                accept,
+                ("x-webapi-key", key.clone()),
                 ("User-Agent", USER_AGENT),
             ],
         )
@@ -2065,7 +2102,7 @@ pub fn curseforge_download_and_install(
     install_downloaded(context, downloaded, allow_low_confidence)?
 }
 
-// ── Nexus Mods (nxm + metadata, no search API) ───────────────────────
+// ── Nexus Mods (GraphQL v2 search + nxm/metadata v1) ─────────────────
 
 @derive(Eq)
 pub struct NexusNxmLink {
@@ -2087,6 +2124,19 @@ pub struct NexusModInfo {
     pub game_domain: str
     pub total_downloads: i64
     pub endorsement_count: i64
+    /// Mod version when the source carries it (GraphQL `version`,
+    /// v1 `version`); empty when unknown.
+    pub version: str = ""
+    /// Last-update stamp as the source spells it (GraphQL
+    /// `updatedAt`); empty from v1 metadata.
+    pub updated_at: str = ""
+}
+
+/// One page of GraphQL search results plus the upstream total
+/// (`totalCount`), so the browser can paginate honestly.
+pub struct NexusSearchResult {
+    pub mods: Vec<NexusModInfo>
+    pub total_count: i64
 }
 
 pub struct NexusFileInfo {
@@ -2242,7 +2292,7 @@ priv fn nexus_key(key: Option<str>) -> str
         .Some(value) => value.clone()
         .None => fail err(
             "missing_api_key",
-            "Nexus Mods needs an API key to resolve downloads. Add one in Settings (or set BLUESTAR_NEXUSMODS_API_KEY).",
+            "Nexus Mods needs an API key to search and resolve downloads. Add one in Settings (or set BLUESTAR_NEXUSMODS_API_KEY).",
         )
     }
 }
@@ -2299,6 +2349,203 @@ pub fn nexus_resolve_domain(
     }
 }
 
+/// Text search over one game domain (GraphQL v2). `query` empty or
+/// absent browses the domain; `category` is the Nexus category
+/// *name* (`categoryName` filter — v2 has no id-keyed category
+/// filter) and `tag` a tag name; both AND with the rest. `count`
+/// is clamped to the upstream page cap (80) in the request builder,
+/// so callers must paginate with a page size of at most 80 or rows
+/// would be skipped between pages.
+pub struct NexusSearch {
+    pub domain: str
+    pub query: Option<str> = .None
+    pub category: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub sort_by: str = ""
+    pub offset: u64 = 0
+    pub count: u64 = 50
+}
+
+/// GraphQL endpoint derived from the (allowlisted) v1 base URL:
+/// same host, `/v2/graphql` instead of `/v1`, so a personal base
+/// override can never send the key to a third party.
+pub fn nexus_graphql_url(base_url: str) -> str {
+    let base = nexus_base(base_url)
+    let origin = if base.ends_with("/v1") {
+        base[0..base.len() - 3].clone()
+    } else {
+        base.clone()
+    }
+    "${origin}/v2/graphql"
+}
+
+/// Sort literal for the GraphQL document, chosen from an allowlist
+/// (never interpolated from user text). Empty means "no sort
+/// argument": relevance/default upstream ordering. `name` has no
+/// verified `ModsSort` member, so it also falls back to default
+/// instead of inventing a field.
+priv fn nexus_sort_literal(sort_by: str) -> str {
+    match lower(sort_by.trim()) {
+        "downloads" | "descargas" => ", sort: [{downloads: {direction: DESC}}]"
+        "endorsements" | "popularity" | "popular" | "rating"
+        | "calificación" | "calificacion" => {
+            ", sort: [{endorsements: {direction: DESC}}]"
+        }
+        "updated" | "actualizado" | "newest" | "recent" => {
+            ", sort: [{updatedAt: {direction: DESC}}]"
+        }
+        _ => ""
+    }
+}
+
+priv fn nexus_filter_entry(field: str, value: str, op: Option<str>) -> str {
+    let operator = match op {
+        .Some(name) => ",\"op\":${json_string(name)}"
+        .None => ""
+    }
+    "\"${field}\":[{\"value\":${json_string(value)}${operator}}]"
+}
+
+/// The GraphQL search request: POST JSON with the filter as
+/// variables (user text only ever travels JSON-escaped inside
+/// `variables`, never spliced into the document). The personal key
+/// rides in the `apikey` header, exactly like v1; it is in neither
+/// the URL nor the body, so the spec is safe to describe in logs
+/// as long as headers stay unlogged (the transport rule).
+pub fn nexus_search_request(
+    base_url: str,
+    key: str,
+    search: NexusSearch,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    let domain = lower(search.domain.trim())
+    let count = if search.count == 0 {
+        50
+    } else if search.count > 80 {
+        80
+    } else {
+        search.count
+    }
+    let filters: Vec<str> = [
+        nexus_filter_entry("gameDomainName", domain, .Some("EQUALS")),
+    ]
+    if search.query is .Some(query) && query.trim().len() > 0 {
+        filters.push(nexus_filter_entry("name", query.trim(), .Some("WILDCARD")))
+    }
+    if search.category is .Some(category) && category.trim().len() > 0
+        && !eq_ci(category.trim(), "All") {
+        filters.push(nexus_filter_entry("categoryName", category.trim(), .None))
+    }
+    if search.tag is .Some(tag) && tag.trim().len() > 0
+        && !eq_ci(tag.trim(), "All") {
+        filters.push(nexus_filter_entry("tag", tag.trim(), .None))
+    }
+    let document = "query BlueStarNexusSearch($$filter: ModsFilter, $$offset: Int, $$count: Int) { mods(filter: $$filter${nexus_sort_literal(search.sort_by)}, offset: $$offset, count: $$count) { totalCount nodes { modId name summary author version pictureUrl downloads endorsements updatedAt } } }"
+    let body = "{\"query\":${json_string(document)},\"variables\":{\"filter\":{\"op\":\"AND\",${std.text.join(filters, ",")}},\"offset\":${search.offset},\"count\":${count}}}"
+    let headers = nexus_headers(key)
+    headers.push(("Content-Type", "application/json"))
+    spec("POST", nexus_graphql_url(base_url), headers, .Some(body))
+}
+
+/// GraphQL answers errors with HTTP 200 and an `errors` array.
+/// Classifies without echoing the server message (it may quote the
+/// query): auth-shaped messages are `invalid_api_key`, rate-shaped
+/// `rate_limited`, anything else `provider_unavailable`. `None`
+/// when the payload carries no errors.
+priv fn nexus_graphql_error(
+    body: str,
+) -> Option<bluestar.services.mods.ModsError> {
+    let errors = child_array(parse_json(body), "errors")
+    if errors.len() == 0 {
+        return .None
+    }
+    let message = lower(child_str_or(errors[0], "message", ""))
+    if message.contains("unauthenticated") || message.contains("unauthorized")
+        || message.contains("api key") || message.contains("apikey")
+        || message.contains("invalid key") {
+        return .Some(err(
+            "invalid_api_key",
+            "Nexus Mods rejected the API key. Check the key in Settings.",
+        ))
+    }
+    if message.contains("rate") && message.contains("limit") {
+        return .Some(err(
+            "rate_limited",
+            "Nexus Mods rate-limited the request. Wait and retry.",
+        ))
+    }
+    .Some(err(
+        "provider_unavailable",
+        "Nexus Mods could not answer the search. Try again later.",
+    ))
+}
+
+/// Parses a GraphQL search payload (`data.mods.nodes` +
+/// `totalCount`). Nodes without a positive `modId` or a name are
+/// dropped; a malformed payload reads as an empty page with total
+/// 0 (the `errors` case is classified before this runs).
+pub fn parse_nexus_search(body: str, domain: str) -> NexusSearchResult {
+    let root = parse_json(body)
+    let data = child(root, "data") ?? JsonValue.Null
+    let mods = child(data, "mods") ?? JsonValue.Null
+    let found: Vec<NexusModInfo> = []
+    for item in child_array(mods, "nodes") {
+        let mod_id = child_i64(item, "modId") ?? 0
+        let name = child_str(item, "name")
+        if mod_id <= 0 || name is .None || (name ?? "").trim().len() == 0 {
+            continue
+        }
+        found.push(NexusModInfo {
+            mod_id: mod_id.to_u64(),
+            name: name ?? "",
+            summary: child_str_or(item, "summary", ""),
+            description: "",
+            author: child_str_or(item, "author", ""),
+            picture_url: child_str(item, "pictureUrl"),
+            game_domain: lower(domain.trim()),
+            total_downloads: child_i64_or(item, "downloads", 0),
+            endorsement_count: child_i64_or(item, "endorsements", 0),
+            version: child_str_or(item, "version", ""),
+            updated_at: child_str_or(item, "updatedAt", ""),
+        })
+    }
+    NexusSearchResult {
+        mods: found,
+        total_count: child_i64_or(mods, "totalCount", 0),
+    }
+}
+
+/// Searches one Nexus game domain behind the BLU gate. The domain
+/// comes from `nexus_resolve_domain` (known AppId map or slug
+/// probe); an empty domain is `invalid_argument` before any
+/// network work, and a missing key is `missing_api_key` — the
+/// anonymous GraphQL path is deliberately not used (see the module
+/// header).
+pub fn nexus_search(
+    membership: bluestar.core.blu.BluMembership,
+    base_url: str,
+    key: Option<str>,
+    search: NexusSearch,
+) -> NexusSearchResult
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    if search.domain.trim().len() == 0 {
+        fail err(
+            "invalid_argument",
+            "Nexus Mods search needs a game domain for this title.",
+        )
+    }
+    let api_key = nexus_key(key)?
+    let body = fetch_text(
+        "Nexus Mods",
+        nexus_search_request(base_url, api_key, search),
+    )?
+    if nexus_graphql_error(body) is .Some(error) {
+        fail error
+    }
+    parse_nexus_search(body, search.domain)
+}
+
 pub fn nexus_mod_request(
     base_url: str,
     key: str,
@@ -2323,6 +2570,7 @@ pub fn parse_nexus_mod(body: str, domain: str, mod_id: u64) -> NexusModInfo {
         game_domain: domain.clone(),
         total_downloads: child_i64_or(root, "mod_downloads", 0),
         endorsement_count: child_i64_or(root, "endorsement_count", 0),
+        version: child_str_or(root, "version", ""),
     }
 }
 
@@ -2573,6 +2821,10 @@ pub struct WorkshopItem {
     pub file_url: Option<str>
     pub file_name: Option<str>
     pub hcontent_file: Option<str>
+    /// Current subscribers when the payload carries them
+    /// (QueryFiles search; by-id details may omit them). 0 =
+    /// unknown, never a fabricated count.
+    pub subscriptions: i64 = 0
 }
 
 pub struct WorkshopSummary {
@@ -2771,26 +3023,48 @@ priv fn workshop_details_items(body: str) -> Vec<JsonValue> {
     child_array(response ?? .Null, "publishedfiledetails")
 }
 
-/// Parses one item detail; `result != 1` (missing/private) is `None`.
-/// Numbers are accepted as JSON numbers or strings.
-pub fn parse_workshop_item(body: str, published_file_id: u64) -> Option<WorkshopItem> {
-    let items = workshop_details_items(body)
-    if items.len() == 0 {
+/// One item from a `publishedfiledetails` entry. `result != 1`
+/// (missing/private) is `None` when the field is present; by-id
+/// details always carry it, search entries do too, but a payload
+/// without it is read on its other fields. Numbers are accepted as
+/// JSON numbers or strings; the description falls back through
+/// `short_description` (QueryFiles with `return_short_description`)
+/// and `file_description`.
+priv fn workshop_item_from_json(
+    item: JsonValue,
+    fallback_id: u64,
+) -> Option<WorkshopItem> {
+    let result = child_i64(item, "result")
+    if result is .Some(code) && code != 1 {
         return .None
     }
-    let item = items[0].clone()
-    if child_i64_or(item, "result", 0) != 1 {
+    let id_text = child_str(item, "publishedfileid")
+    let parsed_id: Option<u64> = if id_text is .Some(text) {
+        bluestar.storage.parse_decimal_u64(text.trim())
+    } else {
+        let numeric = child_i64(item, "publishedfileid")
+        if numeric is .Some(n) && n > 0 {
+            .Some(n.to_u64())
+        } else {
+            .None
+        }
+    }
+    let published_file_id = parsed_id ?? fallback_id
+    if published_file_id == 0 {
         return .None
     }
     let app_id = child_i64(item, "consumer_app_id")
         ?? child_i64_or(item, "creator_app_id", 0)
     let file_url = child_str(item, "file_url")
     let file_name = child_str(item, "filename")
+    let description = child_str(item, "description")
+        ?? child_str(item, "short_description")
+        ?? child_str_or(item, "file_description", "")
     .Some(WorkshopItem {
         published_file_id: published_file_id,
         app_id: if app_id > 0 { app_id.to_u64() } else { 0 },
         title: child_str_or(item, "title", ""),
-        description: child_str_or(item, "description", ""),
+        description: description,
         preview_url: child_str(item, "preview_url"),
         file_size_bytes: child_i64_or(item, "file_size", 0),
         author: child_str_or(item, "creator", ""),
@@ -2806,7 +3080,17 @@ pub fn parse_workshop_item(body: str, published_file_id: u64) -> Option<Workshop
             .None
         },
         hcontent_file: child_str(item, "hcontent_file"),
+        subscriptions: child_i64_or(item, "subscriptions", 0),
     })
+}
+
+/// Parses one item detail; `result != 1` (missing/private) is `None`.
+pub fn parse_workshop_item(body: str, published_file_id: u64) -> Option<WorkshopItem> {
+    let items = workshop_details_items(body)
+    if items.len() == 0 {
+        return .None
+    }
+    workshop_item_from_json(items[0].clone(), published_file_id)
 }
 
 pub fn parse_workshop_ugc_url(body: str) -> Option<str> {
@@ -2927,6 +3211,145 @@ pub fn workshop_summaries(
         start += 100
     }
     move summaries
+}
+
+/// Text search over one app's Workshop (`QueryFiles`). `page` is
+/// 0-based like the GUI browser; Valve's `page` parameter is 1-based
+/// with an upper limit of 1000. An empty `query` browses by trend
+/// (query_type 3, 7 days) instead of text relevance (query_type 12).
+/// `tag` maps to one `requiredtags` entry (Workshop tags are
+/// per-game strings, so the GUI category field is the filter).
+pub struct WorkshopSearch {
+    pub app_id: u64 = 0
+    pub query: str = ""
+    pub page: u64 = 0
+    pub page_size: u64 = 50
+    pub tag: Option<str> = .None
+}
+
+pub struct WorkshopSearchResult {
+    pub items: Vec<WorkshopItem>
+    pub total_count: i64
+    pub next_cursor: Option<str>
+}
+
+priv fn workshop_search_page_size(page_size: u64) -> u64 {
+    if page_size == 0 {
+        return 50
+    }
+    if page_size > 100 {
+        return 100
+    }
+    page_size
+}
+
+/// `QueryFiles` request. The personal key rides in the
+/// `x-webapi-key` header, never in the URL, so the spec is safe to
+/// log after the usual redaction. `filetype=0` is individual items
+/// (not collections/artwork/guides). `return_details=true` is not
+/// optional decoration: Valve documents that once any other
+/// `return_*` flag is set, the default detail set (title,
+/// subscriptions, ...) is omitted unless `return_details` asks
+/// for it back.
+pub fn workshop_search_request(
+    key: str,
+    search: WorkshopSearch,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    let page = if search.page > 999 { 1000 } else { search.page + 1 }
+    let url = "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/?appid=${search.app_id}&filetype=0&page=${page}&numperpage=${workshop_search_page_size(search.page_size)}&return_details=true&return_short_description=true&return_previews=true"
+    if search.query.trim().len() > 0 {
+        url = "${url}&query_type=12&search_text=${url_escape(search.query.trim())}"
+    } else {
+        url = "${url}&query_type=3&days=7"
+    }
+    if search.tag is .Some(tag) && tag.trim().len() > 0
+        && !eq_ci(tag.trim(), "All") {
+        url = "${url}&requiredtags[0]=${url_escape(tag.trim())}"
+    }
+    get_spec(
+        url,
+        [
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/json"),
+            ("x-webapi-key", key.clone()),
+        ],
+    )
+}
+
+/// Parses a `QueryFiles` payload: `response.total`,
+/// `response.next_cursor` and the `publishedfiledetails` entries
+/// (same item shape as the by-id endpoint). Entries without a
+/// usable id or with `result != 1` are dropped; a missing total
+/// falls back to the page size, never an invented grand total.
+pub fn parse_workshop_search(body: str) -> WorkshopSearchResult {
+    let root = parse_json(body)
+    let response = child(root, "response")
+    let items: Vec<WorkshopItem> = []
+    for entry in workshop_details_items(body) {
+        let item = workshop_item_from_json(entry, 0)
+        if item is .Some(value) && value.title.trim().len() > 0 {
+            items.push(value.clone())
+        }
+    }
+    let total = if response is .Some(inner) {
+        child_i64(inner, "total") ?? 0
+    } else {
+        0
+    }
+    let next_cursor: Option<str> = if response is .Some(inner) {
+        child_str(inner, "next_cursor")
+    } else {
+        Option<str>.None
+    }
+    WorkshopSearchResult {
+        items: items.clone(),
+        total_count: if total > 0 { total } else { items.len().to_i64() },
+        next_cursor: if next_cursor is .Some(cursor)
+            && cursor.trim().len() > 0 {
+            next_cursor
+        } else {
+            .None
+        },
+    }
+}
+
+/// Text search, BLU-gated like every provider search. Valve
+/// requires a user Web API key for `QueryFiles`, so without the
+/// user's own key this answers `missing_api_key` before any network
+/// work (by-id metadata stays keyless). An invalid key surfaces as
+/// `invalid_api_key` through the shared status classification.
+pub fn workshop_search(
+    membership: bluestar.core.blu.BluMembership,
+    key: Option<str>,
+    search: WorkshopSearch,
+) -> WorkshopSearchResult
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    if search.app_id == 0 {
+        fail err(
+            "invalid_argument",
+            "Workshop search needs the game app id.",
+        )
+    }
+    if search.page > 999 {
+        fail err(
+            "invalid_argument",
+            "Workshop search pages stop at 1000; narrow the search text.",
+        )
+    }
+    let api_key = match usable_key(key) {
+        .Some(value) => value.clone()
+        .None => fail err(
+            "missing_api_key",
+            "Workshop text search needs a personal Steam Web API key (Valve requires one for QueryFiles). Create one at steamcommunity.com/dev/apikey and add it in Settings (or set BLUESTAR_STEAM_API_KEY), or paste a workshop item id or URL, which needs no key.",
+        )
+    }
+    let body = fetch_text(
+        "Steam Workshop",
+        workshop_search_request(api_key, search),
+    )?
+    parse_workshop_search(body)
 }
 
 /// Classifies DepotDownloader/SteamCMD stdout for the pubfile route:
@@ -4082,6 +4505,14 @@ test "api key precedence, placeholder, allowlist and validation builders" {
     assert ApiKeyProvider.NexusMods.env_name() == "BLUESTAR_NEXUSMODS_API_KEY"
     assert ApiKeyProvider.ModIo.env_name() == "BLUESTAR_MODIO_API_KEY"
     assert ApiKeyProvider.Thunderstore.env_name() == "BLUESTAR_THUNDERSTORE_API_KEY"
+    assert ApiKeyProvider.Steam.env_name() == "BLUESTAR_STEAM_API_KEY"
+    assert ApiKeyProvider.Steam.id() == "steam"
+    assert ApiKeyProvider.Steam.storage_key() == "mod_api_key_steam"
+    assert api_base_url_allowed(.Steam, "https://api.steampowered.com")
+    assert !api_base_url_allowed(.Steam, "https://evil.example")
+    let steam = validate_key_request(.Steam, "", "fixture-key")
+    assert steam.url.contains("/IPublishedFileService/QueryFiles/v1/")
+    assert !steam.url.contains("fixture-key")
     assert api_base_url_allowed(.CurseForge, "https://api.curseforge.com/v1")
     assert !api_base_url_allowed(.CurseForge, "https://evil.example/v1")
     assert !api_base_url_allowed(.NexusMods, "http://api.nexusmods.com/v1")
@@ -4421,6 +4852,154 @@ test "nexus download link classifies 401 403 429 live" {
     }
 }
 
+test "nexus graphql search request parse and error classification" {
+    // Endpoint derivado de la base v1 allowlisteada; un override
+    // fuera de la allowlist cae al default y la clave no viaja.
+    assert nexus_graphql_url("") == "https://api.nexusmods.com/v2/graphql"
+    assert nexus_graphql_url("https://api.nexusmods.com/v1/")
+        == "https://api.nexusmods.com/v2/graphql"
+    assert nexus_graphql_url("https://evil.example/v1")
+        == "https://api.nexusmods.com/v2/graphql"
+    let request = nexus_search_request("", "fixture-key", NexusSearch {
+        domain: "SkyrimSpecialEdition",
+        query: .Some("cool \"mod\""),
+        category: .Some("Armour"),
+        tag: .Some("Lore-Friendly"),
+        sort_by: "Downloads",
+        offset: 50,
+        count: 500,
+    })
+    assert request.method == "POST"
+    assert request.url == "https://api.nexusmods.com/v2/graphql"
+    assert !request.url.contains("fixture-key")
+    let body = request.body ?? ""
+    assert !body.contains("fixture-key")
+    // El texto del usuario va escapado en variables, nunca en el
+    // documento; el sort sale de la allowlist y count se acota a 80.
+    assert body.contains("cool \\\"mod\\\"")
+    assert body.contains("\"gameDomainName\":[{\"value\":\"skyrimspecialedition\",\"op\":\"EQUALS\"}]")
+    assert body.contains("\"name\":[{\"value\":\"cool \\\"mod\\\"\",\"op\":\"WILDCARD\"}]")
+    assert body.contains("\"categoryName\":[{\"value\":\"Armour\"}]")
+    assert body.contains("\"tag\":[{\"value\":\"Lore-Friendly\"}]")
+    assert body.contains("sort: [{downloads: {direction: DESC}}]")
+    assert body.contains("\"offset\":50,\"count\":80")
+    let has_apikey = false
+    for header in request.headers {
+        if header.0 == "apikey" && header.1 == "fixture-key" {
+            has_apikey = true
+        }
+    }
+    assert has_apikey
+    // Sort desconocido/relevance: sin argumento sort (default).
+    let relevance = nexus_search_request("", "fixture-key", NexusSearch {
+        domain: "skyrim",
+        sort_by: "Relevance",
+    })
+    assert !(relevance.body ?? "").contains("sort:")
+    assert (relevance.body ?? "").contains("\"count\":50")
+
+    let parsed = parse_nexus_search(
+        r#"{"data":{"mods":{"totalCount":1234,"nodes":[{"modId":123,"name":"Cool Mod","summary":"Does things","author":"Ann","version":"1.2.0","pictureUrl":"https://example.com/p.png","downloads":98765,"endorsements":4321,"updatedAt":"2026-01-02T03:04:05Z"},{"modId":0,"name":"Dropped"},{"modId":124,"name":"  "}]}}}"#,
+        "SkyrimSpecialEdition",
+    )
+    assert parsed.total_count == 1234
+    assert parsed.mods.len() == 1
+    assert parsed.mods[0].mod_id == 123
+    assert parsed.mods[0].game_domain == "skyrimspecialedition"
+    assert parsed.mods[0].total_downloads == 98765
+    assert parsed.mods[0].endorsement_count == 4321
+    assert parsed.mods[0].version == "1.2.0"
+    assert parsed.mods[0].picture_url == .Some("https://example.com/p.png")
+    assert parse_nexus_search("not json", "skyrim").mods.len() == 0
+    assert parse_nexus_search(r#"{"data":null}"#, "skyrim").total_count == 0
+}
+
+test "nexus search stub: gate, missing key, graphql errors, page" {
+    provide { http.Client.Stub(.empty()) } {
+        let search = NexusSearch {
+            domain: "skyrimspecialedition",
+            query: .Some("cool"),
+            count: 2,
+        }
+        let gated = try nexus_search(
+            free_member(),
+            "",
+            .Some("fixture-key"),
+            search,
+        )
+        assert gated.is_err()
+        if gated is .Err(error) {
+            assert error.code == "blu_required"
+        }
+        let missing = try nexus_search(active_member(), "", .None, search)
+        assert missing.is_err()
+        if missing is .Err(error) {
+            assert error.code == "missing_api_key"
+            assert !error.message.contains("fixture-key")
+        }
+        let no_domain = try nexus_search(
+            active_member(),
+            "",
+            .Some("fixture-key"),
+            NexusSearch { domain: "  " },
+        )
+        assert no_domain.is_err()
+        if no_domain is .Err(error) {
+            assert error.code == "invalid_argument"
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+
+        http.ClientStubCtrl.on_post(
+            "/v2/graphql",
+            200,
+            r#"{"data":{"mods":{"totalCount":3,"nodes":[{"modId":1,"name":"Alpha","author":"Ann","version":"1.0","downloads":10,"endorsements":2},{"modId":2,"name":"Beta","author":"Bob","version":"2.0","downloads":5,"endorsements":1}]}}}"#,
+        )
+        let found = nexus_search(
+            active_member(),
+            "",
+            .Some("fixture-key"),
+            search,
+        )?
+        assert found.total_count == 3 && found.mods.len() == 2
+        assert found.mods[0].name == "Alpha"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].headers.get("apikey") == .Some("fixture-key")
+
+        // Errores GraphQL con HTTP 200: clasificados sin ecoar el
+        // mensaje del servidor (que podría citar la query).
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/v2/graphql",
+            200,
+            r#"{"errors":[{"message":"Unauthenticated: fixture-key rejected"}],"data":null}"#,
+        )
+        let rejected = try nexus_search(
+            active_member(),
+            "",
+            .Some("fixture-key"),
+            search,
+        )
+        assert rejected.is_err()
+        if rejected is .Err(error) {
+            assert error.code == "invalid_api_key"
+            assert !error.message.contains("fixture-key")
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v2/graphql", 429, "")
+        let limited = try nexus_search(
+            active_member(),
+            "",
+            .Some("fixture-key"),
+            search,
+        )
+        assert limited.is_err()
+        if limited is .Err(error) {
+            assert error.code == "rate_limited"
+        }
+    }
+}
+
 test "workshop support detail summaries and id parsing" {
     assert workshop_known_support(294100) == .Some(true)
     assert workshop_known_support(4465480) == .Some(false)
@@ -4477,6 +5056,139 @@ test "workshop support detail summaries and id parsing" {
     assert not_ported.is_err()
     if not_ported is .Err(error) {
         assert error.code == "not_ported"
+    }
+}
+
+test "workshop text search builder parser gate and stub" {
+    // Builder: text relevance, 1-based page, tag filter, key only
+    // in the header (never the URL).
+    let request = workshop_search_request(
+        "fixture-key",
+        WorkshopSearch {
+            app_id: 294100,
+            query: "cool mod & more",
+            page: 1,
+            page_size: 500,
+            tag: .Some("1.5"),
+        },
+    )
+    assert request.method == "GET"
+    assert request.url.contains(
+        "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/?appid=294100",
+    )
+    assert request.url.contains("query_type=12")
+    assert request.url.contains("search_text=cool%20mod%20%26%20more")
+    assert request.url.contains("page=2&numperpage=100")
+    assert request.url.contains("return_details=true")
+    assert request.url.contains("requiredtags[0]=1.5")
+    assert !request.url.contains("fixture-key")
+    let key_header = false
+    for header in request.headers {
+        if header.0 == "x-webapi-key" && header.1 == "fixture-key" {
+            key_header = true
+        }
+    }
+    assert key_header
+    // Empty query browses by trend; "All" tag is no filter.
+    let browse = workshop_search_request(
+        "fixture-key",
+        WorkshopSearch { app_id: 294100, tag: .Some("All") },
+    )
+    assert browse.url.contains("query_type=3&days=7")
+    assert !browse.url.contains("search_text=")
+    assert !browse.url.contains("requiredtags")
+    // Parser: total/cursor, short_description, subscriptions,
+    // result!=1 and title-less entries dropped.
+    let parsed = parse_workshop_search(
+        r#"{"response":{"total":137,"next_cursor":"cursor-2","publishedfiledetails":[{"publishedfileid":"111222333","result":1,"creator_app_id":294100,"title":"Cool WS","short_description":"short","preview_url":"https://example.com/p.jpg","creator":"76561198000000000","subscriptions":4242,"time_updated":1767225600},{"publishedfileid":"999","result":9,"title":"Gone"},{"publishedfileid":"888","result":1,"title":""}]}}"#,
+    )
+    assert parsed.total_count == 137
+    assert parsed.next_cursor == .Some("cursor-2")
+    assert parsed.items.len() == 1
+    assert parsed.items[0].published_file_id == 111222333
+    assert parsed.items[0].app_id == 294100
+    assert parsed.items[0].description == "short"
+    assert parsed.items[0].subscriptions == 4242
+    let empty = parse_workshop_search(r#"{"response":{"total":0}}"#)
+    assert empty.items.len() == 0 && empty.total_count == 0
+    assert empty.next_cursor == .None
+    provide { http.Client.Stub(.empty()) } {
+        // Gate first, then missing key: both before any network.
+        let gated = try workshop_search(
+            free_member(),
+            .Some("fixture-key"),
+            WorkshopSearch { app_id: 294100, query: "cool" },
+        )
+        assert gated.is_err()
+        if gated is .Err(error) {
+            assert error.code == "blu_required"
+        }
+        let missing = try workshop_search(
+            active_member(),
+            .None,
+            WorkshopSearch { app_id: 294100, query: "cool" },
+        )
+        assert missing.is_err()
+        if missing is .Err(error) {
+            assert error.code == "missing_api_key"
+            assert error.message.contains("BLUESTAR_STEAM_API_KEY")
+            assert !error.message.contains("fixture-key")
+        }
+        let placeholder = try workshop_search(
+            active_member(),
+            .Some("YOUR-API-KEY"),
+            WorkshopSearch { app_id: 294100, query: "cool" },
+        )
+        assert placeholder.is_err()
+        if placeholder is .Err(error) {
+            assert error.code == "missing_api_key"
+        }
+        let no_app = try workshop_search(
+            active_member(),
+            .Some("fixture-key"),
+            WorkshopSearch { query: "cool" },
+        )
+        assert no_app.is_err()
+        if no_app is .Err(error) {
+            assert error.code == "invalid_argument"
+        }
+        // Stubbed QueryFiles round-trip.
+        let headers = http.ClientHeaders.new()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact {
+                path: "/IPublishedFileService/QueryFiles/v1/",
+            },
+            200,
+            headers,
+            std.bytes.of_str(
+                r#"{"response":{"total":1,"publishedfiledetails":[{"publishedfileid":"111222333","result":1,"consumer_app_id":294100,"title":"Cool WS","short_description":"short","subscriptions":7}]}}"#,
+            ),
+        ))
+        let found = workshop_search(
+            active_member(),
+            .Some("fixture-key"),
+            WorkshopSearch { app_id: 294100, query: "cool" },
+        )?
+        assert found.total_count == 1 && found.items.len() == 1
+        assert found.items[0].title == "Cool WS"
+        // Clave rechazada (403): invalid_api_key sin ecoar la clave.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(
+            "/IPublishedFileService/QueryFiles/v1/",
+            403,
+            "",
+        )
+        let rejected = try workshop_search(
+            active_member(),
+            .Some("fixture-key"),
+            WorkshopSearch { app_id: 294100, query: "cool" },
+        )
+        assert rejected.is_err()
+        if rejected is .Err(error) {
+            assert error.code == "invalid_api_key"
+            assert !error.message.contains("fixture-key")
+        }
     }
 }
 

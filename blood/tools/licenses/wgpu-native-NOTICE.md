@@ -1,4 +1,4 @@
-# wgpu-native — aviso de licencia (texto completo pendiente)
+# wgpu-native — aviso de licencia
 
 Este portable incluye o enlaza **wgpu-native** (la dep `ui` de Blood
 enlaza `libwgpu_native.so` en Linux; en Windows el binario puede
@@ -10,24 +10,25 @@ depender de la DLL equivalente, que todavía no se empaqueta: ver
 - Versión fijada para el build Linux: **v29.0.1.1**
   (`blood/tools/build-gui-linux.sh`, asset
   `wgpu-linux-x86_64-release.zip` con SHA-256 verificado ahí).
-- Licencia declarada por el proyecto: **MIT OR Apache-2.0** (doble
-  licencia, a elección de quien redistribuye), según consta en
-  `blood/tools/build-gui-linux.sh`.
+- Licencia: **MIT OR Apache-2.0** (doble licencia, a elección de
+  quien redistribuye).
 
-## Brecha conocida
+## Textos completos vendorizados (vía V, 2026-12-31)
 
-El zip de release de wgpu-native v29.0.1.1 **no incluye archivos de
-licencia** (verificado listando su contenido: solo `include/`, `lib/`
-y `wgpu-native-meta/`), y en este repositorio todavía no están
-vendorizados los textos completos MIT y Apache-2.0 con el aviso de
-copyright de los autores de wgpu. Este archivo es solo una referencia
-honesta, **no** el texto de la licencia: no inventar ni copiar textos
-de otros proyectos (el aviso de copyright es específico de wgpu).
+El zip de release de wgpu-native v29.0.1.1 no incluye archivos de
+licencia, así que los textos oficiales del tag se vendorizaron en
+`blood/tools/licenses/wgpu-native/` (contenido intacto, renombrados
+de `LICENSE.MIT`/`LICENSE.APACHE` upstream a los nombres que buscan
+los scripts):
 
-Para cerrar la brecha: descargar `LICENSE-MIT` y `LICENSE-APACHE` del
-tag correspondiente de `gfx-rs/wgpu-native`, dejarlos en
-`blood/tools/licenses/wgpu-native/` y verificar que el packaging los
-copia a `licenses/` del portable (los scripts ya buscan ahí, en
-`$WGPU_LICENSE_DIR` / `-WgpuLicenseDir` y junto a la librería
-empaquetada; con `--strict-licenses` / `-StrictLicenses` el packaging
-falla mientras solo viaje este aviso).
+- `LICENSE-MIT` — SHA-256
+  `c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4`
+  (https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT)
+- `LICENSE-APACHE` — SHA-256
+  `a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9`
+  (https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.APACHE)
+
+El packaging los copia a `licenses/` del portable y marca el
+componente `full-text`; con `--strict-licenses` / `-StrictLicenses`
+ya no falla por wgpu-native. Al subir la versión fijada, re-descargar
+ambos textos del tag nuevo y actualizar estos hashes.

@@ -2289,6 +2289,39 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                             s.notice = action.clone()
                         }
                     }
+                    .SavePersonalKey { provider, value } => {
+                        // Personal API key to secure storage via
+                        // the host executor. The value travels
+                        // only in this effect's `value` (cleared
+                        // by the host after queueing, like the BLU
+                        // code) and never into settings.json.
+                        s.host_effects.push(bluestar.gui.dialogs.Effect {
+                            kind: "personal_api_key_save",
+                            target: provider.clone(),
+                            confirmed: true,
+                            ok: false,
+                            code: "host_required",
+                            message: "",
+                            value: value.clone(),
+                            path: "",
+                            checked: false,
+                            selected: [],
+                        })
+                    }
+                    .DeletePersonalKey { provider } => {
+                        s.host_effects.push(bluestar.gui.dialogs.Effect {
+                            kind: "personal_api_key_delete",
+                            target: provider.clone(),
+                            confirmed: true,
+                            ok: false,
+                            code: "host_required",
+                            message: "",
+                            value: "",
+                            path: "",
+                            checked: false,
+                            selected: [],
+                        })
+                    }
                     .Back => { s.screen = .Home }
                 }
             }

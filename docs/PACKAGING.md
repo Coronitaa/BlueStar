@@ -17,8 +17,8 @@ Blood más el motor de depots en Rust (`Coronitaa/DepotDownloaderMod`,
 | `WebView2Loader.dll` | Solo Windows: loader del runtime WebView2 junto al exe, desde `blood/native/webview/vendor/<arch>/` (lo prepara `blood/tools/build-webview-native.ps1`) o `-WebView2Loader`. Si falta, el script avisa, marca `webview2_loader=missing` en `VERSION` y sigue (`-RequireWebView2Loader` lo vuelve error). |
 | `LICENSE` | GPL-3.0 de BlueStar. |
 | `LICENSE-DepotDownloaderMod` | GPL-3.0-or-later del motor Rust. Viaja **siempre** que el motor se redistribuye, también con `--engine-bin`/`-EngineBin` precompilado: sale de la fuente del motor, de `--engine-license`/`-EngineLicense`, o como fallback avisado del `LICENSE` GPL-3 de este repo. Solo se omite con `--no-engine`/`-NoEngine`. |
-| `LICENSE-wgpu-native.md` (+ `licenses/wgpu-native-*`) | Aviso de licencia de wgpu-native (MIT OR Apache-2.0), siempre. Los textos completos van en `licenses/` si se encuentran (vendorizados en `blood/tools/licenses/wgpu-native/`, `$WGPU_LICENSE_DIR`/`-WgpuLicenseDir` o junto a la librería); hoy es solo aviso, ver brechas. |
-| `LICENSE-WebView2Loader.md` (+ `licenses/WebView2Loader-*`) | Solo Windows: aviso BSD-3-Clause del loader, siempre; texto completo en `licenses/` si el vendor del NuGet o `blood/tools/licenses/WebView2Loader/` lo trae. |
+| `LICENSE-wgpu-native.md` (+ `licenses/wgpu-native-*`) | Aviso de licencia de wgpu-native (MIT OR Apache-2.0), siempre, más los textos completos MIT/Apache-2.0 vendorizados en `blood/tools/licenses/wgpu-native/` (vía V) copiados a `licenses/`. |
+| `LICENSE-WebView2Loader.md` (+ `licenses/WebView2Loader-*`) | Solo Windows: aviso BSD-3-Clause del loader, siempre, más el texto completo vendorizado en `blood/tools/licenses/WebView2Loader/LICENSE.txt` (vía V) copiado a `licenses/`. |
 | `README.md` | Uso y verificación (desde `packaging/blood/portable-README.md`). |
 | `VERSION` | Versión, plataforma, toolchain y motor incluido. |
 | `SHA256SUMS` | SHA-256 de cada archivo del paquete. |
@@ -140,15 +140,14 @@ artefactos. Está **sin activar**: vive en `docs/ci/` y no toca
   solo el tar.gz salvo `--require-appimage`. Su reproducibilidad es
   parcial: mtimes normalizados y `SOURCE_DATE_EPOCH` exportado, sin
   garantía bit a bit.
-- **Textos completos de licencias de terceros**: wgpu-native
-  (MIT OR Apache-2.0) y WebView2Loader (BSD-3-Clause) viajan hoy solo
-  con aviso de referencia (`LICENSE-wgpu-native.md`,
-  `LICENSE-WebView2Loader.md`, marcados `notice-only` en `VERSION`): el
-  zip de wgpu-native v29.0.1.1 no trae archivos de licencia y ningún
-  texto con el copyright de esos autores está vendorizado en el repo.
-  No se inventan ni se copian de otros proyectos; el detalle y cómo
-  cerrarlo está en `blood/tools/licenses/`. `--strict-licenses`/
-  `-StrictLicenses` hace fallar el packaging mientras falten.
+- **Textos completos de licencias de terceros** (cerrado en vía V,
+  2026-12-31): wgpu-native MIT+Apache-2.0 del tag v29.0.1.1 y
+  WebView2Loader BSD-3-Clause del NuGet 1.0.2903.40 están
+  vendorizados en `blood/tools/licenses/` con SHA-256 en cada NOTICE
+  y viajan en `licenses/` del portable (`full-text` en `VERSION`);
+  `--strict-licenses`/`-StrictLicenses` pasa en verde y
+  `docs/ci/package-blood.yml` ya lo exige. Al subir esas versiones,
+  re-vendorizar los textos del tag/paquete nuevo.
 - **`wgpu_native.dll` en Windows**: no se empaqueta hasta verificar con
   `dumpbin /dependents` sobre un `bluestar.exe` real si el binario la
   importa dinámicamente, estáticamente o no la necesita; el portable

@@ -988,6 +988,10 @@ pub struct UpdateBannerInfo {
     pub download_url: str
     pub code: str
     pub message: str
+    /// Verification data for the apply half (vía U); empty/0
+    /// when no asset matched, which apply refuses honestly.
+    pub sha256: str = ""
+    pub file_size: u64 = 0
 }
 
 /// Pure projection of an `UpdateCheck` onto banner data, so the GUI
@@ -1024,6 +1028,16 @@ pub fn banner_info_from_check(
         download_url: download_url.clone(),
         code: code.clone(),
         message: check.message.clone(),
+        sha256: if check.update is .Some(info) {
+            info.sha256.clone() ?? ""
+        } else {
+            ""
+        },
+        file_size: if check.update is .Some(info) {
+            info.file_size
+        } else {
+            0
+        },
     }
 }
 
@@ -1032,9 +1046,8 @@ pub fn banner_info_from_check(
 /// provides `http.Client` (the entry point wires `tls.awslc`, as in
 /// `downloads.transport`) and runs this off the Elm thread.
 /// `installed` picks Setup vs Portable on Windows; `is_packaged`
-/// (MSIX/Store) is data the caller supplies. Download/apply is not
-/// part of this: the banner can offer it, the apply half is still a
-/// gap.
+/// (MSIX/Store) is data the caller supplies. Download/apply is
+/// `services/updates_apply` (vía U), driven by the GUI host.
 pub fn check_update_banner(
     current_version: str,
     os: bluestar.platform.TargetOs,

@@ -453,6 +453,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 open_detail: open_detail,
             open_screen: open_screen,
             greeting_hour: bluestar.gui.main.local_hour(),
+                self_path: self_path.clone(),
+                appimage_path: appimage.clone(),
             })
         }
     }
@@ -522,6 +524,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         emulator_payload_root: emulator_payload_root,
         dlc_payload_root: dlc_payload_root,
         launcher_path: launcher_path,
+        self_path: self_path.clone(),
+        appimage_path: appimage.clone(),
         user_name: user_name,
         via_steam_shortcut: via_steam_shortcut,
         launch_env: launch_child_env(),
@@ -535,8 +539,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain
     // HTTP only on loopback) before any request, which is why the
     // client may allow HTTP and private addresses here: loopback is a
-    // supported direct source. `blu activate|verify` is the exception:
-    // the code is a bearer secret, so those two commands run under
+    // supported direct source. `blu activate|verify` and `updates check|install`
+    // are the exceptions (bearer code / installable content), so they run under
     // the strict reactor (HTTPS only, no private addresses), the
     // same policy the GUI head always uses.
     let blu_command = false
@@ -548,6 +552,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     }
     if words.len() >= 2 && words[0] == "blu"
         && (words[1] == "activate" || words[1] == "verify") {
+        blu_command = true
+    }
+    if words.len() >= 1 && words[0] == "updates" {
         blu_command = true
     }
     // No decompression layer: the .NET handler does not auto-decode

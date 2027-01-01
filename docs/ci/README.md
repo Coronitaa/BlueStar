@@ -94,13 +94,39 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
   Si el job empieza a fallar en la verificación, bajar el script nuevo,
   auditarlo, y solo entonces actualizar el hash en los cuatro archivos.
   El instalador además verifica el tarball del release contra su
-  `SHA256SUMS.txt` (fail-closed). Ojo: este hash no coincide con el
-  truncado auditado el 2026-12-30 en `docs/BLOOD_MIGRATION.md`
-  (`29e42b57…b526251`): upstream rotó el script entre medio.
+  `SHA256SUMS.txt` (fail-closed). La rotación ya está explicada y
+  re-auditada (vía V, 2026-12-31): el hash auditado el 2026-12-30
+  (`29e42b57…b526251`) era el `install.sh` del tag v0.0.28; upstream
+  publicó v0.0.29 el 2026-12-31 y `blood-lang.org/install.sh` pasó a
+  servir el script de ese tag (`aa370ee4…a6e`, idéntico al de HEAD),
+  que es el pin vigente en los cuatro workflows. El diff entre
+  scripts es solo el mensaje final (hint de PATH); red, checksums
+  fail-closed, escrituras bajo `--root` y ausencia de sudo/telemetría
+  se re-auditaron sin cambios. Instalar `--version 0.0.28` con el
+  script nuevo es equivalente al auditado original.
 - **Instalador Blood Windows** (`install.ps1`): pineado al commit del
   tag `v0.0.28` de `anomalyco/blood` con hash verificado el 2026-12-31
   en el propio paso. Al subir `BLOOD_VERSION`, actualizar URL + hash
   juntos.
+- **Blood v0.0.29 existe** (tag `e81cbcb1…`, 2026-12-31) pero **no**
+  se sube el pin en esta vía (evaluación vía V): son 717 commits,
+  365 reglas de migración y 193 firmas removidas; es una migración
+  con `blood rewrite` + suite completa en los tres targets, no un
+  bump de CI. Cuando se haga: `BLOOD_VERSION: "0.0.29"` en los cuatro
+  workflows, `BLOOD_INSTALL_SHA256` sin cambio (`aa370ee4…a6e`),
+  `install.ps1` al commit `e81cbcb1b714fe58b5f7105029795fb684385674`
+  con hash `65312de2da87419dd4a60c38e50d41441c3e292e21a97235ced05e5b0eee9c50`,
+  y `toolchain: "0.0.29"` en `blood/package.blood`. Ojo con `zip`
+  (validate_paths default true puede rechazar rutas Windows de mods),
+  `crypto.awslc` (exige caps Random downstream) y reglas de lint
+  nuevas que pueden poner rojo el CI sin cambios de código.
+- **Licencias en CI**: `package-blood.yml` pasa `--strict-licenses`
+  (Linux) y `-StrictLicenses` (Windows); los textos completos de
+  wgpu-native y WebView2Loader están vendorizados en
+  `blood/tools/licenses/` (vía V), así que un artefacto `notice-only`
+  hace fallar el job en vez de salir en silencio. El job Windows
+  sigue `continue-on-error` (experimental), así que ahí strict avisa
+  sin bloquear.
 - **appimagetool**: hashes por arquitectura en la matriz de
   `package-blood.yml`, del release oficial 1.9.0, verificados el
   2026-12-31. Al subir la versión, bajar ambos AppImage del release

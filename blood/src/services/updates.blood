@@ -31,10 +31,9 @@
 /// - A failed check (offline, rate-limited, malformed) is `.Unavailable`,
 ///   not silently "up to date" as in .NET (lines 298-306 return null,
 ///   which the CLI then reports as up to date).
-/// - Download/apply (`DownloadUpdateAsync`/`ApplyUpdateAsync`, MSIX/Store
-///   handling, pending-update marker, cache TTLs) are not ported here;
-///   this module is the check only. `is_packaged` is reported as data the
-///   caller supplies, since MSIX detection is Windows FFI.
+/// - Download/apply lives in `services/updates_apply.blood` (vía U);
+///   this module is the check only. Cache TTLs are still not ported.
+///   `is_packaged` is reported as data the caller supplies.
 namespace bluestar.services.updates
 
 /// Primary endpoint: latest stable release (GitHubUpdateService.cs:31).
@@ -80,6 +79,11 @@ pub struct UpdateInfo {
     pub file_size: u64
     pub sha256: Option<str>
     pub published_at: str
+    /// Chosen asset name + flavor (vía U): the apply half needs
+    /// both to validate the URL and the install kind; .NET
+    /// reconstructed the name from the URL and lost the rest.
+    pub asset_name: str = ""
+    pub flavor: AssetFlavor = .Portable
 }
 
 /// Which asset family to pick. `Setup`/`Portable` are the .NET Windows
@@ -569,6 +573,8 @@ pub fn decide(
         file_size: if asset is .Some(picked) { picked.size } else { 0 },
         sha256: if asset is .Some(picked) { picked.sha256.clone() } else { .None },
         published_at: found.published_at.clone(),
+        asset_name: if asset is .Some(picked) { picked.name.clone() } else { "" },
+        flavor: flavor,
     }
     UpdateCheck {
         status: .Available,
