@@ -103,23 +103,30 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
   scripts es solo el mensaje final (hint de PATH); red, checksums
   fail-closed, escrituras bajo `--root` y ausencia de sudo/telemetría
   se re-auditaron sin cambios. Instalar `--version 0.0.28` con el
-  script nuevo es equivalente al auditado original.
+  script nuevo era equivalente al auditado original; con el pin
+  actual el script instala su propio tag (v0.0.29).
 - **Instalador Blood Windows** (`install.ps1`): pineado al commit del
-  tag `v0.0.28` de `anomalyco/blood` con hash verificado el 2026-12-31
-  en el propio paso. Al subir `BLOOD_VERSION`, actualizar URL + hash
-  juntos.
-- **Blood v0.0.29 existe** (tag `e81cbcb1…`, 2026-12-31) pero **no**
-  se sube el pin en esta vía (evaluación vía V): son 717 commits,
-  365 reglas de migración y 193 firmas removidas; es una migración
-  con `blood rewrite` + suite completa en los tres targets, no un
-  bump de CI. Cuando se haga: `BLOOD_VERSION: "0.0.29"` en los cuatro
-  workflows, `BLOOD_INSTALL_SHA256` sin cambio (`aa370ee4…a6e`),
-  `install.ps1` al commit `e81cbcb1b714fe58b5f7105029795fb684385674`
-  con hash `65312de2da87419dd4a60c38e50d41441c3e292e21a97235ced05e5b0eee9c50`,
-  y `toolchain: "0.0.29"` en `blood/package.blood`. Ojo con `zip`
-  (validate_paths default true puede rechazar rutas Windows de mods),
-  `crypto.awslc` (exige caps Random downstream) y reglas de lint
-  nuevas que pueden poner rojo el CI sin cambios de código.
+  tag `v0.0.29` de `anomalyco/blood`
+  (`e81cbcb1b714fe58b5f7105029795fb684385674`) con hash
+  `65312de2da87419dd4a60c38e50d41441c3e292e21a97235ced05e5b0eee9c50`
+  verificado en el propio paso (receta de la evaluación vía V,
+  2026-12-31). Al subir `BLOOD_VERSION`, actualizar URL + hash juntos.
+- **Blood v0.0.29 adoptado en la vía AJ** (tag `e81cbcb1…`,
+  2026-12-31; pines subidos el 2027-01-01): `BLOOD_VERSION: "0.0.29"`
+  en los cuatro workflows, `BLOOD_INSTALL_SHA256` sin cambio
+  (`aa370ee4…a6e`, ya era el script del tag v0.0.29), `install.ps1`
+  al commit y hash del punto anterior, y `toolchain: "0.0.29"` en
+  `blood/package.blood`. No es un bump de CI: son 717 commits, 365
+  reglas de migración y 193 firmas removidas, así que la adopción
+  va con `blood rewrite` sobre `blood/src/**` + suite completa en
+  los tres targets (otro frente de la vía AJ). **CI real todavía no
+  corrió**: los workflows siguen sin activar en `docs/ci/`, así que
+  estos pines están verificados contra la receta, no contra un
+  runner. Riesgos conocidos pendientes de esa verificación en CI
+  real: `zip` (validate_paths default true puede rechazar rutas
+  Windows de mods), `crypto.awslc` (exige caps Random downstream) y
+  reglas de lint nuevas que pueden poner rojo el CI sin cambios de
+  código.
 - **Licencias en CI**: `package-blood.yml` pasa `--strict-licenses`
   (Linux) y `-StrictLicenses` (Windows); los textos completos de
   wgpu-native y WebView2Loader están vendorizados en

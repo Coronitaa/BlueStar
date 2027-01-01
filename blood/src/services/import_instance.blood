@@ -1038,12 +1038,16 @@ pub fn import_folder(
 }
 
 priv fn zip_options() -> zip.Options {
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): import_zip validates every name itself
+    // and refuses slip as unsafe_path before inflating anything.
     zip.Options {
         max_entries: MAX_IMPORT_ZIP_ENTRIES,
         max_archive_bytes: MAX_IMPORT_ZIP_BYTES,
         max_entry_bytes: MAX_IMPORT_ZIP_ENTRY_BYTES,
         max_inflated_bytes: MAX_IMPORT_ZIP_INFLATED_BYTES,
         max_inflate_bytes: MAX_IMPORT_ZIP_ENTRY_BYTES,
+        validate_paths: false,
     }
 }
 

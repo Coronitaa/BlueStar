@@ -664,12 +664,16 @@ priv fn loader_stage_refusal(
 }
 
 priv fn loader_zip_options() -> zip.Options {
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): loader_stage_zip validates every name
+    // itself and refuses slip as unsafe_path before touching the game.
     zip.Options {
         max_entries: LOADER_MAX_ENTRIES,
         max_archive_bytes: LOADER_MAX_ZIP_BYTES,
         max_entry_bytes: LOADER_MAX_ENTRY_BYTES,
         max_inflated_bytes: LOADER_MAX_INFLATED_BYTES,
         max_inflate_bytes: LOADER_MAX_ENTRY_BYTES,
+        validate_paths: false,
     }
 }
 

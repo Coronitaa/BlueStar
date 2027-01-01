@@ -12,14 +12,15 @@ Estados: `pendiente` · `en curso` · `portado` (código Blood escrito) ·
 
 ## Toolchain pineado
 
-- **Blood 0.0.28** pineado (`toolchain: "0.0.28"` en
-  `blood/package.blood`). v0.0.29 salió el 2026-12-31 (tag
-  `e81cbcb1…`); evaluado en vía V y **no** adoptado todavía: 717
-  commits, 365 reglas de migración, 193 firmas removidas — es
-  migración con `blood rewrite` + suite en tres targets, no bump.
-  Targets sin cambios (linux x64/arm64, windows x64; sin
-  windows-arm64). Hashes y riesgos (`zip` validate_paths,
-  `crypto.awslc` caps, lint nuevo) en `docs/ci/README.md`.
+- **Blood 0.0.29** pineado (`toolchain: "0.0.29"` en
+  `blood/package.blood`), adoptado en la vía AJ (2027-01-01,
+  entrada 49) con `blood rewrite` (0 archivos cambiados) +
+  `validate_paths: false` explícito en los `zip.Options` de
+  producción. v0.0.29 salió el 2026-12-31 (tag `e81cbcb1…`);
+  evaluado en vía V: 717 commits, 365 reglas de migración, 193
+  firmas removidas. Targets sin cambios (linux x64/arm64,
+  windows x64; sin windows-arm64). Hashes y riesgos en
+  `docs/ci/README.md`; CI real todavía no corrió con 0.0.29.
 - Instalación verificada en VM Linux x86_64: instalador oficial
   `https://blood-lang.org/install.sh` auditado antes de ejecutar
   (SHA-256 original `29e42b57…b526251`, el script del tag v0.0.28;
@@ -40,7 +41,7 @@ Estados: `pendiente` · `en curso` · `portado` (código Blood escrito) ·
 
 ## Matriz de plataformas
 
-| Target | Estado en Blood 0.0.28 | Verificado acá |
+| Target | Estado en Blood 0.0.29 | Verificado acá |
 |---|---|---|
 | Linux x86_64 (`linux-x64`) | CI + release | ✅ check/test/build/run en VM |
 | Linux arm64 (`linux-arm64`) | release CI (cross + QEMU) | ⚠️ codegen IR ok; link sin sysroot glibc arm64 en la VM (`ld.lld: cannot open Scrt1.o`). Ejecutable y tests: CI arm64 |
@@ -1446,3 +1447,32 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     verificación en vivo/Windows/arm64/WebView2/gamepad/
     claves reales/paridad pixel pendientes de CI y prueba
     física de Valen.
+49. Vía AJ Blood 0.0.29 (2027-01-01, sobre `c48b0ec`):
+    toolchain 0.0.29 instalado en root separado con el
+    instalador oficial descargado y verificado contra el pin
+    `aa370ee4…a6e` (el `install.sh` local era el del tag
+    v0.0.28, `29e42b57…b526251`); `blood pkg update` regeneró
+    `blood/package.lock` (18 deps al tag v0.0.29, 0 refs
+    v0.0.28) y `blood rewrite --to 0.0.29` cambió 0 archivos
+    (38 notas: 20 `std.ffi.CStr` scope-bound, 18
+    `zip.Options.validate_paths`). Único cambio de código:
+    `validate_paths: false` explícito en los 8 sitios vivos
+    de producción que construyen `zip.Options` (el default
+    nuevo `true` rechaza todo backslash y rompía ZIPs Windows
+    legítimos; la extracción confinada propia sigue siendo la
+    autoridad anti zip-slip con `unsafe_path`), más borrado
+    de 2 `priv fn` muertos (`mods.zip_options`,
+    `explore.t`). Sin dependencia `crypto.awslc` ni grants
+    nuevos: caps `Random` ya declaradas alcanzaron. Pines CI
+    subidos en `docs/ci/` (BLOOD_VERSION 0.0.29 en los cuatro
+    workflows, `install.ps1` al commit del tag v0.0.29 con
+    hash nuevo, `BLOOD_INSTALL_SHA256` sin cambio);
+    workflows siguen sin activar y CI real con 0.0.29 no
+    corrió. Evidencia en VM linux-x64: `blood check` ok,
+    suite completa 687/687 (igual que la base 0.0.28),
+    `blood lint` exit 0 con 548 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 277 shards cada uno.
+    Brechas: build/run Windows y arm64 reales, WebView2/
+    gamepad/paridad pixel y la primera corrida CI con 0.0.29
+    pendientes como antes; pase opcional `ffi-links` del
+    rewrite no corrido (legacy aceptado en el cutover).

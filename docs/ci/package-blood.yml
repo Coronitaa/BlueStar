@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.29"
   # SHA-256 de https://blood-lang.org/install.sh obtenido y verificado
   # el 2026-12-31. Si upstream rota el instalador, el job falla cerrado:
   # auditar el script nuevo y actualizar este hash a propósito (ver
@@ -135,11 +135,11 @@ jobs:
       - name: Install pinned Blood toolchain
         shell: pwsh
         run: |
-          # install.ps1 pineado al commit del tag v0.0.28 (no HEAD flotante),
+          # install.ps1 pineado al commit del tag v0.0.29 (no HEAD flotante),
           # hash verificado el 2026-12-31; falla cerrado si cambia.
-          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.ps1 -OutFile install.ps1
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/e81cbcb1b714fe58b5f7105029795fb684385674/tools/install/install.ps1 -OutFile install.ps1
           $actual = (Get-FileHash install.ps1 -Algorithm SHA256).Hash.ToLower()
-          if ($actual -ne "f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af") { throw "install.ps1 SHA-256 mismatch: $actual" }
+          if ($actual -ne "65312de2da87419dd4a60c38e50d41441c3e292e21a97235ced05e5b0eee9c50") { throw "install.ps1 SHA-256 mismatch: $actual" }
           pwsh -File install.ps1 -Version $env:BLOOD_VERSION -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Install Rust (stable)

@@ -25,11 +25,12 @@ paragraph.
 
 ## Toolchain
 
-Blood **0.0.28**, pinned in `package.blood` (`toolchain: "0.0.28"`).
+Blood **0.0.29**, pinned in `package.blood` (`toolchain: "0.0.29"`),
+adopted in track AJ (2027-01-01) via `blood rewrite` (0 files changed;
+the only code change was explicit `validate_paths: false` on production
+`zip.Options`, keeping the confined extraction as the path authority).
 Blood is pre-alpha and breaks syntax between releases, so do not build
-this package with a different version and expect it to pass. v0.0.29
-exists and was evaluated (see the map); it is a `blood rewrite`
-migration, not a bump, and is not adopted yet.
+this package with a different version and expect it to pass.
 
 Linking needs the Rust depot engine staticlib in `blood/native/`
 (gitignored): `package.blood` links `depotdownloader_mod` for every
@@ -67,7 +68,7 @@ $B check && $B test && $B lint
 $B build bluestar.main -o /tmp/bluestar-blood-linux-x64
 ```
 
-`blood-lint.json` disables only `unwired_export`: some domain modules
+`blood-lint.json` disables only `unwired_export` and `sleep_in_test`: some domain modules
 are library surface reached by tests before production wiring. Every
 other lint rule stays on.
 

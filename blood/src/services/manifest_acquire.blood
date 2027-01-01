@@ -130,12 +130,16 @@ priv fn extract_manifest(
 ) -> Option<Vec<u8>> {
     let wanted = bluestar.downloads.manifests.canonical_file_name(
         depot_id, manifest_id)
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): entry names are never used as paths
+    // here, only matched by leaf after separator normalization.
     let options = zip.Options {
         max_entries: 8192,
         max_archive_bytes: 512 * 1024 * 1024,
         max_entry_bytes: 64 * 1024 * 1024,
         max_inflated_bytes: 64 * 1024 * 1024,
         max_inflate_bytes: 64 * 1024 * 1024,
+        validate_paths: false,
     }
     let archive = match (try zip.Archive.from_bytes_with(
         archive_bytes.view_of(), options)) {

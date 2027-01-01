@@ -898,12 +898,16 @@ priv fn extract_zip(
     bytes: Vec<u8>,
     limits: ArchiveLimits,
 ) -> ExtractOutcome {
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): confined_path normalizes Windows-made
+    // archives, then validate_entries refuses slip as unsafe_path.
     let options = zip.Options {
         max_entries: limits.max_entries,
         max_archive_bytes: limits.max_archive_bytes,
         max_entry_bytes: limits.max_entry_bytes,
         max_inflated_bytes: limits.max_total_bytes,
         max_inflate_bytes: limits.max_entry_bytes,
+        validate_paths: false,
     }
     let archive = match (try zip.Archive.from_bytes_with(
         bytes.view_of(), options,

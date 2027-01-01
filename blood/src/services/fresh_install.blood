@@ -718,12 +718,16 @@ pub fn suite_present(root: str, separator: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn payload_zip_options() -> zip.Options {
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): extract_zip_confined validates every
+    // name itself and refuses slip as unsafe_path before writing.
     zip.Options {
         max_entries: MAX_PAYLOAD_ENTRIES,
         max_archive_bytes: MAX_PAYLOAD_ZIP_BYTES,
         max_entry_bytes: MAX_PAYLOAD_ENTRY_BYTES,
         max_inflated_bytes: MAX_PAYLOAD_INFLATED_BYTES,
         max_inflate_bytes: MAX_PAYLOAD_ENTRY_BYTES,
+        validate_paths: false,
     }
 }
 

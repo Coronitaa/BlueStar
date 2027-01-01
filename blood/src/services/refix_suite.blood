@@ -3469,12 +3469,16 @@ priv fn collect_tree_files(
 }
 
 priv fn backup_zip_options() -> zip.Options {
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): restore validates every name itself
+    // and refuses slip as unsafe_path before writing a byte.
     zip.Options {
         max_entries: 100000,
         max_archive_bytes: 64 * 1024 * 1024 * 1024,
         max_entry_bytes: 64 * 1024 * 1024 * 1024,
         max_inflated_bytes: 256 * 1024 * 1024 * 1024,
         max_inflate_bytes: 64 * 1024 * 1024 * 1024,
+        validate_paths: false,
     }
 }
 
