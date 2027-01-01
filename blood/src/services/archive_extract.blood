@@ -22,9 +22,9 @@
 ///   bsdtar-style arguments (`-xf <archive> -C <staging>`).
 ///
 /// Confinement is identical for every format: entries are
-/// normalized with `emulator_dlc.normalize_relative`, backslash
-/// and `:` segments, Windows reserved names and trailing
-/// dot/space segments are refused, duplicates are
+/// normalized with `emulator_dlc.normalize_relative` (backslash
+/// separators normalized first), `:` segments, Windows reserved
+/// names and trailing dot/space segments are refused, duplicates are
 /// case-insensitive, file/directory prefix conflicts refuse the
 /// whole archive, and caller caps bound entries, per-entry and
 /// total inflated bytes. Symlinks/hardlinks/special files never
@@ -152,8 +152,9 @@ priv fn segment_is_reserved(segment: str) -> bool {
 }
 
 /// Normalizes one entry path or refuses it. Stricter than
-/// `normalize_relative`: backslash, `:` (ADS/drive), reserved
-/// Windows names and trailing dot/space segments never deploy,
+/// `normalize_relative`: `:` (ADS/drive), reserved Windows
+/// names and trailing dot/space segments never deploy (backslash
+/// separators are normalized, not refused),
 /// whatever the host OS, because the destination is a Windows
 /// game layout more often than not.
 pub fn confined_path(raw: str) -> Option<str> {

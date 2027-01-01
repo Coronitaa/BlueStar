@@ -139,7 +139,8 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Paramete
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"; Tasks: desktopicon
 
 [Registry]
-; Idéntico al .NET: handlers nxm:// y bluestar://.
+; Idéntico al .NET: handlers nxm:// y bluestar://. El "%1" va
+; entrecomillado: la URL llega como único argv[1] al handler del entry.
 Root: HKA; Subkey: "Software\Classes\nxm"; ValueType: string; ValueName: ""; ValueData: "URL:BlueStar Nexus Mod Manager Protocol"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\nxm"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKA; Subkey: "Software\Classes\nxm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"

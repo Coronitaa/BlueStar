@@ -1147,7 +1147,7 @@ pub fn import_zip(
                 "Blocked unsafe ZIP entry path: ${entry.path}",
             )
         }
-        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+        let normalized = match bluestar.services.archive_extract.confined_path(
             entry.path,
         ) {
             .Some(path) => path

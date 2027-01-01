@@ -156,7 +156,12 @@ pub fn direct_file_name(url: str, app_id: u64) -> str {
     } else {
         path.clone()
     }
-    if name.trim().len() == 0 {
+    // The URL segment becomes a staging/install file name, so it
+    // must be one confined segment: a backslash, ADS colon,
+    // reserved Windows name or trailing dot/space falls back to
+    // the generated name instead of writing that shape to disk.
+    if name.trim().len() == 0 || name == "." || name.contains("\\")
+        || !entry_path_is_safe(name) {
         return "game_${app_id}.zip"
     }
     move name
@@ -185,27 +190,52 @@ priv fn last_index_of(text: str, needle: str) -> Option<u64> {
     found
 }
 
+priv fn segment_is_reserved(segment: str) -> bool {
+    let stem = std.text.ascii_lower_str(segment.split(".")[0])
+    stem == "con" || stem == "prn" || stem == "aux" || stem == "nul"
+        || stem == "com1" || stem == "com2" || stem == "com3"
+        || stem == "com4" || stem == "com5" || stem == "com6"
+        || stem == "com7" || stem == "com8" || stem == "com9"
+        || stem == "lpt1" || stem == "lpt2" || stem == "lpt3"
+        || stem == "lpt4" || stem == "lpt5" || stem == "lpt6"
+        || stem == "lpt7" || stem == "lpt8" || stem == "lpt9"
+}
+
 /// True when a zip entry path stays inside the install root: relative,
 /// no drive letter, no `..` segment on either separator. The .NET
 /// extractor compares full paths case-insensitively even on Linux;
 /// refusing the dangerous shapes outright is stricter and portable.
+/// Same segment rules as `services/archive_extract.confined_path`
+/// (ADS/drive `:`, Windows reserved names, trailing dot/space and
+/// control bytes refused, backslash kept as a legitimate separator),
+/// replicated here instead of imported: services already depend on
+/// this module, so downloads importing services would invert the
+/// layering. Unlike `confined_path`, `.`/empty segments stay safe
+/// (directory entries like `./` install nothing).
 pub fn entry_path_is_safe(path: str) -> bool {
-    if path.len() == 0 {
+    if path.len() == 0 || path.contains(":") {
         return false
     }
     if path.starts_with("/") || path.starts_with("\\") {
         return false
     }
-    if path.len() >= 2 && path.byte(1) == 58 {
-        return false
-    }
     for segment in path.split("/") {
-        if segment == ".." {
-            return false
-        }
         for part in segment.split("\\") {
             if part == ".." {
                 return false
+            }
+            if part.len() == 0 || part == "." {
+                continue
+            }
+            if part.ends_with(".") || part.ends_with(" ")
+                || segment_is_reserved(part) {
+                return false
+            }
+            for i in 0..part.len() {
+                let byte = part.byte(i)
+                if byte < 32 || byte == 127 {
+                    return false
+                }
             }
         }
     }
@@ -1675,6 +1705,25 @@ test "direct routing, file names and zip entry safety" {
     assert !entry_path_is_safe("/etc/passwd")
     assert !entry_path_is_safe("C:\\evil.txt")
     assert !entry_path_is_safe("data\\..\\evil.txt")
+    // ADS, reserved names and trailing dot/space never deploy;
+    // legitimate backslash separators and inner spaces still do.
+    assert entry_path_is_safe("data\\level 1.txt")
+    assert entry_path_is_safe("console/com10.txt")
+    assert !entry_path_is_safe("game.dll:stream")
+    assert !entry_path_is_safe("data/con.txt")
+    assert !entry_path_is_safe("COM1")
+    assert !entry_path_is_safe("aux\\file.txt")
+    assert !entry_path_is_safe("data/file.txt.")
+    assert !entry_path_is_safe("data /file.txt")
+    assert !entry_path_is_safe("data/file.txt ")
+    assert !entry_path_is_safe("C:/evil.txt")
+    // A URL file name with those shapes falls back, never writes.
+    assert direct_file_name("https://example.com/con.zip", 7)
+        == "game_7.zip"
+    assert direct_file_name("https://example.com/game.dll:stream", 7)
+        == "game_7.zip"
+    assert direct_file_name("https://example.com/my game.zip", 7)
+        == "my game.zip"
     assert redact_url(
         "GET https://example.com/g.zip?token=secret: timed out",
         "https://example.com/g.zip?token=secret",

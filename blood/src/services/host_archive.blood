@@ -339,7 +339,7 @@ priv fn confined_relative(
     let is_absolute = normalized.starts_with("/")
         || (normalized.len() >= 2 && normalized.byte(1) == 58)
     if !is_absolute {
-        return bluestar.services.emulator_dlc.normalize_relative(normalized)
+        return bluestar.services.archive_extract.confined_path(normalized)
     }
     let root_key = path_key(root)
     let path_keyed = path_key(normalized)
@@ -350,7 +350,7 @@ priv fn confined_relative(
     // ascii_lower_str preserves byte length, so slicing the
     // original by the key's prefix length keeps the real casing.
     let relative = normalized[prefix.len()..normalized.len()].clone()
-    bluestar.services.emulator_dlc.normalize_relative(relative)
+    bluestar.services.archive_extract.confined_path(relative)
 }
 
 // ── CRC32 (table-driven, incremental) ────────────────────────────────
@@ -478,6 +478,18 @@ pub fn export_modpack_zip(
                 missing.push(icon_path.clone())
             }
         }
+    }
+    // The `icon/<basename>` fallback can still carry a reserved
+    // or ADS-shaped basename from a crafted pack; never embed an
+    // entry name the importer would refuse as unsafe.
+    if icon_entry is .Some(entry_name)
+        && bluestar.services.archive_extract.confined_path(entry_name)
+            is .None {
+        if pack.icon_path is .Some(icon_path) {
+            missing.push(icon_path.clone())
+        }
+        icon_entry = .None
+        icon_bytes = []
     }
     let exported = bluestar.services.mods_online.Modpack {
         name: pack.name.clone(),
@@ -610,7 +622,7 @@ priv fn load_modpack_zip(
             }
             continue
         }
-        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+        let normalized = match bluestar.services.archive_extract.confined_path(
             entry.path,
         ) {
             .Some(path) => path
@@ -715,7 +727,7 @@ priv fn load_modpack_zip(
     let icon_relative: Option<str> = .None
     let icon_bytes: Vec<u8> = []
     if parsed.icon_path is .Some(icon_path) {
-        let wanted = bluestar.services.emulator_dlc.normalize_relative(
+        let wanted = bluestar.services.archive_extract.confined_path(
             icon_path.replace("\\", "/"),
         )
         if wanted is .Some(relative) && is_icon_extension(relative) {
@@ -1571,7 +1583,7 @@ pub fn export_instance_streaming(
         has_instance_json = true
     }
     for extra in request.extra_entries {
-        let normalized = bluestar.services.emulator_dlc.normalize_relative(
+        let normalized = bluestar.services.archive_extract.confined_path(
             extra.name,
         )
         if normalized is .None || (normalized ?? "") != extra.name {
@@ -1897,6 +1909,51 @@ test "modpack import rejects zip-slip and missing manifest" {
         if refused_absolute is .Err(error) {
             assert error.code == "unsafe_path"
         }
+        // ADS and reserved entry names refuse like zip-slip,
+        // while a backslash-separated payload entry is fine.
+        let ads = zip.Archive.new()
+        ads.put("modpack.json", std.bytes.of_str(manifest), .Stored)?
+        ads.put("game.dll:stream", b"x", .Stored)?
+        std.sys.Fs.write("/src/ads.zip", zip.Archive.to_bytes(ads))?
+        let refused_ads = try import_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "/src/ads.zip",
+        )
+        assert refused_ads.is_err()
+        if refused_ads is .Err(error) {
+            assert error.code == "unsafe_path"
+        }
+        let reserved = zip.Archive.new()
+        reserved.put(
+            "modpack.json", std.bytes.of_str(manifest), .Stored)?
+        reserved.put("con.txt", b"x", .Stored)?
+        std.sys.Fs.write(
+            "/src/reserved.zip", zip.Archive.to_bytes(reserved))?
+        let refused_reserved = try import_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "/src/reserved.zip",
+        )
+        assert refused_reserved.is_err()
+        if refused_reserved is .Err(error) {
+            assert error.code == "unsafe_path"
+        }
+        let windows = zip.Archive.new()
+        windows.put(
+            "modpack.json", std.bytes.of_str(manifest), .Stored)?
+        windows.put("data\\level.txt", b"x", .Stored)?
+        std.sys.Fs.write(
+            "/src/windows.zip", zip.Archive.to_bytes(windows))?
+        let imported_windows = import_modpack_zip(
+            active_member(),
+            "/",
+            "/data2/modpacks",
+            "/src/windows.zip",
+        )?
+        assert imported_windows.name == fixture_pack().name
         let bare = zip.Archive.new()
         bare.put("readme.txt", b"hi", .Stored)?
         std.sys.Fs.write("/src/bare.zip", zip.Archive.to_bytes(bare))?

@@ -678,7 +678,8 @@ priv fn loader_zip_options() -> zip.Options {
 }
 
 /// Segmentos normalizados de una entrada, o vacío si la ruta no es
-/// confinable (absoluta, `..`, drive/ADS con `:`, vacía).
+/// confinable (absoluta, `..`, drive/ADS con `:`, nombre reservado
+/// Windows, punto/espacio final, vacía; ver `entry_path_is_safe`).
 priv fn loader_entry_segments(path: str) -> Vec<str> {
     if !bluestar.downloads.runner.entry_path_is_safe(path) {
         return []

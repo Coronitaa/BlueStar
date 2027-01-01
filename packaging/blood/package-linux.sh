@@ -366,7 +366,9 @@ sed -e "s/@VERSION@/$version/g" \
 } > "$stage/VERSION"
 
 mkdir -p "$stage/share/applications" "$stage/share/icons/hicolor/256x256/apps"
-sed -e 's/^Exec=.*/Exec=bluestar %U/' "$repo/packaging/linux/bluestar.desktop" \
+# El .desktop declara x-scheme-handler/nxm y /bluestar; %u (una sola
+# URL) para que el link llegue como único argv[1] al handler del entry.
+sed -e 's/^Exec=.*/Exec=bluestar %u/' "$repo/packaging/linux/bluestar.desktop" \
   > "$stage/share/applications/bluestar.desktop"
 if [ -f "$repo/src/BlueStar.App/Assets/bluestar.png" ]; then
   install -m 644 "$repo/src/BlueStar.App/Assets/bluestar.png" \

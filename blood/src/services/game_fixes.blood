@@ -1343,8 +1343,11 @@ pub fn uninstall_fix_layer(
     }
     let actions: Vec<str> = []
     for relative in layer.deployed_files {
-        let normalized = match bluestar.services.emulator_dlc
-            .normalize_relative(relative) {
+        // Deployed files were confined at deploy time; re-checking
+        // with confined_path keeps a tampered layer record from
+        // deleting/restoring through an ADS or reserved name.
+        let normalized = match bluestar.services.archive_extract
+            .confined_path(relative) {
             .Some(path) => path
             .None => continue
         }

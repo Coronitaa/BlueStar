@@ -769,7 +769,7 @@ priv fn extract_zip_confined(
         if entry.path.ends_with("/") || entry.path.ends_with("\\") {
             continue
         }
-        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+        let normalized = match bluestar.services.archive_extract.confined_path(
             entry.path,
         ) {
             .Some(path) => path

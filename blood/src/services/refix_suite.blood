@@ -387,6 +387,10 @@ pub struct Detection {
     pub files: Vec<str>
 }
 
+/// Read-only detection list from the local tree walk: never a
+/// write destination, so plain normalization is enough here.
+/// Every path that later writes/deletes goes through
+/// `archive_extract.confined_path` instead.
 priv fn normalized_files(entries: Vec<SnapshotEntry>) -> Vec<str> {
     let files: Vec<str> = []
     for entry in entries {
@@ -1046,7 +1050,7 @@ pub fn validate_payload_manifest(
     let seen_paths: Vec<str> = []
     let seen_destinations: Vec<str> = []
     for file in manifest.files {
-        match bluestar.services.emulator_dlc.normalize_relative(file.path) {
+        match bluestar.services.archive_extract.confined_path(file.path) {
             .Some(_) => {}
             .None => {
                 fail fail_with(
@@ -1069,7 +1073,7 @@ pub fn validate_payload_manifest(
         }
         seen_paths.push(file.path.clone())
         for destination in file.destinations {
-            match bluestar.services.emulator_dlc.normalize_relative(destination) {
+            match bluestar.services.archive_extract.confined_path(destination) {
                 .Some(_) => {}
                 .None => {
                     fail fail_with(
@@ -2521,7 +2525,7 @@ pub fn validate_install_manifest(
     manifest: InstallManifest,
 ) fails { SuiteError } {
     for file in manifest.deployed {
-        match bluestar.services.emulator_dlc.normalize_relative(file.path) {
+        match bluestar.services.archive_extract.confined_path(file.path) {
             .Some(_) => {}
             .None => {
                 fail fail_with(
@@ -2544,7 +2548,7 @@ pub fn validate_install_manifest(
         }
         match file.backup_path {
             .Some(backup) => {
-                match bluestar.services.emulator_dlc.normalize_relative(backup) {
+                match bluestar.services.archive_extract.confined_path(backup) {
                     .Some(_) => {}
                     .None => {
                         fail fail_with(
@@ -2570,7 +2574,7 @@ pub fn parse_refix_installed(text: str) -> Vec<str> fails { SuiteError } {
         if trimmed.len() == 0 {
             continue
         }
-        match bluestar.services.emulator_dlc.normalize_relative(trimmed) {
+        match bluestar.services.archive_extract.confined_path(trimmed) {
             .Some(path) => entries.push(path)
             .None => {
                 fail fail_with(
@@ -3636,7 +3640,7 @@ pub fn restore_save_backup_zip(
         if entry.path.ends_with("/") || entry.path.ends_with("\\") {
             continue
         }
-        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+        let normalized = match bluestar.services.archive_extract.confined_path(
             entry.path,
         ) {
             .Some(path) => path
@@ -5724,8 +5728,8 @@ priv fn validate_plan_for_execution(plan: SuitePlan) fails { SuiteError } {
             if effect.path == "." || effect.path.starts_with("firewall:") {
                 continue
             }
-            let normalized = match bluestar.services.emulator_dlc
-                .normalize_relative(effect.path) {
+            let normalized = match bluestar.services.archive_extract
+                .confined_path(effect.path) {
                 .Some(path) => path
                 .None => {
                     fail fail_with(
@@ -6116,16 +6120,16 @@ pub fn recover_suite_journal(
     }
     // Validate every path before touching anything.
     for entry in manifest.entries {
-        let normalized = bluestar.services.emulator_dlc
-            .normalize_relative(entry.path)
+        let normalized = bluestar.services.archive_extract
+            .confined_path(entry.path)
         if normalized is .None || (normalized ?? "") != entry.path {
             outcome.problems.push(
                 "unsafe journaled path '${entry.path}'; refusing recovery")
         }
     }
     for dir in manifest.created_dirs {
-        let normalized = bluestar.services.emulator_dlc
-            .normalize_relative(dir)
+        let normalized = bluestar.services.archive_extract
+            .confined_path(dir)
         if normalized is .None || (normalized ?? "") != dir {
             outcome.problems.push(
                 "unsafe journaled directory '${dir}'; refusing recovery")
@@ -6265,8 +6269,8 @@ priv fn journal_record(
     relative: str,
     mut state: JournalState,
 ) -> str needs { std.sys.Fs } fails { SuiteError } {
-    let normalized = match bluestar.services.emulator_dlc
-        .normalize_relative(relative) {
+    let normalized = match bluestar.services.archive_extract
+        .confined_path(relative) {
         .Some(path) => path
         .None => {
             fail fail_with(
@@ -6871,8 +6875,8 @@ priv fn execute_step(
                     )
                 }
             }
-            let normalized_dir = match bluestar.services.emulator_dlc
-                .normalize_relative(relative_dir) {
+            let normalized_dir = match bluestar.services.archive_extract
+                .confined_path(relative_dir) {
                 .Some(path) => path
                 .None => {
                     fail fail_with(
@@ -8142,6 +8146,16 @@ test "legacy refix_installed import validates every entry" {
         assert error.code == "unsafe_path"
     }
     assert (try parse_refix_installed("C:\\evil.dll")).is_err()
+    // ADS / reserved / trailing shapes refuse the whole import;
+    // backslash separators normalize and stay legitimate.
+    assert (try parse_refix_installed("bin/x.dll:stream")).is_err()
+    assert (try parse_refix_installed("con.txt")).is_err()
+    assert (try parse_refix_installed("bin/x.dll.")).is_err()
+    // (A trailing space on the line itself is line-format whitespace
+    // and trims away; a segment ending in space is the unsafe shape.)
+    assert (try parse_refix_installed("bin /x.dll")).is_err()
+    let windows = parse_refix_installed("bin\\x.dll\n")?
+    assert windows == ["bin/x.dll"]
 }
 
 priv fn write_fixture(

@@ -200,11 +200,16 @@ claves ×2, y AJ subió el toolchain a Blood 0.0.29).
    Windows, DPAPI/cookies/`.lnk`/update apply en Windows, paridad
    pixel. Checklist listo en `docs/WINDOWS_TEST_CHECKLIST.md`; CI
    diseñada sin activar en `docs/ci/`.
-2. **Protocolos `nxm://`/`bluestar://` sin handler en el entry**:
-   Inno los registra y el click cae en `unknown_command`. La
-   captura `nxm` dentro del panel Nexus sí funciona. (El doble
-   clic sin argumentos ya abre la GUI desde esta vía; antes caía
-   en el REPL.)
+2. **Protocolos `nxm://`/`bluestar://`**: handler en el entry
+   cerrado en vía AM (entrada 53) junto con el registro completo:
+   Inno ya registraba ambos en HKA → `BlueStar.exe "%1"` (URL como
+   único argv[1]) y el `.desktop` de Linux suma
+   `x-scheme-handler/nxm` (solo tenía `bluestar`) con `Exec %u`.
+   Queda verificación real: click desde navegador en Windows y
+   Linux, y el comportamiento con la app ya abierta (el .NET
+   reenviaba el link por named pipe a la instancia viva con mutex
+   single-instance; Blood no tenía ese IPC en la base de la vía).
+   La captura `nxm` dentro del panel Nexus ya funcionaba.
 3. **Motor de depots**: auth con cuenta/QR/2FA, Workshop depot,
    branch protegida solo vía FFI, manifest v4/delta.
 4. **Executor SuitePlan inalcanzable**: deploy/switch/uninstall
@@ -1645,3 +1650,43 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     settings sin consumidor, GUI del kit `ui`), pendientes
     de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+
+53. Vía AM protocolos + confined_path (2027-01-01, sobre
+    `c580ade`): handler de protocolos en el entry para
+    `nxm://`/`bluestar://` (antes el click desde el navegador
+    caía en `unknown_command` pese a que Inno ya registraba
+    ambos esquemas en HKA → `BlueStar.exe "%1"`, con la URL como
+    único argv[1]) y endurecimiento ADS/reservados de
+    `confined_path` (segmentos con `:` de alternate data
+    streams/drive y nombres reservados Windows nunca despliegan,
+    en línea con el rechazo que la extracción confinada ya
+    hacía). Registro por plataforma: Windows sin cambio de
+    registro (verificado en `packaging/blood/installer-blood.iss`,
+    solo se documentó el contrato argv[1] en el comentario);
+    Linux suma `x-scheme-handler/nxm` al `.desktop` (solo
+    declaraba `bluestar`) y `Exec` pasa de `%U` a `%u` en
+    `packaging/linux/bluestar.desktop` y en el `sed` de
+    `packaging/blood/package-linux.sh` que lo copia al stage, de
+    modo que el link llega como una sola URL. El generador
+    `.desktop` de código (`services/host_desktop.blood`) es de
+    shortcuts por juego y correctamente no declara handlers de
+    esquema. Docs: ítem 2 de la lista final honesta actualizado,
+    checklist Windows pasa la fila de protocolos de falla
+    conocida a criterio pasa/falla (incluye repetir con la app
+    abierta), `docs/CLI.md` aclara que el link del navegador lo
+    atiende el entry y `mods manual` sigue por stdin/env, y
+    `docs/PACKAGING.md` documenta los handlers del `.desktop`.
+    Evidencia: `blood check` ok, suite 709/709 (703 base + 6
+    de parseo/ruteo de protocolos; una corrida murió por OOM con
+    vías paralelas y se re-corrió entera verde), `blood lint`
+    exit 0 sin warnings (564 advices), IR linux-arm64 y
+    windows-x64 de 278 shards cada uno, todo con toolchain
+    0.0.29. Brechas:
+    verificación real del click en navegador Windows/Linux
+    (registro efectivo en Linux depende de instalar el
+    `.desktop` en ruta XDG; el portable Windows no registra
+    protocolos, solo el Setup), e IPC single-instance: el .NET
+    tenía mutex + named pipe que reenviaba el link a la
+    instancia viva y Blood no lo tenía en la base de esta vía,
+    así que el comportamiento con la app ya abierta queda por
+    verificar/cerrar.

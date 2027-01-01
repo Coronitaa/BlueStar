@@ -105,6 +105,18 @@ pub struct HostFacts {
     /// instance (or the first card) once the state is built.
     pub open_detail: bool = false
     pub open_screen: str = ""
+    /// Deep link `bluestar://` (frente AM-1, ver
+    /// `services.protocol_links`): AppId destino, 0 = sin link.
+    /// Con `open_instance_app_id` se abre la instancia instalada
+    /// de ese AppId si existe y si no se cae a Explore, como
+    /// `HandleBlueStarUrlAsync` (.NET); sin él, directo a Explore.
+    pub open_app_id: u64 = 0
+    pub open_instance_app_id: bool = false
+    /// Aviso honesto de protocolo para mostrar al abrir (p. ej. un
+    /// `nxm://` llegado al head GUI standalone, que no instala:
+    /// eso lo hace el entry `bluestar.main`). Nunca lleva el
+    /// enlace crudo ni su token.
+    pub protocol_notice: str = ""
     /// Local hour 0-23 for the Home greeting (24 = unknown).
     pub greeting_hour: u64 = 24
     /// Own exe path + `$APPIMAGE` (vía U): the update banner
@@ -369,6 +381,12 @@ pub fn initial_state_host(
         state.screen = .BigPicture
     }
     bluestar.gui.home.sync_tasks(mut state)
+    if host.protocol_notice.len() > 0 {
+        state.notice = host.protocol_notice.clone()
+    }
+    if host.open_app_id > 0 {
+        open_protocol_app(mut state, host, separator)
+    }
     if host.open_detail {
         let visible_cards = bluestar.gui.home.visible(state)
         for i in 0..visible_cards.len() {
@@ -380,6 +398,78 @@ pub fn initial_state_host(
         let _ = bluestar.gui.home.open_detail(mut state)
     }
     move state
+}
+
+/// Ruteo del deep link `bluestar://` sobre el estado inicial
+/// (frente AM-1): instancia instalada del AppId si la acción es
+/// `instance`/`library` y existe; si no, Explore con el detalle
+/// del juego abierto, como `HandleBlueStarUrlAsync` (.NET). La
+/// fila sale de las ya cargadas o del catálogo local por AppId
+/// (`catalog.get_by_app_id`); si no está en el catálogo local se
+/// abre Explore con aviso honesto, sin inventar la fila (el .NET
+/// la trae de la API: brecha declarada). El efecto `OpenDetail`
+/// se encola en `explore_effects` para que el host traiga los
+/// detalles igual que con un click del usuario.
+priv fn open_protocol_app(
+    mut state: bluestar.gui.home.State,
+    host: HostFacts,
+    separator: str,
+) needs { std.sys.Fs } {
+    if host.open_instance_app_id {
+        let visible_cards = bluestar.gui.home.visible(state)
+        for i in 0..visible_cards.len() {
+            if visible_cards[i].app_id == host.open_app_id {
+                state.focus_index = i
+                if bluestar.gui.home.open_detail(mut state) {
+                    return
+                }
+                break
+            }
+        }
+    }
+    state.screen = .Explore
+    let present = false
+    for app in state.explore_state.apps {
+        if app.app_id == host.open_app_id {
+            present = true
+        }
+    }
+    if !present && !host.use_fixtures {
+        if host.app_data is .Some(dir) {
+            let path = bluestar.catalog.catalog_path(dir, separator)
+            match (try bluestar.catalog.get_by_app_id(path, host.open_app_id)) {
+                .Ok(found) => if found is .Some(app) {
+                    let rows = state.explore_state.apps.clone()
+                    rows.push(app.clone())
+                    let _ = bluestar.gui.explore.on(
+                        mut state.explore_state,
+                        .SetRows {
+                            apps: rows,
+                            meta: state.explore_state.meta.clone(),
+                        },
+                    )
+                    present = true
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if !present {
+        state.explore_state.notice =
+            "App ${host.open_app_id} is not in the local catalog yet, so its detail cannot open from the link."
+        state.notice = state.explore_state.notice.clone()
+        return
+    }
+    let effect = bluestar.gui.explore.on(
+        mut state.explore_state,
+        .OpenApp { app_id: host.open_app_id },
+    )
+    match effect {
+        .OpenDetail { app } => state.explore_effects.push(
+            .OpenDetail { app: app.clone() },
+        )
+        _ => {}
+    }
 }
 
 /// Initial state without host facts (free tier, no runners):
@@ -6120,6 +6210,31 @@ pub fn main() -> u8 needs {
     let use_fixtures = false
     let open_detail = false
     let open_screen = ""
+    // Deep link `bluestar://` (frente AM-1): este head standalone
+    // rutea igual que el entry; un `nxm://` o un link inválido no
+    // se instala acá (eso es `bluestar.main`) y queda como aviso
+    // honesto sin el enlace crudo.
+    let open_app_id: u64 = 0
+    let open_instance_app_id = false
+    let protocol_notice = ""
+    let protocol_route =
+        bluestar.services.protocol_links.route_for_args(std.os.args())
+    match protocol_route {
+        .BlueStar { action, app_id } => {
+            open_app_id = app_id
+            open_instance_app_id =
+                action == .InstanceOrExploreGame
+        }
+        .Nxm { game_domain: _, mod_id: _, file_id: _ } => {
+            protocol_notice =
+                "Nexus Mod Manager links install through the BlueStar entry point, not the standalone GUI head."
+        }
+        .Invalid { scheme: _, reason: _ } => {
+            protocol_notice =
+                bluestar.services.protocol_links.error_message(protocol_route)
+        }
+        .NotProtocol => {}
+    }
     for arg in std.os.args() {
         if arg == "--fixture" {
             use_fixtures = true
@@ -6202,6 +6317,9 @@ pub fn main() -> u8 needs {
         use_fixtures: use_fixtures,
         open_detail: open_detail,
         open_screen: open_screen,
+        open_app_id: open_app_id,
+        open_instance_app_id: open_instance_app_id,
+        protocol_notice: protocol_notice,
         greeting_hour: local_hour(),
         self_path: self_path.clone(),
         appimage_path: appimage.clone(),

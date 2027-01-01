@@ -24,6 +24,24 @@
 /// Steam shortcuts point at: exit 2 on a bad id, otherwise the
 /// tracked `instances launch --wait` session.
 ///
+/// Protocol links (frente AM-1, `services.protocol_links`): a
+/// single `nxm://`/`vortex://`/`nxm-protocol://` argument (what
+/// the OS protocol registration passes as `"%1"`, like .NET
+/// `App.xaml.cs` cold start) installs the Nexus mod into the
+/// installed instance matching its game domain through the
+/// existing manual flow (`host_mods.manual_download`, BLU gate in
+/// the service, token never printed/logged/persisted in clear
+/// beyond that flow); a single `bluestar://explore|instance/<id>`
+/// argument opens the GUI on that game/instance, like
+/// `HandleBlueStarUrlAsync`. Malformed links and unexpected hosts
+/// exit 2 with a redacted message instead of falling into
+/// `unknown_command`, which echoes its argument. Gaps vs .NET,
+/// declared: no single-instance mutex/IPC pipe and no protocol
+/// registration from this entry yet, so a link clicked while the
+/// GUI is already running starts a second process (nxm installs
+/// headless, bluestar opens a second window) instead of being
+/// forwarded to the running instance.
+///
 /// Depot downloads run through the bounded Rust sidecar when
 /// `BLUESTAR_DEPOT_ENGINE` (engine program) is set, or when the
 /// `DepotDownloaderMod[.exe]` sidecar staged beside this
@@ -568,6 +586,95 @@ pub fn locate_proton_script(
     locate_proton_script_for(steam_root, .None, .None, .None)
 }
 
+/// `nxm://` cold start (frente AM-1): gate BLU primero (como
+/// `mods_gate_and_resolve` en el CLI, y `manual_download` vuelve
+/// a gatear en el servicio), instancia por dominio Nexus
+/// (`protocol_links.nxm_instance_index`, espejo de
+/// `HandleNxmUrlAsync`/`ResolveGameDomainAsync` sin la prueba de
+/// slug contra la API), e instalación por el flujo manual
+/// existente. El enlace crudo viaja solo en el parámetro `link`
+/// hacia `manual_download`: los mensajes usan la etiqueta
+/// redactada o el outcome del servicio, que nunca ecoa el token.
+/// Exit codes del contrato CLI (`cli.exit_code_for`): malformado
+/// 2 (ya filtrado por el parseo), sin instancia 3, resto 1.
+priv fn protocol_nxm_outcome(
+    route: bluestar.services.protocol_links.ProtocolRoute,
+    link: str,
+    context: bluestar.cli.Context,
+) -> u8 needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let game_domain = ""
+    match route {
+        .Nxm { game_domain: domain, mod_id: _, file_id: _ } => {
+            game_domain = domain.clone()
+        }
+        _ => return 2
+    }
+    match (try bluestar.services.mods.authorize_operation(
+        context.blu_membership,
+        .Install,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => {
+            std.sys.Stdio.eprintln("error [${error.code}]: ${error.message}")
+            return bluestar.cli.exit_code_for(error.code)
+        }
+    }
+    let instances = context.instances.clone() ?? []
+    let app_ids: Vec<u64> = []
+    let names: Vec<str> = []
+    for instance in instances {
+        app_ids.push(instance.app_id)
+        names.push(instance.name.clone())
+    }
+    let index = bluestar.services.protocol_links.nxm_instance_index(
+        game_domain, app_ids, names,
+    )
+    if index is .None {
+        std.sys.Stdio.eprintln(
+            "error [not_found]: Got a Nexus Mods download for '${game_domain}', but no installed instance of that game was found.",
+        )
+        return bluestar.cli.EXIT_NOT_FOUND
+    }
+    let instance = instances[index ?? 0].clone()
+    let separator = context.separator.clone()
+    let instances_root = match context.app_data.clone() {
+        .Some(dir) => "${dir}${separator}instances"
+        .None => "instances"
+    }
+    let cache_root = match context.app_data.clone() {
+        .Some(dir) => "${dir}${separator}cache"
+        .None => "cache"
+    }
+    let config = bluestar.services.host_mods.host_mods_config(cache_root)
+    config.nexus_api_key = context.nexus_api_key.clone()
+    let outcome = bluestar.services.host_mods.manual_download(
+        bluestar.services.mods.ModsContext {
+            membership: context.blu_membership.clone(),
+            instances_root: instances_root,
+            separator: separator,
+            instance_id: instance.id.clone(),
+            install_path: instance.install_path.clone(),
+            now_unix: context.now_unix,
+            extractor_override: context.archive_extractor.clone(),
+        },
+        config,
+        "nexus",
+        link,
+        instance.app_id,
+    )
+    if outcome.ok {
+        let verb = if outcome.updated { "Updated" } else { "Installed" }
+        match (try std.sys.Stdio.write_out(
+            "${verb} ${outcome.mod_name} on ${instance.name}.\n",
+        )) {
+            .Ok(_) => return 0
+            .Err(_) => return 1
+        }
+    }
+    std.sys.Stdio.eprintln("error [${outcome.code}]: ${outcome.message}")
+    bluestar.cli.exit_code_for(outcome.code)
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let os = bluestar.platform.current_os()
     let separator = os.separator()
@@ -740,7 +847,36 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         resolve_blu_config(os, app_data, self_path)
     }
     let gui_args = std.os.args()
-    if gui_args.len() == 0 || gui_args[0] == "--gui" {
+    // Protocol handler (frente AM-1): detectado acá, antes del
+    // dispatch CLI y de la GUI. Inválido = exit 2 redactado (nunca
+    // `unknown_command`, que ecoa el argumento con su token);
+    // `bluestar://` abre la GUI en el destino; `nxm://` sigue de
+    // largo y se atiende tras armar el contexto CLI, antes del
+    // dispatch, con las claves ya resueltas.
+    let protocol_route =
+        bluestar.services.protocol_links.route_for_args(gui_args)
+    let protocol_open_app_id: u64 = 0
+    let protocol_open_instance = false
+    let protocol_nxm = false
+    match protocol_route {
+        .Invalid { scheme: _, reason: _ } => {
+            std.sys.Stdio.eprintln(
+                "error [invalid_argument]: ${bluestar.services.protocol_links.error_message(protocol_route)}",
+            )
+            return 2
+        }
+        .BlueStar { action, app_id } => {
+            protocol_open_app_id = app_id
+            protocol_open_instance =
+                action == .InstanceOrExploreGame
+        }
+        .Nxm { game_domain: _, mod_id: _, file_id: _ } => {
+            protocol_nxm = true
+        }
+        .NotProtocol => {}
+    }
+    if gui_args.len() == 0 || gui_args[0] == "--gui"
+        || protocol_open_app_id > 0 {
         let use_fixtures = false
         let open_detail = false
     let open_screen = ""
@@ -779,6 +915,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             use_fixtures: use_fixtures,
             open_detail: open_detail,
             open_screen: open_screen,
+            open_app_id: protocol_open_app_id,
+            open_instance_app_id: protocol_open_instance,
             greeting_hour: bluestar.gui.main.local_hour(),
             self_path: self_path.clone(),
             appimage_path: appimage.clone(),
@@ -864,11 +1002,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 dispatch_args.push(raw_args[i].clone())
             }
         }
-    } else {
+    } else if !protocol_nxm {
         for arg in raw_args {
             dispatch_args.push(arg.clone())
         }
     }
+    // Con `protocol_nxm`, `dispatch_args` queda vacío a propósito:
+    // el enlace (con su token) no entra en las palabras del CLI ni
+    // en ningún mensaje; se atiende abajo antes del dispatch.
     // Mod provider API keys for the CLI (vía AD): personal secure
     // storage > environment > bundled, the same resolution the
     // GUI host runs (vía W). Values travel in the context only;
@@ -995,6 +1136,31 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     // commands from stdin until exit/EOF (bare invocation opens
     // the GUI above). The strict reactor applies: a REPL session
     // may run any command.
+    if protocol_nxm {
+        // Reactor estricto, como todo comando `mods` con claves.
+        return provide {
+            std.sys.Host,
+            http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
+            bluestar.downloads.depot_ffi.Engine,
+            bluestar.downloads.depot_ffi.Live,
+            bluestar.services.prereq_host.PrereqSys,
+            bluestar.services.prereq_host.LivePrereqProbe,
+            std.tasks.PoolTasks,
+            http.Client.Reactor(http.ClientReactorConfig {
+                allow_http: false,
+                allow_private_ips: false,
+            }),
+            http.Client.Redirects(http.RedirectConfig {}),
+        } {
+            protocol_nxm_outcome(
+                protocol_route,
+                bluestar.services.protocol_links.clean_arg(raw_args[0]),
+                context,
+            )
+        }
+    }
     let repl_mode = dispatch_args.len() == 1
         && (dispatch_args[0] == "cli" || dispatch_args[0] == "--cli")
     if repl_mode {
