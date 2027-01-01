@@ -105,6 +105,82 @@ consumidores, no de su código.
 | Empaquetado (portable, Inno, MSIX, tar.gz/AppImage x64/arm64) | `build-release.ps1`, `installer.iss`, `packaging/linux/` | verificado Linux x64 (vía H) | `packaging/blood/package-linux.sh` tar.gz reproducible + AppImage opcional con binario Blood, sidecar Rust, librería FFI+header, wgpu empaquetado, checksums; artefacto real 15,3 MB verificado desde directorio limpio y hash reproducible. Windows portable `package-windows.ps1` y matriz CI en `docs/ci/package-blood.yml` sin activar. Brechas: Inno/MSIX/firma, libs sistema Linux asumidas, CI pendiente de Valen |
 | Tests como oráculo | 1.162 métodos xUnit | en curso | Portar primero Core/Infrastructure sin WPF; cada slice Blood con tests propios |
 
+## Paridad restante (auditoría vía Z, 2026-12-31, sobre `2872407`)
+
+Auditoría fila por fila del mapa contra el código Blood (el checkout
+de trabajo es sparse: sin fuentes WPF/.NET, el contraste .NET sale de
+`docs/CLI.md` y de las cabeceras que citan el contrato). Veredicto:
+el backend y la GUI están mucho más completos de lo que las filas
+históricas de arriba declaran (varias quedaron en las vías G–M: «sin
+modales», «Stop se rechaza», «aplicación visual sin GUI» y la lista
+de brechas de diálogos ya no son ciertas), pero el problema real ya
+no es «pantallas que faltan» sino **superficie implementada pero no
+alcanzable o no ejecutada**, más tres huecos de instalación fresca.
+Esta sección manda sobre las brechas viejas de las filas cuando
+conflicten; la cronología conserva la historia.
+
+### Cerrado en esta vía
+
+- **Multi-depot falso Ready**: `downloads start` corría solo el
+  primer depot seleccionado y marcaba Ready. Ahora corre todos los
+  depots seleccionados en orden, Ready/historial persisten solo en
+  el último (una falla intermedia nunca sella una instalación
+  parcial), y los overrides de un solo depot (manifest file/id,
+  clave) con varios depots seleccionados responden `usage`.
+- **`migrate_settings` sin caller**: `load_settings` ahora aplica
+  las migraciones puras en cada carga y persiste best-effort si
+  algo cambió (la remoción de clave bundleada sigue necesitando el
+  secreto, que storage no conoce).
+- **CI que nacía roja**: `blood-migration`, `catalog-sync` y
+  `community-stats-sync` no construían la staticlib Rust que
+  `package.blood` enlaza siempre; un runner limpio no linkeaba.
+  Ahora checkout pineado del motor + cargo + depósito en
+  `blood/native/`, igual que `package-blood`. Siguen sin activar.
+- **`blood/README.md`** reescrito: decía que GUI/servicios no
+  existían y que casi todo el CLI era `not_ported`.
+
+### Bloqueantes de paridad (orden sugerido)
+
+| # | Brecha | Evidencia | Esfuerzo |
+|---|---|---|---|
+| 1 | **Instalar desde la GUI no descarga**: el diálogo encola en la cola pura de Detail y el host solo persiste `status=1`; ningún pump corre el runner/sidecar, Pause/Resume/Cancel/Retry y el flyout operan sobre la cola en memoria, no hay pantalla Downloads ni historial GUI, y el `InstallPlan` completo se drena como notice | `gui/detail.blood`, `gui/main.blood` (`host_pump`, `queue_screen_effects`), `gui/home.blood` (`sync_tasks`) | 3–5 slices (cola global + runner con progreso/cancel real + pantalla + post-pasos del plan) |
+| 2 | **Instalación fresca sin catálogo ni payloads**: nadie descarga/importa el snapshot del catálogo (`snapshot_update_needed`/`zstd_decompress` sin caller, packaging no bundlea `catalog.db`), y ReFix/Smoke/Cream solo funcionan si `appData/tools/…` ya existía de .NET | `catalog/builder.blood`, `cli.blood` (`payload_unavailable`) | catálogo 1 slice; payload ReFix/DLC 1–2 |
+| 3 | **BigPicture inalcanzable**: no es `Screen`, no hay entrada en nav, la acción de palette muere en notice, datos fixture y gamepad sin coordinador que le alimente eventos | `gui/home.blood`, `gui/bigpicture.blood` | 2–3 slices + hardware |
+| 4 | **Importar no importa**: Steam/Epic/Microsoft = notice; ZIP/carpeta abren picker y muestran la ruta. Sin duplicado real ni drag-and-drop | `gui/home.blood` (`apply_import_source`) | 2–3 slices |
+| 5 | **Acciones Detail muertas con servicio existente**: Import DLCs, deploy/uninstall emulador, scan prerequisites, OpenFolder, FindSimilar, CopyLogs, LaunchAdditional devuelven `host_required` y nunca llegan a un executor; filas Settings muertas (`clear_cache`, download-dir, api-keys) muestran el id crudo pese a existir picker/host | `gui/detail.blood:on`, `gui/home.blood` | 1 slice (routing + jobs) |
+| 6 | **CLI: 14 comandos `not_ported`** sin enumerar en el mapa: `instances clone\|delete\|import\|create\|update`, `catalog suggest\|metadata\|dlc\|events\|tags`, `refix show\|check-update\|releases\|update-outdated`, más REPL y `--depotdownloader`. Paridad GUI↔CLI de mods incumplida (CLI solo Thunderstore/local; su `Context` ni transporta claves) y `docs/CLI.md` desactualizado (`updates install`, `settings get`, catálogo local) | `cli.blood` dispatch, `docs/CLI.md` | chicos: `catalog metadata\|dlc\|tags`, `instances update\|delete`, `refix show`, docs (1 slice); mods online CLI 2–3; create/import/clone con serializador fresco 1–2 |
+| 7 | **Módulos puros sin caller**: `refix_suite` (perfiles/saves/pasos Windows), `launcher/compat` y `steam_local` (locator/health/biblioteca), proveedores de manifests (parsers sin orquestación en el camino de descarga), loaders BepInEx/UE4SS (solo parsers de releases), ratings de comunidad (`ratingsPorted:false` con parser existente) | `services/`, `launcher/`, `downloads/manifests.blood` | 1 slice por módulo cableado |
+| 8 | **Verificación que falta, no código**: build+run Windows/arm64, runtime WebView2/WebKitGTK real (embedding bloqueado por `ui` sin HWND), gamepad en hardware, BLU/claves/búsquedas con claves reales, auth Steam con cuenta/QR y Workshop depot en el motor, paridad pixel/animaciones BLU | matriz de plataformas | CI de Valen + su prueba física; código 1 slice por plataforma |
+
+### Gaps chicos conocidos (<1 slice, sin cerrar acá)
+
+Botones Play/Kill de card actúan sobre la card enfocada y no la
+clickeada; `ToggleLanguage` del sidebar y toggles de Explore no
+persisten; el disclaimer Import DLCs aceptado no se guarda; Explore
+AddInstance pisa `instance.json` sin guard de duplicado ni badge
+«en biblioteca»; tab Logs nunca se puebla; `engine detect` pasa
+`empty_facts()` (nunca lee PE/Unity de disco); `prerequisites check`
+solo Linux con glibc/userns sin recolectar; playtime sin checkpoint
+de 60 s y `lastPlayedAt` con hora de arranque; `already_running:
+false` hardcodeado; supervisor sin drenar stdout/stderr ni
+`wineserver -k`; shortcuts CLI `--desktop/--start-menu` siguen
+`lnk_not_ported` aunque `host_desktop` ya crea `.desktop`/`.lnk`;
+marker portable de settings sin portar; smoke de `package-blood`
+no detecta GUI/webview compilados fuera (falta wgpu/WebKitGTK en el
+workflow y `-RequireWebView2Loader` en Windows); `docs/PACKAGING_WINDOWS.md`
+y `docs/GUI_BUILD_LINUX.md` con afirmaciones superadas por la vía V.
+
+### Depende de Valen
+
+Activar workflows (copiar `docs/ci/*.yml` a `.github/workflows/`;
+catalog/community encienden publicación automática y necesitan
+secrets + apagar el equivalente .NET), prueba Windows real
+(build+run, `dumpbin`, portable/Setup, update in-place), claves
+reales (BLU, Nexus/Workshop, keyring/DPAPI), firma de código, y
+decisiones: Store/MSIX, migración a Blood 0.0.29, BLU en Linux
+(hoy `None` por paridad .NET: mods inutilizables en Linux), clave
+bundleada embebida por packaging.
+
 ## Bug install→ready: causa raíz
 
 `GameInstance` es un record inmutable sin `INotifyPropertyChanged`:
@@ -867,3 +943,21 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     claves reales, DPAPI sin portar, campo de clave sin
     enmascarar; build+run arm64/Windows, runtime WebView2 real
     y paridad pixel siguen pendientes de CI y prueba física).
+
+31. Vía Z, auditoría de paridad (2026-12-31, sobre `2872407`):
+    fan-out GUI/CLI-backend/plataforma contra el mapa; sección
+    «Paridad restante» nueva que manda sobre las brechas viejas de
+    las filas. Cerrado en la vía: multi-depot de `downloads start`
+    (todos los depots seleccionados, Ready solo al final, overrides
+    de un depot con varios = `usage`, test nuevo),
+    `migrate_settings` aplicado en `load_settings` con persistencia
+    best-effort, staticlib del motor en los tres workflows de
+    `docs/ci/` que no la construían (runner limpio no linkeaba;
+    siguen sin activar) y `blood/README.md` reescrito. Evidencia:
+    `blood check` ok, suite completa 580/580 (`BLOOD_JOBS=1`),
+    `blood lint` exit 0 solo advices, IR linux-arm64 y windows-x64
+    278 shards c/u, YAML de `docs/ci/` parsean. Brechas que quedan:
+    las de la sección de paridad restante (descargas GUI sin
+    executor, instalación fresca sin catálogo/payloads, BigPicture
+    e import inalcanzables, 14 comandos CLI `not_ported`, módulos
+    puros sin caller, verificación Windows/arm64/claves reales).

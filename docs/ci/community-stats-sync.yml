@@ -47,6 +47,25 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
+      - name: Checkout depot engine (Rust)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: Coronitaa/DepotDownloaderMod
+          # Mismo pin que package-blood.yml (head de feat/rust-rewrite
+          # verificado 2026-12-31). Sin esto, un runner limpio no
+          # linkea: package.blood enlaza depotdownloader_mod desde
+          # blood/native/ (gitignored) en todo build/test (auditoría Z).
+          ref: 75969cfcc150aa506b60bc11ad7fbfb704d70ed2
+          path: engine
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch head, verificado 2026-12-31
+        with:
+          toolchain: stable
+      - name: Build depot engine staticlib into blood/native
+        run: |
+          cargo build --release --locked --manifest-path engine/rust/Cargo.toml
+          mkdir -p blood/native
+          cp engine/rust/target/release/libdepotdownloader_mod.a blood/native/
 
       - name: Install pinned Blood toolchain
         run: |
