@@ -1,0 +1,1187 @@
+/// Confined archive extraction (vía AG): one entry list for
+/// every archive family BlueStar deploys, validated before any
+/// caller writes a byte.
+///
+/// Formats:
+/// - ZIP through the `zip` package (CRC verified), as before.
+/// - tar / tar.gz through a pure-Blood ustar/GNU/PAX reader
+///   below (header checksums verified, links and special files
+///   refused, `std.compress.gzip` for the outer layer).
+/// - RAR / 7z through an external extractor the system already
+///   ships, extracted into a private staging directory and
+///   re-validated by walking it: Windows 10+ `tar.exe`
+///   (libarchive, reads RAR4/RAR5/7z), `bsdtar`, `7z`/`7zz` or
+///   `unrar` when present. Nothing is bundled: the UnRAR and
+///   7-Zip SDK licences carry restrictions incompatible with
+///   linking them into this GPL-3 build, and a pure-Blood
+///   RAR/7z decoder is a project, not a slice. When no
+///   extractor exists the answer stays the honest
+///   `unsupported_archive`, naming what to install.
+///   `BLUESTAR_ARCHIVE_EXTRACTOR` (resolved by the caller and
+///   passed in as data) pins one program, invoked with
+///   bsdtar-style arguments (`-xf <archive> -C <staging>`).
+///
+/// Confinement is identical for every format: entries are
+/// normalized with `emulator_dlc.normalize_relative`, backslash
+/// and `:` segments, Windows reserved names and trailing
+/// dot/space segments are refused, duplicates are
+/// case-insensitive, file/directory prefix conflicts refuse the
+/// whole archive, and caller caps bound entries, per-entry and
+/// total inflated bytes. Symlinks/hardlinks/special files never
+/// deploy: tar link entries refuse the archive, and the staging
+/// walk refuses any node that is not a regular file or
+/// directory, so an extractor that materialized a link cannot
+/// smuggle one into the game folder.
+namespace bluestar.services.archive_extract
+
+/// Caller caps. Zero means the default for that field.
+@derive(Copy)
+pub struct ArchiveLimits {
+    pub max_entries: u64 = 8192
+    pub max_entry_bytes: u64 = 536870912
+    pub max_total_bytes: u64 = 2147483648
+    pub max_archive_bytes: u64 = 1073741824
+}
+
+/// One validated regular file, path normalized with `/`.
+pub struct ExtractedEntry {
+    pub path: str = ""
+    pub bytes: Vec<u8> = []
+    pub executable: bool = false
+}
+
+/// Extraction outcome. `code`: `ok`, `unsupported_archive`,
+/// `invalid_archive`, `unsafe_path`, `empty_archive`,
+/// `too_large`, `io_error`.
+pub struct ExtractOutcome {
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub format: str = ""
+    pub entries: Vec<ExtractedEntry> = []
+}
+
+priv fn outcome(
+    ok: bool,
+    code: str,
+    message: str,
+    format: str,
+) -> ExtractOutcome {
+    ExtractOutcome {
+        ok: ok,
+        code: code.clone(),
+        message: message.clone(),
+        format: format.clone(),
+        entries: [],
+    }
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn byte_at(bytes: Vec<u8>, index: u64) -> u64 {
+    if index < bytes.len() {
+        bytes[index].to_u64()
+    } else {
+        0
+    }
+}
+
+priv fn starts_with_bytes(bytes: Vec<u8>, magic: Vec<u8>) -> bool {
+    if bytes.len() < magic.len() {
+        return false
+    }
+    for i in 0..magic.len() {
+        if bytes[i] != magic[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Archive family by magic bytes, never by extension: `zip`,
+/// `rar`, `7z`, `tar`, `tar_gz` or `unknown`. A tar candidate
+/// must also pass its first header checksum, so random data
+/// with `ustar` at offset 257 is not a tar.
+pub fn detect_format(bytes: Vec<u8>) -> str {
+    if starts_with_bytes(bytes, b"PK\x03\x04")
+        || starts_with_bytes(bytes, b"PK\x05\x06")
+        || starts_with_bytes(bytes, b"PK\x07\x08") {
+        return "zip"
+    }
+    if starts_with_bytes(bytes, b"Rar!\x1a\x07\x00")
+        || starts_with_bytes(bytes, b"Rar!\x1a\x07\x01\x00") {
+        return "rar"
+    }
+    if starts_with_bytes(bytes, b"7z\xbc\xaf\x27\x1c") {
+        return "7z"
+    }
+    if starts_with_bytes(bytes, b"\x1f\x8b") {
+        return "tar_gz"
+    }
+    if bytes.len() >= 512 && tar_header_checksum_ok(bytes, 0) {
+        return "tar"
+    }
+    "unknown"
+}
+
+// ---------------------------------------------------------------------
+// Shared confined validation
+// ---------------------------------------------------------------------
+
+priv fn segment_is_reserved(segment: str) -> bool {
+    let stem = lower(segment.split(".")[0])
+    stem == "con" || stem == "prn" || stem == "aux" || stem == "nul"
+        || stem == "com1" || stem == "com2" || stem == "com3"
+        || stem == "com4" || stem == "com5" || stem == "com6"
+        || stem == "com7" || stem == "com8" || stem == "com9"
+        || stem == "lpt1" || stem == "lpt2" || stem == "lpt3"
+        || stem == "lpt4" || stem == "lpt5" || stem == "lpt6"
+        || stem == "lpt7" || stem == "lpt8" || stem == "lpt9"
+}
+
+/// Normalizes one entry path or refuses it. Stricter than
+/// `normalize_relative`: backslash, `:` (ADS/drive), reserved
+/// Windows names and trailing dot/space segments never deploy,
+/// whatever the host OS, because the destination is a Windows
+/// game layout more often than not.
+pub fn confined_path(raw: str) -> Option<str> {
+    if raw.contains(":") {
+        return .None
+    }
+    // Windows-made archives use backslash separators; they are
+    // normalized, then every segment is validated as usual.
+    let normalized = match bluestar.services.emulator_dlc
+        .normalize_relative(raw.replace("\\", "/")) {
+        .Some(path) => path
+        .None => return .None
+    }
+    for segment in normalized.split("/") {
+        if segment.len() == 0 || segment.ends_with(".")
+            || segment.ends_with(" ")
+            || segment_is_reserved(segment) {
+            return .None
+        }
+        for i in 0..segment.len() {
+            let byte = segment.byte(i)
+            if byte < 32 || byte == 127 {
+                return .None
+            }
+        }
+    }
+    .Some(normalized)
+}
+
+/// Validates a full entry list: confined paths, case-insensitive
+/// duplicates, file/directory prefix conflicts and caps. The
+/// returned entries carry normalized paths; on refusal the
+/// outcome names the offending entry and nothing is usable.
+priv fn validate_entries(
+    raw_entries: Vec<ExtractedEntry>,
+    limits: ArchiveLimits,
+    format: str,
+) -> ExtractOutcome {
+    if raw_entries.len() > limits.max_entries {
+        return outcome(false, "too_large",
+            "Archive has ${raw_entries.len()} entries, over the ${limits.max_entries} limit.",
+            format)
+    }
+    let entries: Vec<ExtractedEntry> = []
+    let seen: Map<str, bool> = Map.new()
+    let total: u64 = 0
+    for raw in raw_entries {
+        let normalized = match confined_path(raw.path) {
+            .Some(path) => path
+            .None => return outcome(false, "unsafe_path",
+                "Blocked unsafe archive entry path: ${raw.path}", format)
+        }
+        if seen.lookup(lower(normalized)) is .Some(_) {
+            return outcome(false, "invalid_archive",
+                "Archive contains '${normalized}' twice.", format)
+        }
+        seen.insert_str_view(lower(normalized), true)
+        if raw.bytes.len() > limits.max_entry_bytes {
+            return outcome(false, "too_large",
+                "Archive entry '${normalized}' is ${raw.bytes.len()} bytes, over the ${limits.max_entry_bytes} limit.",
+                format)
+        }
+        total += raw.bytes.len()
+        if total > limits.max_total_bytes {
+            return outcome(false, "too_large",
+                "Archive inflates past the ${limits.max_total_bytes} byte limit.",
+                format)
+        }
+        entries.push(ExtractedEntry {
+            path: normalized,
+            bytes: raw.bytes.clone(),
+            executable: raw.executable,
+        })
+    }
+    // A file that is also a directory prefix of another entry
+    // cannot deploy on any filesystem.
+    let ancestors: Map<str, bool> = Map.new()
+    for entry in entries {
+        let parts = lower(entry.path).split("/")
+        let built = ""
+        for i in 0..parts.len() - 1 {
+            built = if built.len() == 0 {
+                parts[i].clone()
+            } else {
+                "${built}/${parts[i]}"
+            }
+            ancestors.insert_str_view(built.clone(), true)
+        }
+    }
+    for entry in entries {
+        if ancestors.lookup(lower(entry.path)) is .Some(_) {
+            return outcome(false, "invalid_archive",
+                "Archive entry '${entry.path}' is both a file and a directory.",
+                format)
+        }
+    }
+    if entries.len() == 0 {
+        return outcome(false, "empty_archive",
+            "The archive contains no files.", format)
+    }
+    ExtractOutcome {
+        ok: true,
+        code: "ok",
+        message: "${entries.len()} file(s) extracted.",
+        format: format.clone(),
+        entries: entries,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Pure tar reader (ustar / GNU / PAX, confined)
+// ---------------------------------------------------------------------
+
+priv fn tar_field_text(
+    bytes: Vec<u8>,
+    offset: u64,
+    length: u64,
+) -> Option<str> {
+    let end = offset
+    while end < offset + length && byte_at(bytes, end) != 0 {
+        end += 1
+    }
+    let raw: Vec<u8> = []
+    for i in offset..end {
+        raw.push(bytes[i])
+    }
+    match (try std.text.from_utf8(raw)) {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+/// Octal field (space/NUL padded) or GNU base-256 when the high
+/// bit of the first byte is set. `None` on garbage or overflow.
+priv fn tar_number(
+    bytes: Vec<u8>,
+    offset: u64,
+    length: u64,
+) -> Option<u64> {
+    if length == 0 || offset + length > bytes.len() {
+        return .None
+    }
+    if byte_at(bytes, offset) & 128 != 0 {
+        // Base-256: big-endian two's complement; only the
+        // non-negative range that fits u64 is accepted.
+        let value: u64 = byte_at(bytes, offset) & 127
+        for i in 1..length {
+            if value > 72057594037927935 {
+                return .None
+            }
+            value = value * 256 + byte_at(bytes, offset + i)
+        }
+        return .Some(value)
+    }
+    let value: u64 = 0
+    let seen_digit = false
+    let ended = false
+    for i in 0..length {
+        let byte = byte_at(bytes, offset + i)
+        if byte == 0 || byte == 32 {
+            if seen_digit {
+                ended = true
+            }
+            continue
+        }
+        if ended || byte < 48 || byte > 55 {
+            return .None
+        }
+        seen_digit = true
+        if value > 2305843009213693951 {
+            return .None
+        }
+        value = value * 8 + (byte - 48)
+    }
+    .Some(value)
+}
+
+priv fn tar_header_checksum_ok(bytes: Vec<u8>, offset: u64) -> bool {
+    if offset + 512 > bytes.len() {
+        return false
+    }
+    let stored = match tar_number(bytes, offset + 148, 8) {
+        .Some(value) => value
+        .None => return false
+    }
+    let unsigned_sum: u64 = 0
+    let signed_sum: i64 = 0
+    for i in 0..512 {
+        let byte = if i >= 148 && i < 156 {
+            32
+        } else {
+            byte_at(bytes, offset + i)
+        }
+        unsigned_sum += byte
+        signed_sum += if byte >= 128 {
+            byte.to_i64() - 256
+        } else {
+            byte.to_i64()
+        }
+    }
+    stored == unsigned_sum || stored.to_i64() == signed_sum
+}
+
+priv fn tar_block_is_zero(bytes: Vec<u8>, offset: u64) -> bool {
+    for i in 0..512 {
+        if byte_at(bytes, offset + i) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// One PAX record value (`path`, `linkpath`, `size`) or empty.
+/// Records are `<len> <key>=<value>\n`; malformed input is
+/// `None`, unknown keys are skipped like every tar reader.
+priv fn pax_value(body: Vec<u8>, wanted: str) -> Option<str> {
+    let found = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let space = at
+        while space < body.len() && body[space] != 32 {
+            space += 1
+        }
+        if space >= body.len() || space == at {
+            return .None
+        }
+        let length_text = match tar_field_text(body, at, space - at) {
+            .Some(text) => text
+            .None => return .None
+        }
+        let record_len: u64 = 0
+        for i in 0..length_text.len() {
+            let digit = length_text.byte(i)
+            if digit < 48 || digit > 57 {
+                return .None
+            }
+            record_len = record_len * 10 + (digit.to_u64() - 48)
+        }
+        if record_len <= space - at + 1 || at + record_len > body.len()
+            || body[at + record_len - 1] != 10 {
+            return .None
+        }
+        let record = match tar_field_text(
+            body, space + 1, record_len - (space - at) - 2,
+        ) {
+            .Some(text) => text
+            .None => return .None
+        }
+        let equals: u64 = 0
+        let has_equals = false
+        for i in 0..record.len() {
+            if !has_equals && record.byte(i) == 61 {
+                equals = i
+                has_equals = true
+            }
+        }
+        if has_equals {
+            let key = record[0..equals].clone()
+            if key == wanted {
+                found = record[equals + 1..record.len()].clone()
+            }
+        }
+        at += record_len
+    }
+    .Some(found)
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.trim().len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.trim().len() {
+        let digit = text.trim().byte(i)
+        if digit < 48 || digit > 57 {
+            return .None
+        }
+        if value > 1844674407370955161 {
+            return .None
+        }
+        value = value * 10 + (digit.to_u64() - 48)
+    }
+    .Some(value)
+}
+
+/// Parses and confines a whole tar image in memory. Every
+/// header is checksum-verified, links/special/sparse entries
+/// refuse the archive, and trailing non-zero garbage after the
+/// end blocks refuses it too (no concatenated archives).
+pub fn parse_tar(
+    bytes: Vec<u8>,
+    limits: ArchiveLimits,
+) -> ExtractOutcome {
+    let entries: Vec<ExtractedEntry> = []
+    let offset: u64 = 0
+    let headers: u64 = 0
+    let pending_path = ""
+    let pending_size: Option<u64> = .None
+    let global_path = ""
+    loop {
+        if offset + 512 > bytes.len() {
+            return outcome(false, "invalid_archive",
+                "Truncated tar archive.", "tar")
+        }
+        if tar_block_is_zero(bytes, offset) {
+            // End: the rest must be zero padding.
+            for i in offset..bytes.len() {
+                if bytes[i] != 0 {
+                    return outcome(false, "invalid_archive",
+                        "Trailing data after the tar end blocks.", "tar")
+                }
+            }
+            break
+        }
+        headers += 1
+        if headers > limits.max_entries + 1024 {
+            return outcome(false, "too_large",
+                "Tar archive has too many headers.", "tar")
+        }
+        if !tar_header_checksum_ok(bytes, offset) {
+            return outcome(false, "invalid_archive",
+                "Tar header checksum mismatch.", "tar")
+        }
+        let name = match tar_field_text(bytes, offset, 100) {
+            .Some(text) => text
+            .None => return outcome(false, "invalid_archive",
+                "Tar entry name is not UTF-8.", "tar")
+        }
+        let prefix = match tar_field_text(bytes, offset + 345, 155) {
+            .Some(text) => text
+            .None => ""
+        }
+        let full_name = if prefix.len() > 0 {
+            "${prefix}/${name}"
+        } else {
+            name.clone()
+        }
+        let mode = tar_number(bytes, offset + 100, 8) ?? 0
+        let size = match tar_number(bytes, offset + 124, 12) {
+            .Some(value) => value
+            .None => return outcome(false, "invalid_archive",
+                "Tar entry size is malformed.", "tar")
+        }
+        let typeflag = byte_at(bytes, offset + 156)
+        let data_offset = offset + 512
+        let padded = ((size + 511) / 512) * 512
+        if data_offset + padded > bytes.len() {
+            return outcome(false, "invalid_archive",
+                "Truncated tar entry '${full_name}'.", "tar")
+        }
+        if typeflag != 120 && typeflag != 103 && typeflag != 76
+            && typeflag != 75 && size > limits.max_entry_bytes {
+            return outcome(false, "too_large",
+                "Tar entry '${full_name}' is over the size limit.", "tar")
+        }
+        let body: Vec<u8> = []
+        for i in 0..size {
+            body.push(bytes[data_offset + i])
+        }
+        offset = data_offset + padded
+        if typeflag == 120 || typeflag == 103 {
+            // PAX local (`x`) / global (`g`) header.
+            if size > 1048576 {
+                return outcome(false, "too_large",
+                    "Tar PAX header is over the 1 MiB limit.", "tar")
+            }
+            let pax_path = match pax_value(body, "path") {
+                .Some(text) => text
+                .None => return outcome(false, "invalid_archive",
+                    "Malformed tar PAX header.", "tar")
+            }
+            let pax_size = match pax_value(body, "size") {
+                .Some(text) => text
+                .None => return outcome(false, "invalid_archive",
+                    "Malformed tar PAX header.", "tar")
+            }
+            if typeflag == 103 {
+                if pax_path.len() > 0 || pax_size.len() > 0 {
+                    return outcome(false, "invalid_archive",
+                        "Global tar PAX path/size is not accepted.", "tar")
+                }
+                global_path = ""
+            } else {
+                if pax_path.len() > 0 {
+                    pending_path = pax_path.clone()
+                }
+                if pax_size.len() > 0 {
+                    pending_size = match parse_u64_text(pax_size) {
+                        .Some(value) => .Some(value)
+                        .None => return outcome(false, "invalid_archive",
+                            "Malformed tar PAX size.", "tar")
+                    }
+                }
+            }
+            continue
+        }
+        if typeflag == 76 || typeflag == 75 {
+            // GNU longname (`L`) / longlink (`K`).
+            if size > 65536 {
+                return outcome(false, "too_large",
+                    "Tar long name is over the 64 KiB limit.", "tar")
+            }
+            let text = match tar_field_text(body, 0, body.len()) {
+                .Some(value) => value
+                .None => return outcome(false, "invalid_archive",
+                    "Tar long name is not UTF-8.", "tar")
+            }
+            if typeflag == 76 {
+                pending_path = text.clone()
+            }
+            // `K` longlink: validated above; the link entry it
+            // annotates is refused by typeflag below.
+            continue
+        }
+        let entry_path = if pending_path.len() > 0 {
+            pending_path.clone()
+        } else if global_path.len() > 0 {
+            global_path.clone()
+        } else {
+            full_name.clone()
+        }
+        let entry_size = match pending_size {
+            .Some(value) => value
+            .None => size
+        }
+        pending_path = ""
+        pending_size = .None
+        if entry_size != size {
+            // The PAX size override disagrees with the blocks
+            // present; readers that honour it would desync.
+            return outcome(false, "invalid_archive",
+                "Tar PAX size disagrees with the entry blocks.", "tar")
+        }
+        if typeflag == 53 {
+            continue
+        }
+        if typeflag != 48 && typeflag != 0 {
+            return outcome(false, "unsafe_path",
+                "Refusing tar link or special entry: ${entry_path}", "tar")
+        }
+        if entry_path.ends_with("/") {
+            continue
+        }
+        if entries.len() >= limits.max_entries {
+            return outcome(false, "too_large",
+                "Tar archive has too many entries.", "tar")
+        }
+        entries.push(ExtractedEntry {
+            path: entry_path,
+            bytes: body,
+            executable: mode & 73 != 0,
+        })
+    }
+    validate_entries(entries, limits, "tar")
+}
+
+// ---------------------------------------------------------------------
+// External extractor for RAR / 7z (system tool, staging, revalidate)
+// ---------------------------------------------------------------------
+
+/// One extractor candidate: program plus the argument shape it
+/// speaks (`tar`: `-xf <archive> -C <staging>`, `7z`:
+/// `x -y -o<staging> <archive>`, `unrar`: `x -y <archive>
+/// <staging><sep>`).
+pub struct ExtractorSpec {
+    pub program: str = ""
+    pub shape: str = ""
+}
+
+/// Candidates in preference order. An explicit override wins
+/// alone and speaks the `tar` shape. Windows ships libarchive
+/// as `tar.exe` since Windows 10 1803, which reads RAR4/RAR5
+/// and 7z; Linux distributions ship `bsdtar` or `7z`/`7zz`.
+pub fn extractor_candidates(
+    windows: bool,
+    override_program: Option<str>,
+) -> Vec<ExtractorSpec> {
+    match override_program {
+        .Some(program) => {
+            if program.trim().len() > 0 {
+                return [ExtractorSpec {
+                    program: program.trim().clone(),
+                    shape: "tar",
+                }]
+            }
+        }
+        .None => {}
+    }
+    if windows {
+        return [
+            ExtractorSpec { program: "tar.exe", shape: "tar" },
+            ExtractorSpec { program: "7z.exe", shape: "7z" },
+            ExtractorSpec { program: "7zz.exe", shape: "7z" },
+            ExtractorSpec { program: "unrar.exe", shape: "unrar" },
+        ]
+    }
+    [
+        ExtractorSpec { program: "bsdtar", shape: "tar" },
+        ExtractorSpec { program: "7z", shape: "7z" },
+        ExtractorSpec { program: "7zz", shape: "7z" },
+        ExtractorSpec { program: "unrar", shape: "unrar" },
+    ]
+}
+
+pub fn extractor_args(
+    spec: ExtractorSpec,
+    archive_path: str,
+    staging_dir: str,
+    separator: str,
+) -> Vec<str> {
+    match spec.shape {
+        "7z" => ["x", "-y", "-o${staging_dir}", archive_path.clone()]
+        "unrar" => [
+            "x", "-y", archive_path.clone(),
+            "${staging_dir}${separator}",
+        ]
+        _ => ["-xf", archive_path.clone(), "-C", staging_dir.clone()]
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Walks the staging tree the extractor produced. Only regular
+/// files and directories survive; a link or special node
+/// refuses the whole archive, and caps apply to what is
+/// actually on disk, not to what the tool claimed.
+priv fn collect_staging(
+    separator: str,
+    root: str,
+    relative: str,
+    depth: u64,
+    limits: ArchiveLimits,
+    mut entries: Vec<ExtractedEntry>,
+    mut total: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    if depth > 64 {
+        return .Some("Archive is nested too deep.")
+    }
+    let directory = if relative.len() == 0 {
+        root.clone()
+    } else {
+        join(separator, root, relative.replace("/", separator))
+    }
+    let listed = match (try std.sys.Fs.list(directory)) {
+        .Ok(value) => value
+        .Err(error) => return .Some("Cannot list extracted files: ${error}")
+    }
+    for entry in listed {
+        let child = if relative.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative}/${entry.name}"
+        }
+        if entry.kind is .Dir {
+            let problem = collect_staging(
+                separator, root, child, depth + 1, limits,
+                mut entries, mut total)
+            if problem is .Some(_) {
+                return problem
+            }
+        } else if entry.kind is .File {
+            if entries.len() >= limits.max_entries {
+                return .Some(
+                    "Archive has too many entries.")
+            }
+            let path = join(
+                separator, root, child.replace("/", separator))
+            let stat = match (try std.sys.Fs.stat(path)) {
+                .Ok(value) => value
+                .Err(error) => return .Some(
+                    "Cannot stat extracted file: ${error}")
+            }
+            if stat.len > limits.max_entry_bytes {
+                return .Some(
+                    "Archive entry '${child}' is over the size limit.")
+            }
+            total += stat.len
+            if total > limits.max_total_bytes {
+                return .Some(
+                    "Archive inflates past the total size limit.")
+            }
+            let bytes = match (try std.sys.Fs.read(path)) {
+                .Ok(value) => value
+                .Err(error) => return .Some(
+                    "Cannot read extracted file: ${error}")
+            }
+            entries.push(ExtractedEntry {
+                path: child,
+                bytes: bytes,
+                executable: false,
+            })
+        } else {
+            return .Some(
+                "Refusing extracted link or special file: ${child}")
+        }
+    }
+    .None
+}
+
+/// Extracts a RAR/7z archive with the first system extractor
+/// that runs, into a private staging directory under
+/// `staging_root`, then revalidates the tree. Spawn failure
+/// tries the next candidate; a tool that ran and failed means
+/// the archive is encrypted, solid-RAR4, multi-volume or
+/// corrupt, answered as `unsupported_archive` with the tool
+/// named. Staging is always removed.
+pub fn extract_with_system_tool(
+    archive_path: str,
+    format: str,
+    separator: str,
+    staging_root: str,
+    windows: bool,
+    override_program: Option<str>,
+    limits: ArchiveLimits,
+) -> ExtractOutcome needs { std.sys.Fs, std.sys.Process } {
+    // PID alone collides when one process extracts two
+    // archives under the same root; the path digest separates
+    // them without leaking the path into the directory name.
+    let digest = bluestar.catalog.sha256_hex(
+        std.bytes.of_str(archive_path))
+    let staging = join(
+        separator, staging_root,
+        "archive-staging-${std.sys.Process.pid()}-${digest[0..12]}")
+    remove_quiet(staging)
+    match (try std.sys.Fs.make_dir_all(staging)) {
+        .Ok(_) => {}
+        .Err(error) => return outcome(false, "io_error",
+            "Cannot create extraction staging: ${error}", format)
+    }
+    let tried: Vec<str> = []
+    for spec in extractor_candidates(windows, override_program) {
+        tried.push(spec.program.clone())
+        let command = std.sys.Command {
+            program: spec.program.clone(),
+            args: extractor_args(spec, archive_path, staging, separator),
+            cwd: staging.clone(),
+            env: .None,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 900000000000,
+        }
+        match (try std.sys.Process.run_status(command)) {
+            .Ok(output) => {
+                let code: i64 = match output.status {
+                    .Code { code } => code.to_i64()
+                    _ => -1
+                }
+                if code != 0 {
+                    remove_quiet(staging)
+                    return outcome(false, "unsupported_archive",
+                        "${spec.program} could not extract this ${format} archive (exit ${code}); it may be encrypted, solid, multi-volume or corrupt. Nothing was deployed.",
+                        format)
+                }
+                let entries: Vec<ExtractedEntry> = []
+                let total: u64 = 0
+                let problem = collect_staging(
+                    separator, staging, "", 0, limits,
+                    mut entries, mut total)
+                remove_quiet(staging)
+                if problem is .Some(message) {
+                    return outcome(false, "unsafe_path", message, format)
+                }
+                return validate_entries(entries, limits, format)
+            }
+            .Err(_) => {}
+        }
+    }
+    remove_quiet(staging)
+    outcome(false, "unsupported_archive",
+        "No system extractor found for ${format} archives (tried ${std.text.join(tried, ", ")}); install 7-Zip or bsdtar, or set BLUESTAR_ARCHIVE_EXTRACTOR. Nothing was deployed.",
+        format)
+}
+
+// ---------------------------------------------------------------------
+// File entry point
+// ---------------------------------------------------------------------
+
+/// Extracts one archive file of any supported family into a
+/// validated entry list. Detection is by magic bytes; ZIP and
+/// tar/tar.gz never spawn a process. `staging_root` must be a
+/// writable app-data directory for the RAR/7z path.
+pub fn extract_archive_file(
+    archive_path: str,
+    separator: str,
+    staging_root: str,
+    windows: bool,
+    override_program: Option<str>,
+    limits: ArchiveLimits,
+) -> ExtractOutcome needs { std.sys.Fs, std.sys.Process } {
+    let stat = match (try std.sys.Fs.stat(archive_path)) {
+        .Ok(value) => value
+        .Err(error) => return outcome(false, "io_error",
+            "Cannot read archive: ${error}", "")
+    }
+    if !(stat.kind is .File) {
+        return outcome(false, "io_error",
+            "Archive path is not a file: ${archive_path}", "")
+    }
+    if stat.len > limits.max_archive_bytes {
+        return outcome(false, "too_large",
+            "Archive is ${stat.len} bytes, over the ${limits.max_archive_bytes} limit.",
+            "")
+    }
+    let bytes = match (try std.sys.Fs.read(archive_path)) {
+        .Ok(value) => value
+        .Err(error) => return outcome(false, "io_error",
+            "Cannot read archive: ${error}", "")
+    }
+    let format = detect_format(bytes)
+    match format {
+        "zip" => extract_zip(bytes, limits),
+        "tar" => parse_tar(bytes, limits),
+        "tar_gz" => {
+            let cap = limits.max_total_bytes + 67108864
+            match (try std.compress.gzip.decompress(
+                bytes.view_of(), cap,
+            )) {
+                .Ok(inflated) => {
+                    let parsed = parse_tar(inflated, limits)
+                    parsed.format = "tar_gz"
+                    move parsed
+                }
+                .Err(_) => outcome(false, "invalid_archive",
+                    "Not a valid gzip archive.", "tar_gz")
+            }
+        }
+        "rar" | "7z" => extract_with_system_tool(
+            archive_path, format, separator, staging_root,
+            windows, override_program, limits),
+        _ => outcome(false, "invalid_archive",
+            "Unrecognized archive format; expected ZIP, RAR, 7z or tar.",
+            format),
+    }
+}
+
+priv fn extract_zip(
+    bytes: Vec<u8>,
+    limits: ArchiveLimits,
+) -> ExtractOutcome {
+    let options = zip.Options {
+        max_entries: limits.max_entries,
+        max_archive_bytes: limits.max_archive_bytes,
+        max_entry_bytes: limits.max_entry_bytes,
+        max_inflated_bytes: limits.max_total_bytes,
+        max_inflate_bytes: limits.max_entry_bytes,
+    }
+    let archive = match (try zip.Archive.from_bytes_with(
+        bytes.view_of(), options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return outcome(false, "invalid_archive",
+            "Not a valid zip archive: ${error}", "zip")
+    }
+    let entries: Vec<ExtractedEntry> = []
+    let listed = archive.entries()
+    for i in 0..listed.len() {
+        let entry = listed[i].clone()
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            continue
+        }
+        let data = match (try archive.bytes_at(i, options)) {
+            .Ok(value) => value
+            .Err(error) => return outcome(false, "invalid_archive",
+                "Cannot extract '${entry.path}': ${error}", "zip")
+        }
+        entries.push(ExtractedEntry {
+            path: entry.path.clone(),
+            bytes: data,
+            executable: false,
+        })
+    }
+    validate_entries(entries, limits, "zip")
+}
+
+// ---------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------
+
+priv fn tar_fixture_entry(
+    name: str,
+    body: Vec<u8>,
+    typeflag: u8,
+    mode: u64,
+) -> Vec<u8> {
+    let header: Vec<u8> = []
+    for _i in 0..512 {
+        header.push(0)
+    }
+    for i in 0..name.len() {
+        header[i] = name.byte(i)
+    }
+    let mode_text = "0000${mode} "
+    for i in 0..mode_text.len() {
+        if i < 8 {
+            header[100 + i] = mode_text.byte(i)
+        }
+    }
+    // Size as zero-padded octal, computed by hand for fixtures.
+    let size = body.len()
+    let digits: Vec<u8> = []
+    let rest = size
+    if rest == 0 {
+        digits.push(48)
+    }
+    while rest > 0 {
+        digits.push((48 + rest % 8).to_u8())
+        rest = rest / 8
+    }
+    let at = 124 + (11 - digits.len())
+    for i in 0..digits.len() {
+        header[at + i] = digits[digits.len() - 1 - i]
+    }
+    header[156] = typeflag
+    let magic = b"ustar"
+    for i in 0..5 {
+        header[257 + i] = magic[i]
+    }
+    header[263] = 48
+    header[264] = 48
+    for i in 148..156 {
+        header[i] = 32
+    }
+    let sum: u64 = 0
+    for i in 0..512 {
+        sum += header[i].to_u64()
+    }
+    let sum_digits: Vec<u8> = []
+    let sum_rest = sum
+    while sum_rest > 0 {
+        sum_digits.push((48 + sum_rest % 8).to_u8())
+        sum_rest = sum_rest / 8
+    }
+    let sum_at = 148 + (6 - sum_digits.len())
+    for i in 0..sum_digits.len() {
+        header[sum_at + i] = sum_digits[sum_digits.len() - 1 - i]
+    }
+    header[154] = 0
+    header[155] = 32
+    let out = header
+    for byte in body {
+        out.push(byte)
+    }
+    let padded = ((size + 511) / 512) * 512
+    for _i in size..padded {
+        out.push(0)
+    }
+    move out
+}
+
+priv fn tar_fixture(entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for entry in entries {
+        for byte in entry {
+            out.push(byte)
+        }
+    }
+    for _i in 0..1024 {
+        out.push(0)
+    }
+    move out
+}
+
+priv fn text_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+    }
+    move out
+}
+
+test "archive detect by magic and tar confined parse" {
+    assert detect_format(b"PK\x03\x04rest") == "zip"
+    assert detect_format(b"Rar!\x1a\x07\x01\x00rest") == "rar"
+    assert detect_format(b"7z\xbc\xaf\x27\x1crest") == "7z"
+    assert detect_format(b"\x1f\x8brest") == "tar_gz"
+    assert detect_format(b"plain text") == "unknown"
+    let image = tar_fixture([
+        tar_fixture_entry("wrap/", [], 53, 755),
+        tar_fixture_entry("wrap/fix.dll", text_bytes("payload"), 48, 644),
+        tar_fixture_entry("wrap/run.sh", text_bytes("#!/bin/sh"), 48, 755),
+    ])
+    assert detect_format(image) == "tar"
+    let parsed = parse_tar(image, ArchiveLimits {})
+    assert parsed.ok && parsed.entries.len() == 2
+    assert parsed.entries[0].path == "wrap/fix.dll"
+    assert parsed.entries[1].executable
+    assert !parsed.entries[0].executable
+}
+
+test "tar refuses slip link duplicate checksum and trailing garbage" {
+    let slip = tar_fixture([
+        tar_fixture_entry("../evil.dll", text_bytes("x"), 48, 644),
+    ])
+    let refused = parse_tar(slip, ArchiveLimits {})
+    assert !refused.ok && refused.code == "unsafe_path"
+    let link = tar_fixture([
+        tar_fixture_entry("link.dll", [], 50, 777),
+    ])
+    let refused_link = parse_tar(link, ArchiveLimits {})
+    assert !refused_link.ok && refused_link.code == "unsafe_path"
+    let duplicate = tar_fixture([
+        tar_fixture_entry("Fix.dll", text_bytes("a"), 48, 644),
+        tar_fixture_entry("fix.dll", text_bytes("b"), 48, 644),
+    ])
+    let refused_dup = parse_tar(duplicate, ArchiveLimits {})
+    assert !refused_dup.ok && refused_dup.code == "invalid_archive"
+    let corrupt = tar_fixture([
+        tar_fixture_entry("fix.dll", text_bytes("a"), 48, 644),
+    ])
+    corrupt[10] = 88
+    let refused_sum = parse_tar(corrupt, ArchiveLimits {})
+    assert !refused_sum.ok && refused_sum.code == "invalid_archive"
+    let trailing = tar_fixture([
+        tar_fixture_entry("fix.dll", text_bytes("a"), 48, 644),
+    ])
+    trailing.push(65)
+    let refused_tail = parse_tar(trailing, ArchiveLimits {})
+    assert !refused_tail.ok && refused_tail.code == "invalid_archive"
+    let reserved = tar_fixture([
+        tar_fixture_entry("CON.dll", text_bytes("a"), 48, 644),
+    ])
+    let refused_reserved = parse_tar(reserved, ArchiveLimits {})
+    assert !refused_reserved.ok && refused_reserved.code == "unsafe_path"
+}
+
+test "tar pax path and gnu longname" {
+    let pax_body = text_bytes("28 path=deep/nested/fix.dll\n")
+    let image = tar_fixture([
+        tar_fixture_entry("pax", pax_body, 120, 644),
+        tar_fixture_entry("short.dll", text_bytes("pax"), 48, 644),
+    ])
+    let parsed = parse_tar(image, ArchiveLimits {})
+    assert parsed.ok && parsed.entries[0].path == "deep/nested/fix.dll"
+    let long_name = "a/very/long/path/that/keeps/going/fix.dll"
+    let image2 = tar_fixture([
+        tar_fixture_entry("././@LongLink", text_bytes(long_name), 76, 644),
+        tar_fixture_entry("short.dll", text_bytes("gnu"), 48, 644),
+    ])
+    let parsed2 = parse_tar(image2, ArchiveLimits {})
+    assert parsed2.ok && parsed2.entries[0].path == long_name
+}
+
+test "archive file zip tar.gz and rar without extractor" {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let archive = zip.Archive.new()
+        archive.put("fix.dll", b"zip-payload", .Stored)?
+        std.sys.Fs.write("/cache/fix.zip", zip.Archive.to_bytes(archive))?
+        let zipped = extract_archive_file(
+            "/cache/fix.zip", "/", "/cache", false, .None,
+            ArchiveLimits {})
+        assert zipped.ok && zipped.format == "zip"
+        assert zipped.entries[0].bytes == text_bytes("zip-payload")
+        let image = tar_fixture([
+            tar_fixture_entry("fix.dll", text_bytes("gz"), 48, 644),
+        ])
+        std.sys.Fs.write(
+            "/cache/fix.tar.gz",
+            std.compress.gzip.compress(image.view_of()))?
+        let gzipped = extract_archive_file(
+            "/cache/fix.tar.gz", "/", "/cache", false, .None,
+            ArchiveLimits {})
+        assert gzipped.ok && gzipped.format == "tar_gz"
+        std.sys.Fs.write("/cache/fix.rar", b"Rar!\x1a\x07\x01\x00payload")?
+        let rar = extract_archive_file(
+            "/cache/fix.rar", "/", "/cache", false,
+            .Some("/nonexistent/bluestar-extractor"), ArchiveLimits {})
+        assert !rar.ok && rar.code == "unsupported_archive"
+        assert rar.message.contains("BLUESTAR_ARCHIVE_EXTRACTOR")
+    }
+}
+
+test "extractor candidates and argument shapes" {
+    let windows = extractor_candidates(true, .None)
+    assert windows[0].program == "tar.exe"
+    let linux = extractor_candidates(false, .None)
+    assert linux[0].program == "bsdtar"
+    let pinned = extractor_candidates(false, .Some(" /opt/my-tar "))
+    assert pinned.len() == 1 && pinned[0].program == "/opt/my-tar"
+    assert extractor_args(windows[0], "a.rar", "stage", "\\")
+        == ["-xf", "a.rar", "-C", "stage"]
+    assert extractor_args(
+        ExtractorSpec { program: "7z", shape: "7z" },
+        "a.7z", "stage", "/") == ["x", "-y", "-ostage", "a.7z"]
+}
+
+test "external extractor staging revalidated link refused" {
+  provide { std.sys.Host } {
+    let base = "/tmp/bluestar-archive-test-${std.sys.Process.pid()}"
+    remove_quiet(base)
+    std.sys.Fs.make_dir_all(base)?
+    std.sys.Fs.write(
+        "${base}/fix.rar", b"Rar!\x1a\x07\x01\x00payload")?
+    let stub = "${base}/stub-extractor.sh"
+    std.sys.Fs.write(stub, text_bytes(
+        "#!/bin/sh\nmkdir -p \"$4/wrap\"\nprintf payload > \"$4/wrap/fix.dll\"\n"))?
+    let chmod = std.sys.Command {
+        program: "chmod",
+        args: ["+x", stub.clone()],
+        cwd: base.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    match (try std.sys.Process.run_status(chmod)) {
+        .Ok(_) => {}
+        .Err(error) => assert false
+    }
+    let extracted = extract_archive_file(
+        "${base}/fix.rar", "/", base, false, .Some(stub.clone()),
+        ArchiveLimits {})
+    assert extracted.ok && extracted.format == "rar"
+    assert extracted.entries.len() == 1
+    assert extracted.entries[0].path == "wrap/fix.dll"
+    assert extracted.entries[0].bytes == text_bytes("payload")
+    // A tool that materializes a symlink cannot smuggle it in.
+    std.sys.Fs.write(stub, text_bytes(
+        "#!/bin/sh\nprintf payload > \"$4/fix.dll\"\nln -s /etc/passwd \"$4/evil.dll\"\n"))?
+    let linked = extract_archive_file(
+        "${base}/fix.rar", "/", base, false, .Some(stub.clone()),
+        ArchiveLimits {})
+    assert !linked.ok && linked.code == "unsafe_path"
+    remove_quiet(base)
+  }
+}

@@ -1625,7 +1625,7 @@ priv fn fix_step(
     kind: PostStepKind,
     fix_ids: Vec<str>,
     mut layers: Vec<bluestar.storage.FixLayerRecord>,
-) -> PostStepResult needs { std.sys.Fs, http.Client } {
+) -> PostStepResult needs { std.sys.Fs, std.sys.Process, http.Client } {
     if fix_ids.len() == 0 {
         return step_skipped(kind, if kind is .OnlineFix {
             "No online fix chosen."

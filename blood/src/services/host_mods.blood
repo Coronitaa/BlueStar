@@ -1048,7 +1048,7 @@ priv fn install_thunderstore(
     context: bluestar.services.mods.ModsContext,
     config: HostModsConfig,
     request: BrowserInstallRequest,
-) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs, std.sys.Process } {
     let parts = request.install_ref.trim().split(":")
     let community = ""
     let owner = ""
@@ -1150,7 +1150,7 @@ priv fn install_curseforge(
     context: bluestar.services.mods.ModsContext,
     config: HostModsConfig,
     request: BrowserInstallRequest,
-) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs, std.sys.Process } {
     let key = usable_key(config.curseforge_api_key)
     if key is .None {
         return install_refusal(
@@ -1329,7 +1329,7 @@ priv fn install_workshop(
     config: HostModsConfig,
     install_ref: str,
     app_id: u64,
-) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs, std.sys.Process } {
     let item_id = bluestar.services.mods_online.parse_workshop_id(install_ref)
     if item_id is .None || (item_id ?? 0) == 0 {
         return install_refusal(
@@ -1363,7 +1363,7 @@ pub fn browser_install(
     context: bluestar.services.mods.ModsContext,
     config: HostModsConfig,
     request: BrowserInstallRequest,
-) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs, std.sys.Process } {
     let provider = normalize_provider(request.provider)
     let operation = if provider == "workshop" {
         bluestar.services.mods.ModOperation.Workshop
@@ -1441,7 +1441,7 @@ pub fn manual_download(
     provider: str,
     input: str,
     app_id: u64,
-) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs, std.sys.Process } {
     let declared = normalize_provider(provider)
     let text = input.trim().clone()
     if is_nxm_scheme(text) || declared == "nexus" || declared == "nexus_manual" {
@@ -1804,7 +1804,7 @@ test "host mods workshop text search with personal steam key through stub" {
 }
 
 test "host mods gate: without BLU nothing dispatches" {
-    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         let config = host_mods_config("/cache")
         config.curseforge_api_key = .Some("fixture-key")
         config.nexus_api_key = .Some("fixture-key")
@@ -1845,7 +1845,7 @@ test "host mods gate: without BLU nothing dispatches" {
 }
 
 test "host mods api keys: curseforge and nexus without key need one, no network" {
-    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         let config = host_mods_config("/cache")
         let search = browser_search(
             active_member(),
@@ -1911,7 +1911,7 @@ test "host mods api keys: curseforge and nexus without key need one, no network"
 }
 
 test "host mods manual: invalid nxm and invalid refs are honest" {
-    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         let config = host_mods_config("/cache")
         config.nexus_api_key = .Some("fixture-key")
         for input in [
@@ -2307,7 +2307,7 @@ test "host mods stub: curseforge search total, has_more and category resolution"
 }
 
 test "host mods stub: nexus search paginates, key in header only" {
-    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         http.ClientStubCtrl.on_post(
             "/v2/graphql",
             200,

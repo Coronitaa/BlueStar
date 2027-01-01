@@ -778,11 +778,36 @@ priv fn open_install_dialog(mut s: State) {
             steam_id: s.record.custom_emulator_steam_id.clone() ?? "",
             default_username: s.default_username.clone(),
             dlc_method: seed_dlc_method(s.record.dlc_unlocker_method),
+            online_fix_id: s.record.pending_redeploy_game_fix_id.clone() ?? "",
+            fixes_status: "loading",
             prereq_status: "unavailable",
             advanced: s.record.enable_advanced_build_options,
             version_mode: version_mode,
         },
     ))
+    // Catálogo de fixes (vía AG): el host lo carga y lo
+    // devuelve como FixesLoaded; una sola carga por apertura.
+    let already = false
+    for effect in s.host_effects {
+        if effect.kind == "install_fixes_load"
+            && effect.target == s.record.id {
+            already = true
+        }
+    }
+    if !already {
+        s.host_effects.push(bluestar.gui.dialogs.Effect {
+            kind: "install_fixes_load",
+            target: s.record.id.clone(),
+            confirmed: true,
+            ok: false,
+            code: "host_required",
+            message: s.record.name.clone(),
+            value: "",
+            path: s.record.install_path.clone(),
+            checked: false,
+            selected: [],
+        })
+    }
 }
 
 priv fn contains_u64(ids: Vec<u64>, id: u64) -> bool {
@@ -2760,6 +2785,18 @@ test "detail install and delete open modal dialogs instead of host stubs" {
     let opened_install = on(mut s, .PrimaryAction)
     assert opened_install.code == "install_dialog_opened"
     assert bluestar.gui.dialogs.is_open(s.dialog)
+    // Vía AG: abrir el modal pide el catálogo de fixes una vez.
+    let fix_loads: u64 = 0
+    for effect in s.host_effects {
+        if effect.kind == "install_fixes_load"
+            && effect.target == s.record.id {
+            fix_loads += 1
+        }
+    }
+    assert fix_loads == 1
+    let install_top = bluestar.gui.dialogs.top(s.dialog)
+    assert install_top is .Some(d)
+        && d.install.fixes_status == "loading"
     // Confirmar install encola en la cola real.
     let _ = on(mut s, .Dialog(.ToggleCheckbox))
     let confirmed = on(mut s, .Dialog(.SelectAction(0)))

@@ -656,7 +656,7 @@ priv fn download_cached(
     request: bluestar.downloads.manifests.HttpRequestSpec,
     path: str,
     parent_dir: str,
-) -> str needs { http.Client, std.sys.Fs } fails { bluestar.services.mods.ModsError } {
+) -> str needs { http.Client, std.sys.Fs, std.sys.Process } fails { bluestar.services.mods.ModsError } {
     if file_nonempty(path) {
         return path.clone()
     }
@@ -746,7 +746,7 @@ pub fn install_downloaded(
     package: ModPackage,
     allow_low_confidence: bool,
 ) -> bluestar.services.mods.InstallOutcome
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.install_package(context, bluestar.services.mods.InstallPackageRequest {
         source_path: package.path.clone(),
@@ -1433,7 +1433,7 @@ pub fn thunderstore_download(
     package: ThunderstorePackage,
     version: Option<ThunderstoreVersion>,
 ) -> ModPackage
-    needs { http.Client, std.sys.Fs }
+    needs { http.Client, std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(membership, .Install)?
     let target = match version {
@@ -1495,7 +1495,7 @@ pub fn thunderstore_download_and_install(
     version: Option<ThunderstoreVersion>,
     allow_low_confidence: bool,
 ) -> bluestar.services.mods.InstallOutcome
-    needs { http.Client, std.sys.Fs }
+    needs { http.Client, std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(context.membership, .Install)?
     let downloaded = thunderstore_download(
@@ -2007,7 +2007,7 @@ pub fn curseforge_download(
     mod_item: CurseForgeMod,
     file: Option<CurseForgeFile>,
 ) -> ModPackage
-    needs { http.Client, std.sys.Fs }
+    needs { http.Client, std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(membership, .Install)?
     let api_key = curseforge_key(key)?
@@ -2086,7 +2086,7 @@ pub fn curseforge_download_and_install(
     file: Option<CurseForgeFile>,
     allow_low_confidence: bool,
 ) -> bluestar.services.mods.InstallOutcome
-    needs { http.Client, std.sys.Fs }
+    needs { http.Client, std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(context.membership, .Install)?
     let downloaded = curseforge_download(
@@ -2703,7 +2703,7 @@ pub fn nexus_download_nxm(
     key: Option<str>,
     nxm_url: str,
 ) -> ModPackage
-    needs { http.Client, std.sys.Fs }
+    needs { http.Client, std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(membership, .Install)?
     let link = match parse_nxm_link(nxm_url) {
@@ -2792,7 +2792,7 @@ pub fn nexus_download_and_install(
     nxm_url: str,
     allow_low_confidence: bool,
 ) -> bluestar.services.mods.InstallOutcome
-    needs { http.Client, std.sys.Fs }
+    needs { http.Client, std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(context.membership, .Install)?
     let downloaded = nexus_download_nxm(
@@ -3456,7 +3456,7 @@ pub fn workshop_download(
     expected_app_id: u64,
     published_file_id: u64,
 ) -> ModPackage
-    needs { http.Client, std.sys.Fs }
+    needs { http.Client, std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(membership, .Workshop)?
     let item = workshop_item(published_file_id)?
@@ -3564,7 +3564,7 @@ pub fn workshop_download_and_install(
     published_file_id: u64,
     allow_low_confidence: bool,
 ) -> bluestar.services.mods.InstallOutcome
-    needs { http.Client, std.sys.Fs }
+    needs { http.Client, std.sys.Fs, std.sys.Process }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(context.membership, .Workshop)?
     let downloaded = workshop_download(
@@ -5249,7 +5249,7 @@ test "mod path profiles heuristic and fallback" {
 }
 
 test "modpacks crud active and apply toggles" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
         std.sys.Fs.make_dir_all("/src")?
         std.sys.write_text("/src/Cool.dll", "cool")?
@@ -5309,7 +5309,7 @@ test "modpacks crud active and apply toggles" {
 }
 
 test "download and install thunderstore zip through stub, gate first" {
-    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
         let archive = zip.Archive.new()
         archive.put("plugins/Cool.dll", b"cool-dll", .Stored)?
@@ -5388,7 +5388,7 @@ test "download and install thunderstore zip through stub, gate first" {
 }
 
 test "workshop cdn download caches with marker and reuses" {
-    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         let headers = http.ClientHeaders.new()
         http.ClientStubCtrl.add_route(http.StubRoute.ok(
             http.Method.Post,

@@ -97,6 +97,10 @@ pub struct Context {
     /// `None` when neither exists: depot
     /// downloads then answer `not_ported`, as before.
     pub depot_engine_path: Option<str> = .None
+    /// RAR/7z extractor program pin
+    /// (`BLUESTAR_ARCHIVE_EXTRACTOR`, vía AG); `None` discovers
+    /// the system extractor (Windows `tar.exe`, bsdtar, 7z).
+    pub archive_extractor: Option<str> = .None
     /// Optional local `.manifest` override for the depot run
     /// (`BLUESTAR_DEPOT_MANIFEST_FILE`, fixture/LanCache). `None`
     /// means the engine resolves the depot over anonymous CM.
@@ -3426,6 +3430,7 @@ priv fn mods_context(
         instance_id: instance.id.clone(),
         install_path: instance.install_path.clone(),
         now_unix: context.now_unix,
+        extractor_override: context.archive_extractor.clone(),
     }
 }
 
@@ -3571,7 +3576,7 @@ priv fn mods_install_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { std.sys.Fs } {
+) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let command = "mods install"
     let options = parse_options(tail)
     if options.positional.len() < 2 {
@@ -5871,7 +5876,7 @@ priv fn mods_install_online_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { http.Client, std.sys.Fs } {
+) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Process } {
     let command = "mods install-online"
     let options = parse_options(tail)
     if options.positional.len() == 0 {
@@ -5927,7 +5932,7 @@ priv fn mods_manual_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let command = "mods manual"
     let options = parse_options(tail)
     if options.positional.len() == 0 {

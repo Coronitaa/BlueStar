@@ -677,6 +677,15 @@ pub struct HostResult {
     /// Prerequisites scan result for the Detail tab.
     pub prerequisites: Vec<bluestar.launcher.prerequisites.PrerequisiteItem> = []
     pub has_prerequisites: bool = false
+    /// Install-modal fix catalog (vía AG): extra fix items,
+    /// primary online fix and catalog code
+    /// (`ok`/`empty`/`offline`).
+    pub has_fixes: bool = false
+    pub fixes: Vec<bluestar.gui.dialogs.DialogItem> = []
+    pub online_fix_id: str = ""
+    pub online_fix_label: str = ""
+    pub online_fix_detail: str = ""
+    pub fixes_code: str = ""
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -1333,6 +1342,8 @@ pub fn download_post_pump(box_id: u64) -> u64
                 bundled_depotbox_key.clone()
             context.fix_context.exe_path = found.executable_path.clone()
             context.fix_context.now_unix = now_unix
+            context.fix_context.extractor_override =
+                env_from(env_snapshot, "BLUESTAR_ARCHIVE_EXTRACTOR")
             let outcome = bluestar.services.install_plan_apply
                 .run_post_steps(item.prepared, context)
             let host_messages: Vec<str> = []
@@ -1913,7 +1924,7 @@ pub fn host_pump(box_id: u64) -> u64
     }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, Vec<InstallJob>, u64, bluestar.services.download_pump.PumpHost, Option<str>, Option<str>, bool, Option<str>, Vec<(str, str)>, str, str)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, Vec<InstallJob>, u64, bluestar.services.download_pump.PumpHost, Option<str>, Option<str>, bool, Option<str>, Vec<(str, str)>, str, str, Option<str>, str, bool)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
         let renew = box.blu_renew_pending
@@ -1928,7 +1939,9 @@ pub fn host_pump(box_id: u64) -> u64
          box.pump_host.clone(), box.depot_manifest_file.clone(),
          box.depot_key_hex.clone(), catalog_sync,
          box.catalog_manifest_url.clone(), box.env_snapshot.clone(),
-         box.facts.steam_root.clone(), box.self_path.clone())
+         box.facts.steam_root.clone(), box.self_path.clone(),
+         box.bundled_depotbox_key.clone(), box.depotbox_base_url.clone(),
+         box.use_fixtures)
     }) {
         .Some(values) => values
         .None => return 0
@@ -1938,7 +1951,8 @@ pub fn host_pump(box_id: u64) -> u64
         secret_store, install_jobs, download_box, pump_host,
         depot_manifest_file, depot_key_hex, catalog_sync,
         catalog_manifest_url, env_snapshot, steam_root,
-        host_self_path) = job
+        host_self_path, depotbox_key, depotbox_base,
+        use_fixtures) = job
     if jobs.len() == 0 && mutations.len() == 0 && !blu_renew
         && install_jobs.len() == 0 && !catalog_sync { return 0 }
     let blu_now = std.sys.Clock.wall().ns / 1000000000
@@ -2669,6 +2683,41 @@ pub fn host_pump(box_id: u64) -> u64
                     "Prerequisites for ${record.name}: system state cannot be verified on this platform; ${items.len()} bundled installer(s) detected in the game folder."
                 }
             }
+            "install_fixes_load" => {
+                // Vía AG: catálogo real DepotBox+OnlineFix para
+                // el modal; fixtures no fetchea (empty honesto).
+                let selection = if use_fixtures {
+                    bluestar.services.game_fixes.FixSelection {
+                        code: "empty",
+                    }
+                } else {
+                    let catalog = bluestar.services.game_fixes
+                        .fetch_fixes(
+                            depotbox_base, depotbox_key,
+                            record.app_id, record.name)
+                    bluestar.services.game_fixes.split_catalog(
+                        catalog,
+                        record.pending_redeploy_game_fix_id.clone() ?? "",
+                        record.pending_redeploy_fix_layer_ids)
+                }
+                result.ok = selection.code == "ok"
+                result.has_fixes = true
+                result.fixes_code = selection.code.clone()
+                result.online_fix_id = selection.online_fix_id.clone()
+                result.online_fix_label = selection.online_label.clone()
+                result.online_fix_detail =
+                    selection.online_detail.clone()
+                for choice in selection.extra {
+                    result.fixes.push(
+                        bluestar.gui.dialogs.DialogItem {
+                            id: choice.id.clone(),
+                            group: "fix",
+                            label: choice.label.clone(),
+                            detail: choice.detail.clone(),
+                            checked: choice.checked,
+                        })
+                }
+            }
             _ => {
                 result.notice = "${effect.kind}: not executed by the GUI host yet."
             }
@@ -2895,7 +2944,23 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
             )
             state.notice = state.detail.notice.clone()
         }
-        if result.kind == "file_picker"
+        if result.kind == "install_fixes_load" && result.has_fixes {
+            // Solo al modal de Detail del mismo juego; stale,
+            // cerrado o cambio de juego se descarta.
+            if state.detail.present
+                && state.detail.record.id == result.target
+                && bluestar.gui.dialogs.is_open(state.detail.dialog) {
+                let _ = bluestar.gui.detail.on(
+                    mut state.detail,
+                    .Dialog(.FixesLoaded {
+                        fixes: result.fixes.clone(),
+                        online_fix_id: result.online_fix_id.clone(),
+                        code: result.fixes_code.clone(),
+                        online_label: result.online_fix_label.clone(),
+                        online_detail: result.online_fix_detail.clone(),
+                    }))
+            }
+        } else if result.kind == "file_picker"
             && result.target == "settings_download_directory" {
             if result.picked_path.len() > 0 {
                 let effects = bluestar.gui.settings.on(
@@ -3506,6 +3571,9 @@ priv fn execute_surface_job(
         instance_id: record.id.clone(),
         install_path: record.install_path.clone(),
         now_unix: std.sys.Clock.wall().ns / 1000000000,
+        extractor_override:
+            env_from(env_snapshot, "BLUESTAR_ARCHIVE_EXTRACTOR"),
+        staging_root: cache_dir.clone(),
     }
     match kind {
         "modpack_save" => {
@@ -5607,7 +5675,7 @@ pub fn run(
         box.bigpicture_active = state.screen is .BigPicture
         for name in [
             "BLUESTAR_CURSEFORGE_API_KEY", "BLUESTAR_NEXUSMODS_API_KEY",
-            "BLUESTAR_STEAM_API_KEY",
+            "BLUESTAR_STEAM_API_KEY", "BLUESTAR_ARCHIVE_EXTRACTOR",
             "HOME", "USERPROFILE", "APPDATA",
             "ProgramData", "SystemDrive", "ProgramFiles",
             "ProgramFiles(x86)", "LOCALAPPDATA", "XDG_DATA_HOME",

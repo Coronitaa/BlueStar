@@ -27,9 +27,11 @@
 /// drops the backup tree, checking both the install root and
 /// the executable directory like .NET.
 ///
-/// Honest gaps: only ZIP archives deploy (Blood has no RAR/7z
-/// extractor; .NET used SharpCompress) - a `.rar`/`.7z` fix
-/// fails `unsupported_archive` without touching the game. DLC
+/// Archives deploy through `services/archive_extract` (vía
+/// AG): ZIP and tar/tar.gz in Blood, RAR/7z through a system
+/// extractor (Windows `tar.exe`/libarchive, bsdtar, 7z) into
+/// staging with revalidation; without one the fix fails
+/// `unsupported_archive` without touching the game. DLC
 /// unlocker snapshot/restore around deployment stays with the
 /// caller (`install_plan_apply` orders emulator -> Import DLCs
 /// -> fixes, so the unlocker is already in its final state when
@@ -894,6 +896,122 @@ pub fn fetch_fixes(
     }
 }
 
+
+/// One selectable fix for the install modal (vía AG): plain
+/// data, the GUI maps it to its dialog item.
+pub struct FixChoice {
+    pub id: str = ""
+    pub label: str = ""
+    pub detail: str = ""
+    pub checked: bool = false
+}
+
+/// Catalog split for the install modal: the primary online
+/// fix (emulator radio) plus every other fix as an extra
+/// checkbox. `code` mirrors `FixCatalog.code`
+/// (`ok`/`empty`/`offline`).
+pub struct FixSelection {
+    pub code: str = "empty"
+    pub online_fix_id: str = ""
+    pub online_label: str = ""
+    pub online_detail: str = ""
+    pub extra: Vec<FixChoice> = []
+}
+
+priv fn fix_label(fix: GameFix) -> str {
+    if fix.name.trim().len() > 0 {
+        return fix.name.trim().clone()
+    }
+    if fix.download_name.trim().len() > 0 {
+        return fix.download_name.trim().clone()
+    }
+    fix.id.clone()
+}
+
+priv fn fix_detail(fix: GameFix) -> str {
+    let parts: Vec<str> = []
+    if fix.provider.trim().len() > 0 {
+        parts.push(fix.provider.trim().clone())
+    }
+    for tag in fix.tags {
+        if tag.trim().len() > 0 {
+            parts.push(tag.trim().clone())
+        }
+    }
+    if fix.size_bytes > 0 {
+        let mb = fix.size_bytes / 1048576
+        if mb > 0 {
+            parts.push("${mb} MB")
+        } else {
+            parts.push("${fix.size_bytes / 1024} KB")
+        }
+    }
+    let name = lower(fix.download_name)
+    if name.ends_with(".rar") || name.ends_with(".7z") {
+        parts.push("RAR/7z: needs a system extractor")
+    }
+    let out = ""
+    for part in parts {
+        if out.len() > 0 {
+            out.push(" · ")
+        }
+        out.push(part)
+    }
+    move out
+}
+
+/// Splits a fetched catalog for the modal. The primary online
+/// fix is the pending redeploy one when the catalog still
+/// lists it as online, else the first online-tagged fix;
+/// every other fix (including further online ones) becomes an
+/// extra, preselected only when pending redeploy lists it.
+pub fn split_catalog(
+    catalog: FixCatalog,
+    pending_online_id: str,
+    pending_extra_ids: Vec<str>,
+) -> FixSelection {
+    let online: Option<GameFix> = .None
+    for fix in catalog.fixes {
+        if is_online(fix)
+            && lower(fix.id) == lower(pending_online_id.trim())
+            && pending_online_id.trim().len() > 0 {
+            online = .Some(fix.clone())
+        }
+    }
+    if online is .None {
+        for fix in catalog.fixes {
+            if online is .None && is_online(fix) {
+                online = .Some(fix.clone())
+            }
+        }
+    }
+    let selection = FixSelection { code: catalog.code.clone() }
+    if online is .Some(chosen) {
+        selection.online_fix_id = chosen.id.clone()
+        selection.online_label = fix_label(chosen)
+        selection.online_detail = fix_detail(chosen)
+    }
+    for fix in catalog.fixes {
+        if selection.online_fix_id.len() > 0
+            && lower(fix.id) == lower(selection.online_fix_id) {
+            continue
+        }
+        let checked = false
+        for pending in pending_extra_ids {
+            if lower(pending.trim()) == lower(fix.id) {
+                checked = true
+            }
+        }
+        selection.extra.push(FixChoice {
+            id: fix.id.clone(),
+            label: fix_label(fix),
+            detail: fix_detail(fix),
+            checked: checked,
+        })
+    }
+    move selection
+}
+
 /// Finds a fix by id (case-insensitive, like .NET).
 pub fn find_fix(fixes: Vec<GameFix>, fix_id: str) -> Option<GameFix> {
     for fix in fixes {
@@ -914,6 +1032,9 @@ pub struct FixHostContext {
     pub depotbox_api_key: Option<str> = .None
     pub exe_path: Option<str> = .None
     pub now_unix: i64 = 0
+    /// `BLUESTAR_ARCHIVE_EXTRACTOR` resolved by the caller;
+    /// pins the RAR/7z extractor program (memory only).
+    pub extractor_override: Option<str> = .None
 }
 
 priv fn sanitize_identifier(id: str) -> str {
@@ -1018,21 +1139,12 @@ priv fn deploy_outcome(
     }
 }
 
-priv fn fix_zip_options() -> zip.Options {
-    zip.Options {
-        max_entries: MAX_FIX_ENTRIES,
-        max_archive_bytes: MAX_FIX_ARCHIVE_BYTES,
-        max_entry_bytes: MAX_FIX_ENTRY_BYTES,
-        max_inflated_bytes: MAX_FIX_INFLATED_BYTES,
-        max_inflate_bytes: MAX_FIX_ENTRY_BYTES,
-    }
-}
-
 priv fn parent_of(path: str) -> str {
     bluestar.services.shortcuts.parent_dir(path)
 }
 
-/// Deploys a downloaded ZIP fix archive over the install path
+/// Deploys a downloaded fix archive (ZIP, tar/tar.gz, or
+/// RAR/7z through a system extractor) over the install path
 /// with backup + rollback (see module docs). `backup_dir` is
 /// the layer's backup root; `layer_id`/`installed_at` are
 /// stamped by the caller so this stays deterministic in tests.
@@ -1045,55 +1157,32 @@ pub fn deploy_fix_archive(
     layer_id: str,
     installed_at: str,
     separator: str,
-) -> FixDeployOutcome needs { std.sys.Fs } {
+    extractor_override: Option<str>,
+) -> FixDeployOutcome needs { std.sys.Fs, std.sys.Process } {
     if install_path.trim().len() == 0 || !is_dir(install_path) {
         return deploy_outcome(false, "not_installed",
             "Game is not installed in the specified path. Please download or install it first.", [])
     }
-    let archive_name = lower(
-        bluestar.services.shortcuts.base_name(archive_path))
-    if archive_name.ends_with(".rar") || archive_name.ends_with(".7z") {
-        return deploy_outcome(false, "unsupported_archive",
-            "Fix archive '${fix.download_name}' is not a ZIP; RAR/7z extraction is not available in this build, so nothing was deployed.", [])
+    // Every entry is extracted and confined before anything
+    // is written; staging lives beside the backup root.
+    let extracted = bluestar.services.archive_extract
+        .extract_archive_file(
+            archive_path, separator, parent_of(backup_dir),
+            separator == "\\", extractor_override,
+            bluestar.services.archive_extract.ArchiveLimits {
+                max_entries: MAX_FIX_ENTRIES,
+                max_entry_bytes: MAX_FIX_ENTRY_BYTES,
+                max_total_bytes: MAX_FIX_INFLATED_BYTES,
+                max_archive_bytes: MAX_FIX_ARCHIVE_BYTES,
+            })
+    if !extracted.ok {
+        return deploy_outcome(false, extracted.code,
+            extracted.message, [])
     }
-    let bytes = match (try std.sys.Fs.read(archive_path)) {
-        .Ok(value) => value
-        .Err(error) => return deploy_outcome(false, "io_error",
-            "Cannot read fix archive: ${error}", [])
-    }
-    let options = fix_zip_options()
-    let archive = match (try zip.Archive.from_bytes_with(
-        bytes.view_of(), options,
-    )) {
-        .Ok(value) => value
-        .Err(error) => return deploy_outcome(false, "invalid_archive",
-            "Failed to extract fix archive (${error}). The file may be corrupt or in an unsupported format.", [])
-    }
-    // Validate every entry before writing anything.
-    let entries = archive.entries()
+    let entries = extracted.entries
     let plan: Vec<(u64, str)> = []
-    let seen: Map<str, bool> = Map.new()
     for i in 0..entries.len() {
-        let entry = entries[i].clone()
-        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
-            continue
-        }
-        let normalized = match bluestar.services.emulator_dlc
-            .normalize_relative(entry.path) {
-            .Some(path) => path
-            .None => return deploy_outcome(false, "unsafe_path",
-                "Blocked unsafe fix entry path: ${entry.path}", [])
-        }
-        if seen.lookup(lower(normalized)) is .Some(_) {
-            return deploy_outcome(false, "invalid_archive",
-                "Fix archive contains '${normalized}' twice.", [])
-        }
-        seen.insert_str_view(lower(normalized), true)
-        plan.push((i, normalized))
-    }
-    if plan.len() == 0 {
-        return deploy_outcome(false, "empty_archive",
-            "The downloaded fix archive is empty.", [])
+        plan.push((i, entries[i].path.clone()))
     }
     // Unwrap a single top-level folder (no root files), like .NET.
     let top = plan[0].1.split("/")[0].clone()
@@ -1145,14 +1234,7 @@ pub fn deploy_fix_archive(
             return deploy_outcome(false, "io_error",
                 "Cannot create fix directory for '${relative}'.", actions)
         }
-        let data = match (try archive.bytes_at(item.0, options)) {
-            .Ok(value) => value
-            .Err(error) => {
-                rollback(separator, target_dir, backup_dir, backed_up, created)
-                return deploy_outcome(false, "invalid_archive",
-                    "Cannot extract '${relative}': ${error}", actions)
-            }
-        }
+        let data = entries[item.0].bytes.clone()
         if exists(dest) {
             let backup_file = join(
                 separator, backup_dir, relative.replace("/", separator))
@@ -1296,7 +1378,7 @@ pub fn deploy_fix_by_id(
     game_name: str,
     install_path: str,
     fix_id: str,
-) -> FixDeployOutcome needs { std.sys.Fs, http.Client } {
+) -> FixDeployOutcome needs { std.sys.Fs, std.sys.Process, http.Client } {
     if fix_id.trim().len() == 0 {
         return deploy_outcome(false, "fix_not_found",
             "No game fix id was given.", [])
@@ -1327,7 +1409,8 @@ pub fn deploy_fix_by_id(
         context.now_unix)
     deploy_fix_archive(
         fix, archive_path, install_path, context.exe_path,
-        backup_dir, layer_id, installed_at, context.separator)
+        backup_dir, layer_id, installed_at, context.separator,
+        context.extractor_override)
 }
 
 // ---------------------------------------------------------------------
@@ -1409,7 +1492,7 @@ test "download candidates keep key in header only" {
 }
 
 test "deploy backs up, unwraps, uninstall restores" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/steam_api64.dll", "original")
         write_fixture("/games/fixture/game.exe", "exe")
         let archive = zip.Archive.new()
@@ -1422,7 +1505,7 @@ test "deploy backs up, unwraps, uninstall restores" {
             fixture_fix(), "/cache/fixture_online.zip",
             "/games/fixture", .Some("/games/fixture/game.exe"),
             "/data/fix_backups/inst/fix_fixture_online_1",
-            "fix_fixture_online_1", "2027-01-01T00:00:00+00:00", "/")
+            "fix_fixture_online_1", "2027-01-01T00:00:00+00:00", "/", .None)
         assert outcome.ok && outcome.code == "deployed"
         assert read_fixture("/games/fixture/steam_api64.dll") == "fixed"
         assert read_fixture("/games/fixture/OnlineFix.ini") == "[main]"
@@ -1443,7 +1526,7 @@ test "deploy backs up, unwraps, uninstall restores" {
 }
 
 test "deploy refuses slip, rar and empty archives untouched" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/game.exe", "exe")
         let evil = zip.Archive.new()
         evil.put("../evil.dll", b"evil", .Stored)?
@@ -1452,25 +1535,25 @@ test "deploy refuses slip, rar and empty archives untouched" {
         let refused = deploy_fix_archive(
             fixture_fix(), "/cache/evil.zip", "/games/fixture",
             .None, "/data/backups/evil", "fix_evil_1",
-            "2027-01-01T00:00:00+00:00", "/")
+            "2027-01-01T00:00:00+00:00", "/", .None)
         assert !refused.ok && refused.code == "unsafe_path"
         assert read_fixture("/games/evil.dll") == "<missing>"
-        write_fixture("/cache/fix.rar", "rar-bytes")
+        std.sys.Fs.write("/cache/fix.rar", b"Rar!\x1a\x07\x01\x00payload")?
         let rar = deploy_fix_archive(
             fixture_fix(), "/cache/fix.rar", "/games/fixture",
             .None, "/data/backups/rar", "fix_rar_1",
-            "2027-01-01T00:00:00+00:00", "/")
+            "2027-01-01T00:00:00+00:00", "/", .None)
         assert !rar.ok && rar.code == "unsupported_archive"
         let missing = deploy_fix_archive(
             fixture_fix(), "/cache/none.zip", "/games/absent",
             .None, "/data/backups/none", "fix_none_1",
-            "2027-01-01T00:00:00+00:00", "/")
+            "2027-01-01T00:00:00+00:00", "/", .None)
         assert !missing.ok && missing.code == "not_installed"
     }
 }
 
 test "flat archive lands next to exe with steam_api64" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
         write_fixture("/games/fixture/Binaries/Win64/game.exe", "exe")
         write_fixture("/games/fixture/Binaries/Win64/steam_api64.dll",
             "original")
@@ -1482,7 +1565,7 @@ test "flat archive lands next to exe with steam_api64" {
             fixture_fix(), "/cache/flat.zip", "/games/fixture",
             .Some("/games/fixture/Binaries/Win64/game.exe"),
             "/data/backups/flat", "fix_flat_1",
-            "2027-01-01T00:00:00+00:00", "/")
+            "2027-01-01T00:00:00+00:00", "/", .None)
         assert outcome.ok
         assert read_fixture("/games/fixture/Binaries/Win64/steam_api64.dll")
             == "fixed"
@@ -1491,7 +1574,7 @@ test "flat archive lands next to exe with steam_api64" {
 }
 
 test "deploy by id resolves catalog and downloads via stub" {
-    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess, http.Client.Stub(.empty()) } {
         write_fixture("/games/fixture/game.exe", "exe")
         let archive = zip.Archive.new()
         archive.put("fix.dll", b"payload", .Stored)?
@@ -1524,4 +1607,43 @@ test "deploy by id resolves catalog and downloads via stub" {
             999000, "Fixture Game", "/games/fixture", "nope")
         assert !unknown.ok && unknown.code == "fix_not_found"
     }
+}
+
+test "game fixes split catalog online extra pending preselect" {
+    let catalog = FixCatalog {
+        code: "ok",
+        message: "",
+        fixes: [
+            GameFix {
+                id: "extra1", name: "Language pack",
+                download_name: "lang.rar", tags: ["language"],
+                size_bytes: 5242880, provider: "depotbox",
+            },
+            GameFix {
+                id: "online1", name: "Online Fix A",
+                download_name: "a.zip", tags: ["online"],
+                size_bytes: -1, provider: "onlinefix",
+            },
+            GameFix {
+                id: "online2", name: "Online Fix B",
+                download_name: "b.7z", tags: ["onlinefix"],
+                size_bytes: -1, provider: "depotbox",
+            },
+        ],
+    }
+    let split = split_catalog(catalog, "", ["extra1"])
+    assert split.code == "ok"
+    assert split.online_fix_id == "online1"
+    assert split.online_label == "Online Fix A"
+    assert split.extra.len() == 2
+    assert split.extra[0].id == "extra1" && split.extra[0].checked
+    assert split.extra[0].detail.contains("RAR/7z")
+    assert split.extra[1].id == "online2" && !split.extra[1].checked
+    let pending = split_catalog(catalog, "online2", [])
+    assert pending.online_fix_id == "online2"
+    assert pending.extra.len() == 2
+    let empty = split_catalog(
+        FixCatalog { code: "offline", message: "", fixes: [] }, "", [])
+    assert empty.code == "offline" && empty.online_fix_id == ""
+    assert empty.extra.len() == 0
 }
