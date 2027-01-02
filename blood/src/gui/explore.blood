@@ -1194,10 +1194,6 @@ priv fn theme_colors(s: State) -> ui.Theme {
     }
 }
 
-priv fn cover_color(app: bluestar.catalog.CatalogApp) -> ui.Color {
-    let hue = bluestar.gui.library.cover_hue(app.name)
-    ui.Color.srgb(hue, hue.wrapping_add(85u8), hue.wrapping_add(170u8), 1.0)
-}
 
 /// Cover leaf: uploaded remote/cache pixels when the host supplied
 /// them in `AppMeta`, initials over the placeholder colour otherwise.
@@ -1210,23 +1206,9 @@ priv fn cover(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.CatalogApp, h
         )
         return
     }
-    let style = v.style(ui.Style {
-        radius: 12.0 * s.theme.radius,
-        bg: .Some(cover_color(app)),
-        pad: ui.Insets.all(10.0),
-    })
-    v.col("cover", ui.Box { h: .Fixed { pt: height }, style: style }) { mut v =>
-        v.text(
-            "initials",
-            bluestar.gui.library.cover_initials(app.name),
-            v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
-        )
-        v.space()
-        let genres = genres_for(s, app)
-        if genres.len() > 0 {
-            v.text("genre", genres[0], v.style(ui.Style {}))
-        }
-    }
+    bluestar.gui.library.cover_placeholder(
+        mut v, "cover", 280.0, height, 12.0 * s.theme.radius,
+    )
 }
 
 priv fn price_label(s: State, app: bluestar.catalog.CatalogApp) -> str {
@@ -1252,22 +1234,16 @@ priv fn meta_line(s: State, app: bluestar.catalog.CatalogApp) -> str {
 
 priv fn content_badges(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.CatalogApp) {
     if app.review_percent is .Some(review) {
-        ui.kit.badge(mut v, "review", "${review}%", .Ok, .Dark)
+        bluestar.gui.library.themed_badge(mut v, s.theme, "review", "${review}%", .Ok)
     }
     if app.discount_percent > 0 {
-        ui.kit.badge(mut v, "discount", "-${app.discount_percent}%", .Warn, .Dark)
+        bluestar.gui.library.themed_badge(mut v, s.theme, "discount", "-${app.discount_percent}%", .Warn)
     }
     if app.is_nsfw {
-        ui.kit.badge(
-            mut v,
-            "nsfw",
-            label(s, "String_Filter_adult", "Adult", "Adultos"),
-            .Danger,
-            .Dark,
-        )
+        bluestar.gui.library.themed_badge(mut v, s.theme, "nsfw", label(s, "String_Filter_adult", "Adult", "Adultos"), .Danger)
     }
     if app.has_drm {
-        ui.kit.badge(mut v, "drm", "DRM", .Warn, .Dark)
+        bluestar.gui.library.themed_badge(mut v, s.theme, "drm", "DRM", .Warn)
     }
 }
 
@@ -1316,9 +1292,9 @@ priv fn card_view(
         v.row("badges", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             let genres = genres_for(s, app)
             if genres.len() > 0 {
-                ui.kit.badge(mut v, "tag-0", genres[0], .Neutral, .Dark)
+                bluestar.gui.library.themed_badge(mut v, s.theme, "tag-0", genres[0], .Neutral)
                 if genres.len() > 1 {
-                    ui.kit.badge(mut v, "tag-1", genres[1], .Neutral, .Dark)
+                    bluestar.gui.library.themed_badge(mut v, s.theme, "tag-1", genres[1], .Neutral)
                 }
             }
             content_badges(mut v, s, app)
@@ -1617,9 +1593,9 @@ priv fn detail_panel(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.Catalo
             v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
         )
         v.row("detail-badges", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            ui.kit.badge(mut v, "appid", "#${app.app_id}", .Neutral, .Dark)
+            bluestar.gui.library.themed_badge(mut v, s.theme, "appid", "#${app.app_id}", .Neutral)
             if app.app_type.len() > 0 {
-                ui.kit.badge(mut v, "app-type", app.app_type, .Neutral, .Dark)
+                bluestar.gui.library.themed_badge(mut v, s.theme, "app-type", app.app_type, .Neutral)
             }
             content_badges(mut v, s, app)
         }

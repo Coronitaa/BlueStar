@@ -992,7 +992,7 @@ priv fn draw_backdrop(mut v: ui.View<Msg>, id: str, move msg: Msg) {
     let style = v.style(ui.Style {
         overlay: true,
         blocks_input: true,
-        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.55)),
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.702)),
     })
     v.col(id, ui.Box { w: .Fill, h: .Fill, style: style }) { mut v =>
         v.on_click(move msg)
@@ -1003,83 +1003,170 @@ priv fn draw_backdrop(mut v: ui.View<Msg>, id: str, move msg: Msg) {
 priv fn draw_palette(s: State, mut v: ui.View<Msg>) {
     let p = colors(s)
     draw_backdrop(mut v, "palette-backdrop", .ClosePalette)
+    // WPF palette (vía BF): top 68, card 622 radius 13 on
+    // #0B0B0E, strong border 1.5, header/footer bands #101014,
+    // list capped 380, rows 52 with tinted chip and translucent
+    // selection instead of a solid Primary button.
     let overlay = v.style(ui.Style {
         overlay: true,
         blocks_input: false,
-        pad: ui.Insets.all(24.0),
+        pad: ui.Insets.xy(24.0, 68.0),
+        fade_enter: s.theme.animations,
     })
     let card = v.style(ui.Style {
         blocks_input: true,
-        radius: 12.0 * s.theme.radius,
-        bg: .Some(p.surface),
-        border_w: bluestar.gui.library.card_border_w(s.theme),
-        border: .Some(p.border),
-        pad: ui.Insets.all(16.0),
+        radius: 13.0,
+        bg: .Some(bluestar.gui.library.parse_hex_color("#0B0B0E")),
+        border_w: 1.5,
+        border: .Some(bluestar.gui.library.parse_hex_color("#383848")),
+        shadow_blur: 26.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.45,
+        fade_enter: s.theme.animations,
+    })
+    let band = v.style(ui.Style {
+        bg: .Some(bluestar.gui.library.parse_hex_color("#101014")),
+        pad: ui.Insets.xy(16.0, 13.0),
     })
     v.col("palette-overlay", ui.Box { w: .Fill, h: .Fill, style: overlay }) { mut v =>
         v.row("palette-anchor", ui.Box { gap: 0.0 }) { mut v =>
             v.space()
-            v.col("palette-card", ui.Box { w: .Fixed { pt: 622.0 }, gap: 10.0, style: card }) {
+            v.col("palette-card", ui.Box { w: .Fixed { pt: 622.0 }, gap: 0.0, style: card }) {
                 mut v =>
-                v.field(
-                    "palette-query",
-                    t_or(
-                        s,
-                        "String_CommandPalettePlaceholder",
-                        "Search games, routes, or commands...",
-                    ),
-                    s.palette_query,
-                    ui.FieldSpec { w: .Fixed { pt: 590.0 } },
-                    |move value| .PaletteQuery { value: move value },
-                )
-                let visible = results(s)
-                if visible.len() == 0 {
-                    v.text(
-                        "palette-empty",
-                        t_or(s, "String_NoResultsFound", "No results found"),
-                        v.style(ui.Style { color: .Some(p.muted) }),
-                    )
-                }
-                for i in 0..visible.len() {
-                    let item = visible[i].clone()
-                    let selected = s.palette_selected == i.to_i64()
-                    let mark = if selected { "› " } else { "  " }
-                    let subtitle = if item.subtitle.len() > 0 {
-                        " — ${item.subtitle}"
-                    } else {
-                        ""
-                    }
-                    let category = if item.category.len() > 0 {
-                        "  [${item.category}]"
-                    } else {
-                        ""
-                    }
-                    v.row("palette-row-${i}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                        if item.color_hex.len() > 0 {
-                            v.text(
-                                "palette-dot-${i}",
-                                "●",
-                                v.style(ui.Style {
-                                    color: .Some(
-                                        bluestar.gui.library.parse_hex_color(item.color_hex),
-                                    ),
-                                }),
-                            )
-                        }
-                        bluestar.gui.library.themed_button(
-                            mut v, s.theme, "palette-item-${i}",
-                            "${mark}${item.title}${subtitle}${category}", if selected { .Primary } else { .Neutral }, .PaletteExecute { index: i },
+                v.row("palette-header", ui.Box { align: .Center, gap: 10.0, style: band }) {
+                    mut v =>
+                    let chip = v.style(ui.Style {
+                        radius: 7.0,
+                        bg: .Some(bluestar.gui.library.parse_hex_color("#1B1B22")),
+                        pad: ui.Insets.all(7.0),
+                    })
+                    v.col("palette-search-chip", ui.Box { style: chip }) { mut v =>
+                        bluestar.gui.library.stroke_icon(
+                            mut v, "palette-search-icon", "search", 14.0, p.accent,
                         )
                     }
+                    v.field(
+                        "palette-query",
+                        t_or(
+                            s,
+                            "String_CommandPalettePlaceholder",
+                            "Search games, routes, or commands...",
+                        ),
+                        s.palette_query,
+                        ui.FieldSpec { w: .Fixed { pt: 500.0 } },
+                        |move value| .PaletteQuery { value: move value },
+                    )
+                    v.space()
+                    bluestar.gui.library.themed_badge(
+                        mut v, s.theme, "palette-esc", "Esc", .Neutral,
+                    )
                 }
-                v.text(
-                    "palette-hints",
-                    "${t_or(s, "String_CommandPaletteHints", "Arrows navigate · Enter execute · Esc close")} · Esc",
-                    v.style(ui.Style {
-                        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
-                        color: .Some(p.muted),
-                    }),
-                )
+                let visible = results(s)
+                v.scroll("palette-list", ui.Box { h: .Fixed { pt: 380.0 } }) { mut v =>
+                    v.col("palette-rows", ui.Box { gap: 4.0, style: v.style(ui.Style {
+                        pad: ui.Insets.all(8.0),
+                    }) }) { mut v =>
+                        if visible.len() == 0 {
+                            v.text(
+                                "palette-empty",
+                                t_or(s, "String_NoResultsFound", "No results found"),
+                                v.style(ui.Style { color: .Some(p.muted) }),
+                            )
+                        }
+                        for i in 0..visible.len() {
+                            let item = visible[i].clone()
+                            let selected = s.palette_selected == i.to_i64()
+                            let accent = if item.color_hex.len() > 0 {
+                                bluestar.gui.library.parse_hex_color(item.color_hex)
+                            } else {
+                                p.accent
+                            }
+                            let row_style = v.style(ui.Style {
+                                radius: 8.0,
+                                bg: .Some(if selected {
+                                    ui.Color.mix_srgb(
+                                        bluestar.gui.library.parse_hex_color("#0B0B0E"),
+                                        p.accent,
+                                        0.16,
+                                    )
+                                } else {
+                                    ui.Color.clear()
+                                }),
+                                hover_bg: .Some(
+                                    bluestar.gui.library.parse_hex_color("#202028"),
+                                ),
+                                border_w: if selected { 1.0 } else { 0.0 },
+                                border: .Some(p.accent),
+                                pad: ui.Insets.xy(10.0, 8.0),
+                            })
+                            v.row(
+                                "palette-row-${i}",
+                                ui.Box { align: .Center, gap: 10.0, style: row_style },
+                            ) { mut v =>
+                                if selected {
+                                    v.text(
+                                        "palette-stripe-${i}",
+                                        "▎",
+                                        v.style(ui.Style { color: .Some(p.accent) }),
+                                    )
+                                }
+                                let tile = v.style(ui.Style {
+                                    radius: 7.0,
+                                    bg: .Some(ui.Color.mix_srgb(
+                                        bluestar.gui.library.parse_hex_color("#0B0B0E"),
+                                        accent,
+                                        0.22,
+                                    )),
+                                    color: .Some(accent),
+                                    pad: ui.Insets.xy(10.0, 8.0),
+                                    font: ui.Font.sized(13.0, ui.FACE_BOLD),
+                                })
+                                v.text(
+                                    "palette-tile-${i}",
+                                    bluestar.gui.library.cover_initials(item.title),
+                                    tile,
+                                )
+                                let label = if item.subtitle.len() > 0 {
+                                    "${item.title}\n${item.subtitle}"
+                                } else {
+                                    item.title.clone()
+                                }
+                                let btn = v.style(ui.Style {
+                                    radius: 8.0,
+                                    bg: .Some(ui.Color.clear()),
+                                    hover_bg: .Some(ui.Color.clear()),
+                                    color: .Some(p.text),
+                                    hover_color: .Some(p.text),
+                                    pad: ui.Insets.xy(4.0, 2.0),
+                                    font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+                                })
+                                v.button_styled(
+                                    "palette-item-${i}",
+                                    label,
+                                    btn,
+                                    .PaletteExecute { index: i },
+                                )
+                                v.space()
+                                if item.category.len() > 0 {
+                                    bluestar.gui.library.themed_badge(
+                                        mut v, s.theme, "palette-cat-${i}",
+                                        item.category, .Neutral,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                v.row("palette-footer", ui.Box { style: band }) { mut v =>
+                    v.text(
+                        "palette-hints",
+                        t_or(s, "String_CommandPaletteHints", "Arrows navigate · Enter execute · Esc close"),
+                        v.style(ui.Style {
+                            font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                            color: .Some(p.muted),
+                        }),
+                    )
+                }
             }
             v.space()
         }
@@ -1412,7 +1499,7 @@ pub fn draw_banner(s: State, mut v: ui.View<Msg>) {
             pad: ui.Insets.all(12.0),
         })
         v.row("update-banner", ui.Box { align: .Center, gap: 10.0, style: card }) { mut v =>
-            ui.kit.badge(mut v, "banner-badge", "↑", .Warn, .Dark)
+            bluestar.gui.library.themed_badge(mut v, s.theme, "banner-badge", "↑", .Warn)
             v.col("banner-text", ui.Box { gap: 2.0 }) { mut v =>
                 v.text(
                     "banner-tooltip",

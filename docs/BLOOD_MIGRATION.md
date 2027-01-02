@@ -2762,3 +2762,48 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     tipográfica real sin API en el kit; fondo por efecto en
     franja, no escena completa; BigPicture sin consumir
     font/effect BD.
+
+77. Vía BF diálogos/toasts/palette/badges/placeholder
+    (2027-01-02, sobre `922b53f`, rama
+    `feat/blood-track-dialog-geom`): chrome modal propio sin
+    `ui.kit.dialog .Dark` (scrim `#B3000000`, card elevada
+    `#24242E` radio 12, borde `#383848`, título 19 semibold +
+    cierre ghost, ancho/pad por tipo WPF —delete 540/28,
+    install 780/840 con scroll, import 640, default 480/28—,
+    clic en backdrop y Esc a `.Close` gateados por
+    `dismissible`, orden visual/foco cancelar→confirmar sin
+    renumerar índices y foco sin repintar Cancel como Primary);
+    `detail_surfaces` con el mismo scrim y card centrada por
+    superficie (delete modpack 420, export 600, browser 960,
+    resto 520) en vez de overlay opaco a pantalla completa;
+    z-order modal arriba de surfaces/detail_surfaces en Home y
+    Detail. Toasts WPF abajo-derecha margen 24/36, card 400
+    `#16161B` radio 8 pad 14,10, borde y chip 26 por tono
+    (Progress verde `#1BD96A` como Success), título 12 bold,
+    detalle 12 secundario, descarte ghost compacto. Palette
+    top 68, card 622 radio 13 sobre `#0B0B0E`, borde fuerte
+    1.5, bandas header/footer `#101014` con chip de búsqueda y
+    chip Esc, lista cap 380, filas con tile tintado por
+    `color_hex` (poblado en Home con la paleta WPF), título/
+    subtítulo y chip de categoría, selección translúcida con
+    stripe en vez de Primary sólido, sin `· Esc` duplicado.
+    Badges/callouts propios en `library.blood`
+    (`themed_badge`/`themed_callout`, tonos Ok/Cyan/Accent/
+    Purple/Warn/Danger/Neutral/Blu/UpdateSolid; Running cyan,
+    Paused/Updating purple, BLU sólido `#B3126F`, update
+    sólido `#C2410C`) reemplazando todos los
+    `ui.kit.badge/callout .Dark`. Placeholder de cover WPF
+    `#202028` con glifo gamepad muted centrado
+    (`cover_placeholder`, `placeholder_rgba` plano) sin
+    iniciales ni gradiente por hue en Home/Explore/Detail/
+    BigPicture. Brechas: paridad pixel y runtime Windows/
+    arm64 pendientes de CI/prueba física; animación de escala
+    0.96 del modal WPF sin API de transform en `ui` (solo
+    fade); banner de install y botones de igual ancho
+    `*|12|*` sin portar; acción de toast sigue descartando y
+    error sigue sticky (divergencias previas, no tocadas).
+    Evidencia (toolchain 0.0.29): `blood check` ok, suite
+    completa 762/762 (761 base + 1 geometría/orden BF; tres
+    tests de foco/a11y actualizados al orden visual y al nuevo
+    árbol de overlay), `blood lint` exit 0 con 607 advices y
+    0 warnings, IR linux-arm64/windows-x64 278 shards.

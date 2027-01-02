@@ -1242,14 +1242,14 @@ priv fn theme_colors(s: State) -> ui.Theme {
     }
 }
 
-priv fn status_tone(status: Status) -> ui.kit.BadgeTone {
+priv fn status_tone(status: Status) -> bluestar.gui.library.BadgeTone {
     match status {
         .Downloading => .Accent
         .Queued => .Neutral
-        .Paused => .Warn
+        .Paused => .Purple
         .Completed => .Ok
         .Failed => .Danger
-        .Canceled => .Neutral
+        .Canceled => .Warn
     }
 }
 
@@ -1347,13 +1347,7 @@ priv fn row_view(
                     color: .Some(p.text),
                 }),
             )
-            ui.kit.badge(
-                mut v,
-                "status-${index}",
-                status_label(s, row.status()),
-                status_tone(row.status()),
-                .Dark,
-            )
+            bluestar.gui.library.themed_badge(mut v, s.theme, "status-${index}", status_label(s, row.status()), status_tone(row.status()))
             v.space()
             if row.job is .Some(job) && !(row.section is .History) {
                 v.text(

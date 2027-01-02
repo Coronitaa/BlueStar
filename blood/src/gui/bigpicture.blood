@@ -635,14 +635,32 @@ priv fn status_key(status: bluestar.core.instances.InstanceStatus) -> str {
     }
 }
 
-priv fn status_tone(status: bluestar.core.instances.InstanceStatus) -> ui.kit.BadgeTone {
+priv fn status_tone(status: bluestar.core.instances.InstanceStatus) -> bluestar.gui.library.BadgeTone {
     match status {
         .Ready => .Ok
-        .Downloading | .Updating => .Accent
+        .Downloading => .Accent
+        .Updating => .Purple
         .Error => .Danger
-        .Running => .Warn
+        .Running => .Cyan
         .NotInstalled => .Neutral
     }
+}
+
+
+priv fn gui_theme(s: State) -> bluestar.gui.library.GuiTheme {
+    let theme = bluestar.gui.library.resolve_theme(
+        bluestar.storage.default_settings(),
+        false,
+    )
+    theme.background = s.theme.background_hex.clone()
+    theme.surface = s.theme.surface_hex.clone()
+    theme.primary = s.theme.primary_hex.clone()
+    theme.secondary = s.theme.secondary_hex.clone()
+    theme.radius = s.theme.radius.to_f32()
+    theme.font = s.theme.font.clone()
+    theme.effect = s.theme.effect.clone()
+    theme.animations = s.theme.animations
+    move theme
 }
 
 /// Hints line key for the current overlay (and zone, for catalog
@@ -1309,11 +1327,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     move cmds
 }
 
-priv fn cover_color(hue: u8) -> ui.Color {
-    // Fallback cover colour derived from the hue, for items whose
-    // real artwork has not been uploaded (fixtures, cache misses).
-    ui.Color.srgb(hue, hue.wrapping_add(85u8), hue.wrapping_add(170u8), 1.0)
-}
 
 /// Cover leaf shared by tiles and hero: the uploaded artwork when
 /// the host supplied one, else the hue rect with the game's
@@ -1331,18 +1344,7 @@ priv fn cover_leaf(
         v.image(id, ui.Size { w: w, h: h }, game.cover_image)
         return
     }
-    let cover = v.style(ui.Style {
-        radius: radius, bg: .Some(cover_color(game.hue))
-        pad: ui.Insets.all(10.0)
-    })
-    v.col(id, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: cover }) { mut v =>
-        v.text(
-            "initials",
-            bluestar.gui.library.cover_initials(game.name),
-            v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
-        )
-        v.space()
-    }
+    bluestar.gui.library.cover_placeholder(mut v, id, w, h, radius)
 }
 
 priv fn card_radius(s: State) -> f32 {
@@ -1373,7 +1375,7 @@ priv fn tile(
         cover_leaf(mut v, game, "cover", w - 16.0, h, card_radius(s) * 0.66)
         if show_name {
             v.text("name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
-            ui.kit.badge(mut v, "status", text(s, status_key(game.status)), status_tone(game.status), .Dark)
+            bluestar.gui.library.themed_badge(mut v, gui_theme(s), "status", text(s, status_key(game.status)), status_tone(game.status))
         }
     }
 }
@@ -1413,7 +1415,7 @@ priv fn hero(mut v: ui.View<Msg>, s: State, height: f32) {
         cover_leaf(mut v, game, "hero-cover", height * 4.2, height, card_radius(s) * 1.33)
         v.row("hero-meta", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.text("hero-name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(36.0, ui.FACE_BOLD) }))
-            ui.kit.badge(mut v, "hero-status", text(s, status_key(game.status)), status_tone(game.status), .Dark)
+            bluestar.gui.library.themed_badge(mut v, gui_theme(s), "hero-status", text(s, status_key(game.status)), status_tone(game.status))
             v.space()
             let label = if s.zone.is_catalog() {
                 text(s, "String_BigPictureDetailsBtn")
@@ -1633,7 +1635,7 @@ priv fn layout_body(mut v: ui.View<Msg>, s: State) {
                 v.col("inline", ui.Box { gap: 18.0 }) { mut v =>
                     v.row("inline-selected", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
                         v.text("inline-name", selected(s).name.clone(), v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }))
-                        ui.kit.badge(mut v, "inline-status", text(s, status_key(selected(s).status)), status_tone(selected(s).status), .Dark)
+                        bluestar.gui.library.themed_badge(mut v, gui_theme(s), "inline-status", text(s, status_key(selected(s).status)), status_tone(selected(s).status))
                     }
                     section_block(mut v, s, .Recent, 160.0, 96.0)
                     section_block(mut v, s, .Installed, 140.0, 84.0)

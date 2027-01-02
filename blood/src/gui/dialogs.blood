@@ -1414,7 +1414,7 @@ priv fn focus_ids(d: Dialog) -> Vec<str> {
             ids.push("checkbox")
         }
         for i in 0..d.actions.len() {
-            ids.push("action:${i}")
+            ids.push("action:${d.actions.len() - 1 - i}")
         }
         return move ids
     }
@@ -1430,7 +1430,7 @@ priv fn focus_ids(d: Dialog) -> Vec<str> {
         ids.push("checkbox")
     }
     for i in 0..d.actions.len() {
-        ids.push("action:${i}")
+        ids.push("action:${d.actions.len() - 1 - i}")
     }
     move ids
 }
@@ -1454,7 +1454,8 @@ priv fn initial_focus(d: Dialog) -> u64 {
     for i in 0..d.actions.len() {
         if d.actions[i].destructive {
             for j in 0..ids.len() {
-                if ids[j] == "action:${d.actions.len() - 1}" {
+                if d.actions[d.actions.len() - 1].id == "cancel"
+                    && ids[j] == "action:${d.actions.len() - 1}" {
                     return j
                 }
             }
@@ -2763,68 +2764,231 @@ priv fn format_eta(seconds: i64) -> str {
     "${minutes}:${rest}"
 }
 
-/// Render: toasts (no bloqueantes) y, si hay pila, el diálogo de
-/// arriba con `ui.kit.dialog` (scrim/bloqueo/Esc/clic fuera). Las
-/// teclas del diálogo se registran solo con pila abierta; el padre
-/// no registra las de fondo en ese caso.
-pub fn draw(s: State, mut v: ui.View<Msg>) {
-    draw_toasts(s, mut v)
-    let current = top(s)
-    if current is .Some(d) {
-        ui.kit.dialog(mut v, "dialog", true, title_text(s, d), .Dark, .Close) { mut v =>
-            draw_body(s, d, mut v)
+/// WPF modal geometry (vía BF): width/pad/max-height by kind and
+/// action, from the XAML modals (confirm 480/28, delete 540/28,
+/// remove/restart 460/28, install 780, sysreq 720, import 640).
+priv fn dialog_geometry(d: Dialog) -> (f32, f32, f32) {
+    match d.action_kind {
+        "delete_instance" | "bulk_delete" => (540.0, 28.0, 640.0)
+        "remove_download" | "restart" => (460.0, 28.0, 560.0)
+        "install" => (780.0, 24.0, 840.0)
+        "system_requirements" => (720.0, 24.0, 660.0)
+        "import_source" => (640.0, 26.0, 720.0)
+        "dlc_disclaimer" => (500.0, 24.0, 620.0)
+        "shortcut" | "online_fix" => (520.0, 24.0, 640.0)
+        _ => match d.kind {
+            .Install => (780.0, 24.0, 840.0)
+            .ImportSource => (640.0, 26.0, 720.0)
+            .DownloadProgress => (480.0, 24.0, 560.0)
+            _ => (480.0, 28.0, 640.0)
         }
     }
 }
 
+/// Render (vía BF): toasts below the modal, then own WPF chrome —
+/// scrim #B3000000, elevated card #24242E radius 12, title 19
+/// semibold + ghost close, width by kind, scroll body. Backdrop
+/// click and Esc route to `.Close`, gated by `cancel_top` when
+/// the dialog is not dismissible.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    draw_toasts(s, mut v)
+    let current = top(s)
+    if current is .Some(d) {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
+        let scrim = v.style(ui.Style {
+            overlay: true,
+            blocks_input: true,
+            bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.702)),
+        })
+        v.col("dialog-scrim", ui.Box { w: .Fill, h: .Fill, style: scrim }) {
+            mut v =>
+            v.on_click(.Close)
+            v.space()
+        }
+        let (width, pad, max_h) = dialog_geometry(d)
+        let overlay = v.style(ui.Style {
+            overlay: true,
+            blocks_input: false,
+            pad: ui.Insets.all(24.0),
+            fade_enter: s.theme.animations,
+        })
+        let card = v.style(ui.Style {
+            blocks_input: true,
+            radius: 12.0 * s.theme.radius,
+            bg: .Some(bluestar.gui.library.parse_hex_color("#24242E")),
+            border_w: 1.0,
+            border: .Some(bluestar.gui.library.parse_hex_color("#383848")),
+            pad: ui.Insets.all(pad),
+            shadow_blur: 26.0,
+            shadow_dy: 6.0,
+            shadow_alpha: 0.45,
+            animate: s.theme.animations,
+            fade_enter: s.theme.animations,
+        })
+        v.col(
+            "dialog-overlay",
+            ui.Box { w: .Fill, h: .Fill, justify: .Center, style: overlay },
+        ) { mut v =>
+            v.row("dialog-anchor", ui.Box { justify: .Center }) { mut v =>
+                v.space()
+                v.col(
+                    "dialog",
+                    ui.Box {
+                        w: .Fixed { pt: width },
+                        h: if d.kind == .Install || d.kind == .ImportSource {
+                            .Fixed { pt: max_h }
+                        } else {
+                            .Hug
+                        },
+                        gap: 14.0,
+                        style: card,
+                    },
+                ) { mut v =>
+                    v.row("dialog-header", ui.Box { align: .Center, gap: 10.0 }) {
+                        mut v =>
+                        v.text(
+                            "dialog-title",
+                            title_text(s, d),
+                            v.style(ui.Style {
+                                font: bluestar.gui.library.theme_font(
+                                    s.theme, 19.0, ui.FACE_SEMIBOLD,
+                                ),
+                                color: .Some(
+                                    bluestar.gui.library.parse_hex_color("#FAFAFA"),
+                                ),
+                            }),
+                        )
+                        v.space()
+                        bluestar.gui.library.compact_button(
+                            mut v, s.theme, "dialog-close", "✕", .Neutral, .Close,
+                        )
+                    }
+                    if d.kind == .Install || d.kind == .ImportSource {
+                        v.scroll("dialog-scroll", ui.Box { h: .Fill }) { mut v =>
+                            v.col("dialog-body-col", ui.Box { gap: 12.0 }) { mut v =>
+                                draw_body(s, d, mut v)
+                            }
+                        }
+                    } else {
+                        v.col("dialog-body-col", ui.Box { gap: 12.0 }) { mut v =>
+                            draw_body(s, d, mut v)
+                        }
+                    }
+                }
+                v.space()
+            }
+        }
+    }
+}
+
+priv fn toast_color(tone: Tone) -> ui.Color {
+    match tone {
+        .Info => bluestar.gui.library.parse_hex_color("#3B82F6")
+        .Success | .Progress =>
+            bluestar.gui.library.parse_hex_color("#1BD96A")
+        .Warning => bluestar.gui.library.parse_hex_color("#F59E0B")
+        .Error => bluestar.gui.library.parse_hex_color("#EF4444")
+    }
+}
+
+priv fn toast_glyph(tone: Tone) -> str {
+    match tone {
+        .Info => "ℹ"
+        .Success => "✓"
+        .Warning => "⚠"
+        .Error => "✕"
+        .Progress => "⏳"
+    }
+}
+
+/// Toasts (vía BF): WPF bottom-right stack, margin 24/36, card
+/// 400 wide surface #16161B radius 8 pad 14,10, tone border and
+/// 26px tinted glyph chip, title 12 bold, detail 12 secondary,
+/// ghost dismiss top-right, compact action.
 priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
     if s.toasts.len() == 0 {
         return
     }
-    let accent = bluestar.gui.library.parse_hex_color(s.theme.primary)
-    let style = v.style(ui.Style { overlay: true, blocks_input: false })
-    // Ancla abajo-derecha aprox. WPF: overlay Fill con justify End.
+    let style = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets.xy(24.0, 36.0),
+    })
     v.col("toasts-anchor", ui.Box { w: .Fill, h: .Fill, justify: .End, style: style }) {
         mut v =>
         v.row("toasts-row", ui.Box { w: .Fill, justify: .End }) { mut v =>
-        v.col("toasts", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+        v.col("toasts", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
         for toast in s.toasts {
+            let color = toast_color(toast.tone)
             let card = v.style(ui.Style {
                 overlay: true,
                 blocks_input: false,
-                radius: 12.0 * s.theme.radius,
-                border_w: bluestar.gui.library.card_border_w(s.theme),
-                border: .Some(accent),
-                pad: ui.Insets.all(10.0),
+                radius: 8.0 * s.theme.radius,
+                bg: .Some(bluestar.gui.library.parse_hex_color("#16161B")),
+                border_w: 1.0,
+                border: .Some(color),
+                pad: ui.Insets.xy(14.0, 10.0),
+                shadow_blur: 16.0,
+                shadow_dy: 3.0,
+                shadow_alpha: 0.45,
+                fade_enter: s.theme.animations,
             })
-            v.col("toast-${toast.id}", ui.Box { gap: 4.0, style: card }) { mut v =>
-                ui.kit.badge(mut v, "toast-tone", toast.title, match toast.tone {
-                    .Info => .Accent
-                    .Success => .Ok
-                    .Warning => .Warn
-                    .Error => .Danger
-                    .Progress => .Accent
-                }, .Dark)
-                if toast.detail.len() > 0 {
-                    v.text("toast-detail", toast.detail, v.style(ui.Style {}))
-                }
-                v.row("toast-actions", ui.Box { gap: 8.0 }) { mut v =>
+            v.row(
+                "toast-${toast.id}",
+                ui.Box { w: .Fixed { pt: 400.0 }, gap: 10.0, style: card },
+            ) { mut v =>
+                let chip = v.style(ui.Style {
+                    radius: 13.0,
+                    bg: .Some(ui.Color.mix_srgb(
+                        bluestar.gui.library.parse_hex_color("#16161B"),
+                        color,
+                        0.22,
+                    )),
+                    color: .Some(color),
+                    pad: ui.Insets.xy(7.0, 4.0),
+                    font: ui.Font.sized(12.0, ui.FACE_BOLD),
+                })
+                v.text("toast-glyph", toast_glyph(toast.tone), chip)
+                v.col("toast-text", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text(
+                        "toast-title",
+                        toast.title,
+                        v.style(ui.Style {
+                            font: ui.Font.sized(12.0, ui.FACE_BOLD),
+                            color: .Some(
+                                bluestar.gui.library.parse_hex_color("#FAFAFA"),
+                            ),
+                        }),
+                    )
+                    if toast.detail.len() > 0 {
+                        v.text(
+                            "toast-detail",
+                            toast.detail,
+                            v.style(ui.Style {
+                                font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                                color: .Some(
+                                    bluestar.gui.library.parse_hex_color("#A1A1AA"),
+                                ),
+                            }),
+                        )
+                    }
                     if toast.action_id.len() > 0 {
                         let label = if toast.action_label_key.len() > 0 {
                             t_or(s, toast.action_label_key, toast.action_label)
                         } else {
                             toast.action_label.clone()
                         }
-                        bluestar.gui.library.themed_button(
+                        bluestar.gui.library.compact_button(
                             mut v, s.theme, "toast-action",
                             label, .Neutral, .ToastAction(toast.id),
                         )
                     }
-                    bluestar.gui.library.themed_button(
-                        mut v, s.theme, "toast-dismiss",
-                        "✕", .Neutral, .ToastDismiss(toast.id),
-                    )
                 }
+                v.space()
+                bluestar.gui.library.compact_button(
+                    mut v, s.theme, "toast-dismiss",
+                    "✕", .Neutral, .ToastDismiss(toast.id),
+                )
             }
         }
         }
@@ -3138,6 +3302,7 @@ priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
     // Teclas dentro del panel: el scrim del kit aísla los atajos
     // registrados fuera de su scope. Escape lo registra el propio
     // panel (on_close = .Close).
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
     v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
     v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
     v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
@@ -3151,7 +3316,7 @@ priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
     if d.kind == .Install {
         draw_install_body(s, d, focused, accent, mut v)
     } else if d.kind == .ErrorDialog {
-        ui.kit.callout(mut v, "error-callout", .Danger, title_text(s, d), body, .Dark)
+        bluestar.gui.library.themed_callout(mut v, s.theme, "error-callout", .Danger, title_text(s, d), body)
         if d.error_text.len() > 0 {
             v.text("error-code", d.error_text, v.style(ui.Style {}))
         }
@@ -3225,16 +3390,20 @@ priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
     if d.error_text.len() > 0 && d.kind != .ErrorDialog
         && !(d.kind == .Install && d.install.phase == "prereqs")
     {
-        ui.kit.callout(mut v, "dialog-error", .Danger, "", d.error_text, .Dark)
+        bluestar.gui.library.themed_callout(mut v, s.theme, "dialog-error", .Danger, "", d.error_text)
     }
+    // WPF order (vía BF): cancel left, confirm right — render
+    // reversed without renumbering action indices; focus is a
+    // marker, never a Primary repaint of a focused Cancel.
     v.row("dialog-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
-        for i in 0..d.actions.len() {
+        for rev in 0..d.actions.len() {
+            let i = d.actions.len() - 1 - rev
             let a = d.actions[i].clone()
             let is_focused = focused == "action:${i}"
             let mark = if is_focused { "› " } else { "" }
             bluestar.gui.library.themed_button(
                 mut v, s.theme, "action-${a.id}",
-                "${mark}${action_label(s, d, a)}", if a.destructive { .Danger } else if a.primary || is_focused { .Primary } else { .Neutral }, .SelectAction(i),
+                "${mark}${action_label(s, d, a)}", if a.destructive { .Danger } else if a.primary { .Primary } else { .Neutral }, .SelectAction(i),
             )
         }
     }
@@ -3308,6 +3477,21 @@ priv fn dispatch(mut w: ui.Scene<Msg>, mut s: State, move msg: Msg) -> Effect {
     effect
 }
 
+
+test "dialogs geometry and WPF action order (vía BF)" {
+    let d = delete_instance_dialog("inst-1", "Game")
+    let (width, pad, _max_h) = dialog_geometry(d)
+    assert width == 540.0 && pad == 28.0
+    let ids = focus_ids(d)
+    assert ids[ids.len() - 3] == "action:2"
+    assert ids[ids.len() - 1] == "action:0"
+    let install = Dialog { kind: .Install, action_kind: "install" }
+    let (iw, _ip, ih) = dialog_geometry(install)
+    assert iw == 780.0 && ih == 840.0
+    assert toast_color(.Progress) == toast_color(.Success)
+    assert toast_glyph(.Error) == "✕"
+}
+
 test "dialogs confirm opens, renders and Escape cancels without confirming" {
     let s = fixture_state("es")
     let _ = open(mut s, delete_instance_dialog("inst-1", "Fixture Ready Game"))
@@ -3377,15 +3561,15 @@ test "dialogs keyboard and gamepad focus wraps and Enter activates" {
     assert focused_id(s) == "action:0"
     let shell = ui.FakeShell {}
     let w = opened(s, mut shell)
+    // Orden visual WPF (vía BF): cancelar, lanzar, abrir.
     w.input_with(mut s, .Key { key: ui.KeyIn.Tab }, draw, on_entry)
-    assert focused_id(s) == "action:1"
-    w.input_with(mut s, .Key { key: ui.KeyIn.Right }, draw, on_entry)
     assert focused_id(s) == "action:2"
-    // Wrap al principio y Shift+Tab hacia atrás.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Right }, draw, on_entry)
+    assert focused_id(s) == "action:1"
     w.input_with(mut s, .Key { key: ui.KeyIn.Down }, draw, on_entry)
     assert focused_id(s) == "action:0"
     let _ = dispatch(mut w, mut s, .Pad(.Lb))
-    assert focused_id(s) == "action:2"
+    assert focused_id(s) == "action:1"
     let _ = dispatch(mut w, mut s, .Nav(.MoveRight))
     assert focused_id(s) == "action:0"
     // Enter confirma la acción enfocada.

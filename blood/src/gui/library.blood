@@ -661,29 +661,21 @@ pub fn cover_hue(name: str) -> u8 {
 /// for the entry point to upload through `Window.upload_image` when
 /// no real cover bytes decode. Straight-alpha sRGB, `w*h*4` bytes.
 pub fn placeholder_rgba(name: str, w: u64, h: u64) -> Vec<u8> {
-    let hue = cover_hue(name)
-    let top_r = hue
-    let top_g = hue.wrapping_add(85u8)
-    let top_b = hue.wrapping_add(170u8)
+    // WPF placeholder (vía BF): flat #202028, no hue gradient and
+    // no initials; the gamepad glyph is drawn by cover_placeholder
+    // when the host has no uploaded image at all.
+    let _ = name
     let pixels: Vec<u8> = []
-    let y: u64 = 0
+    let i: u64 = 0
     loop {
-        if y >= h {
+        if i >= w * h {
             break
         }
-        let shade: u64 = if h <= 1 { 255 } else { 255 - (y * 110) / (h - 1) }
-        let x: u64 = 0
-        loop {
-            if x >= w {
-                break
-            }
-            pixels.push((top_r.to_u64() * shade / 255).to_u8())
-            pixels.push((top_g.to_u64() * shade / 255).to_u8())
-            pixels.push((top_b.to_u64() * shade / 255).to_u8())
-            pixels.push(255u8)
-            x += 1
-        }
-        y += 1
+        pixels.push(32u8)
+        pixels.push(32u8)
+        pixels.push(40u8)
+        pixels.push(255u8)
+        i += 1
     }
     move pixels
 }
@@ -1191,6 +1183,167 @@ pub fn themed_switch<Msg>(
     v.button_styled(key, text, style, move msg)
 }
 
+
+/// Badge/callout tone (vía BF): WPF status colours the kit's five
+/// tones could not express — Running cyan #06B6D4, Paused/Updating
+/// purple #A855F7, BLU solid #B3126F, update solid #C2410C.
+@derive(Copy, Eq, Show)
+pub enum BadgeTone {
+    Ok, Cyan, Accent, Purple, Warn, Danger, Neutral, Blu, UpdateSolid
+}
+
+pub fn badge_hex(theme: GuiTheme, tone: BadgeTone) -> str {
+    match tone {
+        .Ok => "#1BD96A"
+        .Cyan => "#06B6D4"
+        .Accent => theme.primary.clone()
+        .Purple => "#A855F7"
+        .Warn => "#F59E0B"
+        .Danger => "#EF4444"
+        .Neutral => "#A1A1AA"
+        .Blu => "#B3126F"
+        .UpdateSolid => "#C2410C"
+    }
+}
+
+pub fn badge_color(theme: GuiTheme, tone: BadgeTone) -> ui.Color {
+    parse_hex_color(badge_hex(theme, tone))
+}
+
+priv fn tone_alpha(hex: str, alpha: f32) -> ui.Color {
+    let text = hex.trim()
+    if text.len() == 7 && text.byte(0) == 35 {
+        let parts: Vec<u8> = []
+        let i: u64 = 1
+        loop {
+            if i >= 7 { break }
+            let hi = hex_digit(text.byte(i))
+            let lo = hex_digit(text.byte(i + 1))
+            if hi is .Some(h) && lo is .Some(l) {
+                parts.push(h * 16 + l)
+            }
+            i += 2
+        }
+        if parts.len() == 3 {
+            return ui.Color.srgb(parts[0], parts[1], parts[2], alpha)
+        }
+    }
+    ui.Color.srgb(27u8, 144u8, 255u8, alpha)
+}
+
+/// Themed badge (vía BF) replacing `ui.kit.badge .Dark`: WPF chip
+/// geometry (radius 6, pad 9,4, 11 semibold), translucent tone
+/// fill, solid fill for BLU/update.
+pub fn themed_badge<Msg>(
+    mut v: ui.View<Msg>,
+    theme: GuiTheme,
+    key: str,
+    label: str,
+    tone: BadgeTone,
+) {
+    let color = badge_color(theme, tone)
+    let solid = tone == .Blu || tone == .UpdateSolid
+    let style = v.style(ui.Style {
+        radius: if tone == .Blu { 2.0 } else { 6.0 * theme.radius },
+        bg: .Some(if solid { color } else if tone == .Neutral {
+            parse_hex_color("#202028")
+        } else {
+            tone_alpha(badge_hex(theme, tone), 0.133)
+        }),
+        color: .Some(if solid {
+            ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        } else {
+            color
+        }),
+        border_w: 1.0,
+        border: .Some(if solid { color } else if tone == .Neutral {
+            parse_hex_color("#262630")
+        } else {
+            tone_alpha(badge_hex(theme, tone), 0.45)
+        }),
+        pad: ui.Insets.xy(9.0, 4.0),
+        font: theme_font(theme, 11.0, ui.FACE_SEMIBOLD),
+        animate: theme.animations,
+        transition: if theme.animations { .Inherit } else { .Snap },
+    })
+    v.text(key, label, style)
+}
+
+/// Themed callout (vía BF) replacing `ui.kit.callout .Dark`: WPF
+/// alpha fill, solid tone border, radius 8, pad 12,10.
+pub fn themed_callout<Msg>(
+    mut v: ui.View<Msg>,
+    theme: GuiTheme,
+    key: str,
+    tone: BadgeTone,
+    title: str,
+    body: str,
+) {
+    let color = badge_color(theme, tone)
+    let style = v.style(ui.Style {
+        radius: 8.0 * theme.radius,
+        bg: .Some(tone_alpha(badge_hex(theme, tone), 0.094)),
+        border_w: 1.0,
+        border: .Some(color),
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    v.col(key, ui.Box { gap: 4.0, style: style }) { mut v =>
+        if title.len() > 0 {
+            v.text(
+                "${key}-title",
+                title,
+                v.style(ui.Style {
+                    font: theme_font(theme, 13.0, ui.FACE_BOLD),
+                    color: .Some(color),
+                }),
+            )
+        }
+        if body.len() > 0 {
+            v.text(
+                "${key}-body",
+                body,
+                v.style(ui.Style {
+                    font: theme_font(theme, 13.0, ui.FACE_REGULAR),
+                    color: .Some(parse_hex_color("#A1A1AA")),
+                }),
+            )
+        }
+    }
+}
+
+/// Cover placeholder (vía BF): WPF #202028 with a muted gamepad
+/// glyph centred, no initials and no saturated hue.
+pub fn cover_placeholder<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: f32,
+    h: f32,
+    radius: f32,
+) {
+    let style = v.style(ui.Style {
+        radius: radius,
+        bg: .Some(parse_hex_color("#202028")),
+    })
+    v.col(
+        key,
+        ui.Box {
+            w: .Fixed { pt: w },
+            h: .Fixed { pt: h },
+            align: .Center,
+            justify: .Center,
+            style: style,
+        },
+    ) { mut v =>
+        stroke_icon(
+            mut v,
+            "${key}-icon",
+            "gamepad",
+            if h < 72.0 { 24.0 } else { 36.0 },
+            parse_hex_color("#8E8E9E"),
+        )
+    }
+}
+
 /// Masked secret field (vía AW): `ui` 0.0.29 has no password
 /// field, so the scene only ever sees one bullet per scalar of
 /// the real value (`masked_display`) and edits come back as
@@ -1471,6 +1624,24 @@ pub fn stroke_icon<Msg>(
                     c.line(ui.canvas.Pt.new(16.2 * u, 16.2 * u), ui.canvas.Pt.new(18.4 * u, 18.4 * u), st)
                     c.line(ui.canvas.Pt.new(18.4 * u, 5.6 * u), ui.canvas.Pt.new(16.2 * u, 7.8 * u), st)
                     c.line(ui.canvas.Pt.new(7.8 * u, 16.2 * u), ui.canvas.Pt.new(5.6 * u, 18.4 * u), st)
+                }
+                "gamepad" => {
+                    c.line(ui.canvas.Pt.new(7.0 * u, 8.0 * u), ui.canvas.Pt.new(17.0 * u, 8.0 * u), st)
+                    c.line(ui.canvas.Pt.new(17.0 * u, 8.0 * u), ui.canvas.Pt.new(20.5 * u, 15.0 * u), st)
+                    c.line(ui.canvas.Pt.new(20.5 * u, 15.0 * u), ui.canvas.Pt.new(16.5 * u, 17.5 * u), st)
+                    c.line(ui.canvas.Pt.new(16.5 * u, 17.5 * u), ui.canvas.Pt.new(14.0 * u, 15.5 * u), st)
+                    c.line(ui.canvas.Pt.new(14.0 * u, 15.5 * u), ui.canvas.Pt.new(10.0 * u, 15.5 * u), st)
+                    c.line(ui.canvas.Pt.new(10.0 * u, 15.5 * u), ui.canvas.Pt.new(7.5 * u, 17.5 * u), st)
+                    c.line(ui.canvas.Pt.new(7.5 * u, 17.5 * u), ui.canvas.Pt.new(3.5 * u, 15.0 * u), st)
+                    c.line(ui.canvas.Pt.new(3.5 * u, 15.0 * u), ui.canvas.Pt.new(7.0 * u, 8.0 * u), st)
+                    c.line(ui.canvas.Pt.new(8.0 * u, 11.5 * u), ui.canvas.Pt.new(10.0 * u, 11.5 * u), st)
+                    c.line(ui.canvas.Pt.new(9.0 * u, 10.5 * u), ui.canvas.Pt.new(9.0 * u, 12.5 * u), st)
+                    c.arc(ui.canvas.Pt.new(15.5 * u, 10.8 * u), 0.7 * u, 0.0, 6.2832, st)
+                    c.arc(ui.canvas.Pt.new(17.2 * u, 12.5 * u), 0.7 * u, 0.0, 6.2832, st)
+                }
+                "search" => {
+                    c.arc(ui.canvas.Pt.new(10.5 * u, 10.5 * u), 6.5 * u, 0.0, 6.2832, st)
+                    c.line(ui.canvas.Pt.new(15.5 * u, 15.5 * u), ui.canvas.Pt.new(21.0 * u, 21.0 * u), st)
                 }
                 _ => {
                     c.arc(ui.canvas.Pt.new(12.0 * u, 12.0 * u), 2.0 * u, 0.0, 6.2832, st)

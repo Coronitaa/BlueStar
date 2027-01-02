@@ -2176,14 +2176,7 @@ pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
             v.style(ui.Style { color: .Some(theme.muted) }),
         )
         if !blu_active(s) {
-            ui.kit.callout(
-                mut v,
-                "modpack-blu-notice",
-                .Warn,
-                t(s, "String_BluBadge"),
-                blu_message(s),
-                .Dark,
-            )
+            bluestar.gui.library.themed_callout(mut v, s.theme, "modpack-blu-notice", .Warn, t(s, "String_BluBadge"), blu_message(s))
         }
         // Perfil por defecto.
         v.row("modpack-default", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
@@ -2230,13 +2223,7 @@ pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
                             v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }),
                         )
                         if is_active {
-                            ui.kit.badge(
-                                mut v,
-                                "modpack-active-badge",
-                                t_or(s, "String_ModpackActiveBadge", "Active"),
-                                .Accent,
-                                .Dark,
-                            )
+                            bluestar.gui.library.themed_badge(mut v, s.theme, "modpack-active-badge", t_or(s, "String_ModpackActiveBadge", "Active"), .Accent)
                         }
                         v.space()
                         v.text(
@@ -2313,30 +2300,60 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
     let theme = theme_colors(s)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSurface)
-    let backdrop = v.style(ui.Style {
+    // WPF chrome (vía BF): scrim #B3000000, centred elevated card
+    // with width by surface, subtle border, backdrop click closes.
+    let scrim = v.style(ui.Style {
         overlay: true,
         blocks_input: true,
-        bg: .Some(theme.bg),
-        pad: ui.Insets.all(18.0),
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.702)),
+    })
+    v.col("detail-surfaces-scrim", ui.Box { w: .Fill, h: .Fill, style: scrim }) {
+        mut v =>
+        v.on_click(.CloseSurface)
+        v.space()
+    }
+    let width: f32 = if s.pending_delete_modpack.len() > 0 {
+        420.0
+    } else if s.export_open {
+        600.0
+    } else if s.browser_open {
+        960.0
+    } else {
+        520.0
+    }
+    let overlay = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets.xy(40.0, 28.0),
+        fade_enter: s.theme.animations,
+    })
+    let card = v.style(ui.Style {
+        blocks_input: true,
+        radius: 12.0 * s.theme.radius,
+        bg: .Some(bluestar.gui.library.parse_hex_color("#24242E")),
+        border_w: 1.0,
+        border: .Some(bluestar.gui.library.parse_hex_color("#383848")),
+        pad: ui.Insets.all(24.0),
+        shadow_blur: 26.0,
+        shadow_dy: 6.0,
+        shadow_alpha: 0.45,
+        fade_enter: s.theme.animations,
     })
     v.col(
         "detail-surfaces-overlay",
-        ui.Box { h: .Fill, gap: 12.0, style: backdrop },
+        ui.Box { w: .Fill, h: .Fill, justify: .Center, style: overlay },
     ) { mut v =>
-        v.scroll("detail-surfaces-scroll", ui.Box { h: .Fill }) { mut v =>
-            let card = v.style(ui.Style {
-                radius: 12.0 * s.theme.radius,
-                bg: .Some(theme.surface),
-                border_w: bluestar.gui.library.card_border_w(s.theme),
-                border: .Some(theme.accent),
-                pad: ui.Insets.all(16.0),
-            })
-            v.col("detail-surfaces-card", ui.Box { gap: 12.0, style: card }) { mut v =>
+        v.row("detail-surfaces-anchor", ui.Box { justify: .Center }) { mut v =>
+            v.space()
+            v.col(
+                "detail-surfaces-card",
+                ui.Box { w: .Fixed { pt: width }, gap: 12.0, style: card },
+            ) { mut v =>
                 v.row("detail-surfaces-header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                     v.text(
                         "detail-surfaces-title",
                         surface_title(s),
-                        v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }),
+                        v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD) }),
                     )
                     v.space()
                     if s.instance_name.len() > 0 {
@@ -2346,32 +2363,37 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                             v.style(ui.Style { color: .Some(theme.muted) }),
                         )
                     }
-                    bluestar.gui.library.themed_button(
+                    bluestar.gui.library.compact_button(
                         mut v, s.theme, "detail-surfaces-close",
                         "✕", .Neutral, .CloseSurface,
                     )
                 }
-                if s.error.len() > 0 {
-                    ui.kit.callout(mut v, "detail-surfaces-error", .Danger, "", s.error.clone(), .Dark)
-                } else if s.notice.len() > 0 {
-                    v.text(
-                        "detail-surfaces-notice",
-                        s.notice.clone(),
-                        v.style(ui.Style { color: .Some(theme.muted) }),
-                    )
-                }
-                if s.pending_delete_modpack.len() > 0 {
-                    draw_delete_confirm(mut v, s)
-                } else if s.modpack_draft_open {
-                    draw_modpack_draft(mut v, s)
-                } else if s.browser_open {
-                    draw_browser(mut v, s)
-                } else if s.export_open {
-                    draw_export(mut v, s)
-                } else if s.shortcut_open {
-                    draw_shortcuts(mut v, s)
+                v.scroll("detail-surfaces-scroll", ui.Box { h: .Fixed { pt: 560.0 } }) { mut v =>
+                    v.col("detail-surfaces-body", ui.Box { gap: 12.0 }) { mut v =>
+                        if s.error.len() > 0 {
+                            bluestar.gui.library.themed_callout(mut v, s.theme, "detail-surfaces-error", .Danger, "", s.error.clone())
+                        } else if s.notice.len() > 0 {
+                            v.text(
+                                "detail-surfaces-notice",
+                                s.notice.clone(),
+                                v.style(ui.Style { color: .Some(theme.muted) }),
+                            )
+                        }
+                        if s.pending_delete_modpack.len() > 0 {
+                            draw_delete_confirm(mut v, s)
+                        } else if s.modpack_draft_open {
+                            draw_modpack_draft(mut v, s)
+                        } else if s.browser_open {
+                            draw_browser(mut v, s)
+                        } else if s.export_open {
+                            draw_export(mut v, s)
+                        } else if s.shortcut_open {
+                            draw_shortcuts(mut v, s)
+                        }
+                    }
                 }
             }
+            v.space()
         }
     }
 }
@@ -2400,7 +2422,7 @@ priv fn draw_modpack_draft(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
     v.col("modpack-draft", ui.Box { gap: 10.0 }) { mut v =>
         if !blu_active(s) {
-            ui.kit.callout(mut v, "modpack-draft-blu", .Warn, t(s, "String_BluBadge"), blu_message(s), .Dark)
+            bluestar.gui.library.themed_callout(mut v, s.theme, "modpack-draft-blu", .Warn, t(s, "String_BluBadge"), blu_message(s))
         }
         v.text(
             "modpack-draft-subtitle",
@@ -2519,7 +2541,7 @@ priv fn draw_browser(mut v: ui.View<Msg>, s: State) {
     let support = provider_support(s, s.browser_provider)
     v.col("mod-browser", ui.Box { gap: 10.0 }) { mut v =>
         if !blu_active(s) {
-            ui.kit.callout(mut v, "browser-blu", .Warn, t(s, "String_BluBadge"), blu_message(s), .Dark)
+            bluestar.gui.library.themed_callout(mut v, s.theme, "browser-blu", .Warn, t(s, "String_BluBadge"), blu_message(s))
         }
         v.row("browser-providers", ui.Box { gap: 8.0 }) { mut v =>
             for provider in all_providers() {
@@ -2634,13 +2656,7 @@ priv fn draw_browser(mut v: ui.View<Msg>, s: State) {
                 }
                 v.space()
                 if item.installed {
-                    ui.kit.badge(
-                        mut v,
-                        "browser-item-installed",
-                        label(s, "String_Installed", "Installed", "Instalado"),
-                        .Ok,
-                        .Dark,
-                    )
+                    bluestar.gui.library.themed_badge(mut v, s.theme, "browser-item-installed", label(s, "String_Installed", "Installed", "Instalado"), .Ok)
                 }
                 bluestar.gui.library.themed_button(
                     mut v, s.theme, "browser-item-install-${i}",
@@ -3195,8 +3211,9 @@ test "detail surfaces shelf and overlay render en es" {
     let browser_scene = opened(browser_state, mut shell_browser)
     assert browser_scene.slab.v.decl.len() > 30
     assert browser_scene.a11y.speak(
-        ui.key("root").child("detail-surfaces-overlay").child("detail-surfaces-scroll")
-            .child("detail-surfaces-card").child("detail-surfaces-header")
+        ui.key("root").child("detail-surfaces-overlay")
+            .child("detail-surfaces-anchor").child("detail-surfaces-card")
+            .child("detail-surfaces-header")
             .child("detail-surfaces-title"),
     ).contains(", text")
 

@@ -1513,29 +1513,29 @@ priv fn palette_items(s: State) -> Vec<bluestar.gui.surfaces.PaletteItem> {
     let items: Vec<bluestar.gui.surfaces.PaletteItem> = []
     let nav_category = t_or(s, "String_PaletteCatNavigate", "Navigate")
     items.push(bluestar.gui.surfaces.PaletteItem {
-        id: "nav:home", title: t(s, "String_NavDashboard"),
+        id: "nav:home", color_hex: "#38BDF8", title: t(s, "String_NavDashboard"),
         subtitle: t_or(s, "String_PaletteNavLibraryDesc", ""),
         category: nav_category.clone(), icon_key: "home",
         action: .Nav { screen: "home" },
     })
     items.push(bluestar.gui.surfaces.PaletteItem {
-        id: "nav:explore", title: t(s, "String_NavExplore"),
+        id: "nav:explore", color_hex: "#A78BFA", title: t(s, "String_NavExplore"),
         category: nav_category.clone(), icon_key: "explore",
         action: .Nav { screen: "explore" },
     })
     items.push(bluestar.gui.surfaces.PaletteItem {
-        id: "nav:library", title: t(s, "String_NavLibrary"),
+        id: "nav:library", color_hex: "#34D399", title: t(s, "String_NavLibrary"),
         subtitle: t_or(s, "String_PaletteNavLibraryDesc", ""),
         category: nav_category.clone(), icon_key: "library",
         action: .Nav { screen: "library" },
     })
     items.push(bluestar.gui.surfaces.PaletteItem {
-        id: "nav:downloads", title: t_or(s, "String_ViewDownloads", "Downloads"),
+        id: "nav:downloads", color_hex: "#2DD4BF", title: t_or(s, "String_ViewDownloads", "Downloads"),
         category: nav_category.clone(), icon_key: "downloads",
         action: .Nav { screen: "downloads" },
     })
     items.push(bluestar.gui.surfaces.PaletteItem {
-        id: "nav:settings", title: t(s, "String_NavSettings"),
+        id: "nav:settings", color_hex: "#F59E0B", title: t(s, "String_NavSettings"),
         category: nav_category.clone(), icon_key: "settings",
         action: .Nav { screen: "settings" },
     })
@@ -1544,16 +1544,16 @@ priv fn palette_items(s: State) -> Vec<bluestar.gui.surfaces.PaletteItem> {
             id: "big_picture",
             title: t_or(s, "String_PaletteBigPictureTitle", "Big Picture"),
             subtitle: t_or(s, "String_PaletteFullscreenDesc", ""),
-            category: t_or(s, "String_PaletteCatAction", "Actions"),
-            icon_key: "big_picture",
+            category: t_or(s, "String_PaletteCatAction", "Action"),
+            icon_key: "big_picture", color_hex: "#F472B6",
             action: .BigPicture,
         })
     }
     items.push(bluestar.gui.surfaces.PaletteItem {
         id: "pause_downloads",
         title: t_or(s, "String_PauseAllDownloads", "Pause all downloads"),
-        category: t_or(s, "String_PaletteCatAction", "Actions"),
-        icon_key: "pause",
+        category: t_or(s, "String_PaletteCatAction", "Action"),
+        icon_key: "pause", color_hex: "#FB7185",
         action: .PauseDownloads,
     })
     for card in recent_cards(s, s.cards.len()) {
@@ -1562,7 +1562,7 @@ priv fn palette_items(s: State) -> Vec<bluestar.gui.surfaces.PaletteItem> {
             title: card.name.clone(),
             subtitle: status_label(s, card.status),
             category: t(s, "String_NavLibrary"),
-            icon_key: "instance",
+            icon_key: "instance", color_hex: "#38BDF8",
             image_url: card.cover_url.clone() ?? "",
             action: .OpenInstance { id: card.id.clone() },
         })
@@ -2037,12 +2037,13 @@ priv fn status_label(s: State, status: bluestar.core.instances.InstanceStatus) -
     }
 }
 
-priv fn status_tone(status: bluestar.core.instances.InstanceStatus) -> ui.kit.BadgeTone {
+priv fn status_tone(status: bluestar.core.instances.InstanceStatus) -> bluestar.gui.library.BadgeTone {
     match status {
         .Ready => .Ok
-        .Downloading | .Updating => .Accent
+        .Downloading => .Accent
+        .Updating => .Purple
         .Error => .Danger
-        .Running => .Warn
+        .Running => .Cyan
         .NotInstalled => .Neutral
     }
 }
@@ -2164,10 +2165,6 @@ priv fn card_surface_style(
     })
 }
 
-priv fn cover_color(card: bluestar.gui.library.GameCard) -> ui.Color {
-    let hue = bluestar.gui.library.cover_hue(card.name)
-    ui.Color.srgb(hue, hue.wrapping_add(85u8), hue.wrapping_add(170u8), 1.0)
-}
 
 /// Cover leaf: uploaded `ui.ImageId` when the cache has pixels,
 /// initials over the placeholder colour otherwise.
@@ -2187,22 +2184,9 @@ priv fn cover(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.GameCard
             image,
         )
     } else {
-        let style = v.style(ui.Style {
-            radius: 12.0 * s.theme.radius,
-            bg: .Some(cover_color(card)),
-            pad: ui.Insets.all(10.0),
-        })
-        v.col("cover", ui.Box { h: .Fixed { pt: height }, style: style }) { mut v =>
-            v.text(
-                "initials",
-                bluestar.gui.library.cover_initials(card.name),
-                v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
-            )
-            v.space()
-            if card.genres.len() > 0 {
-                v.text("genre", card.genres[0], v.style(ui.Style {}))
-            }
-        }
+        bluestar.gui.library.cover_placeholder(
+            mut v, "cover", 220.0, height, 12.0 * s.theme.radius,
+        )
     }
 }
 
@@ -2256,7 +2240,7 @@ priv fn card_view(
                 v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
             )
             v.space()
-            ui.kit.badge(mut v, "origin", origin_label(card.origin_code), .Neutral, .Dark)
+            bluestar.gui.library.themed_badge(mut v, s.theme, "origin", origin_label(card.origin_code), .Neutral)
         }
         // App id + playtime caption line.
         let meta = if card.playtime_seconds > 0 {
@@ -2272,26 +2256,20 @@ priv fn card_view(
         // Genre tag badges (first two, one row like the XAML).
         if card.genres.len() > 0 {
             v.row("tags", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                ui.kit.badge(mut v, "tag-0", card.genres[0], .Neutral, .Dark)
+                bluestar.gui.library.themed_badge(mut v, s.theme, "tag-0", card.genres[0], .Neutral)
                 if card.genres.len() > 1 {
-                    ui.kit.badge(mut v, "tag-1", card.genres[1], .Neutral, .Dark)
+                    bluestar.gui.library.themed_badge(mut v, s.theme, "tag-1", card.genres[1], .Neutral)
                 }
                 if card.review_percent is .Some(review) {
-                    ui.kit.badge(mut v, "review", "${review}%", .Ok, .Dark)
+                    bluestar.gui.library.themed_badge(mut v, s.theme, "review", "${review}%", .Ok)
                 }
             }
         }
         // Status badge + amber update badge + Play/Install action.
         v.row("meta", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            ui.kit.badge(mut v, "status", status_label(s, card.status), status_tone(card.status), .Dark)
+            bluestar.gui.library.themed_badge(mut v, s.theme, "status", status_label(s, card.status), status_tone(card.status))
             if card.has_update_available {
-                ui.kit.badge(
-                    mut v,
-                    "update",
-                    "↑ ${t_or(s, "String_UpdateAvailable", "Update")}",
-                    .Warn,
-                    .Dark,
-                )
+                bluestar.gui.library.themed_badge(mut v, s.theme, "update", "↑ ${t_or(s, "String_UpdateAvailable", "Update")}", .UpdateSolid)
             }
             v.space()
             if focused {
@@ -2484,7 +2462,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
             tbutton(mut v, s, "nav-add", "+", .Primary, .OpenImportMenu)
             v.space()
             if s.member {
-                ui.kit.badge(mut v, "blu", t(s, "String_BluBadge"), .Accent, .Dark)
+                bluestar.gui.library.themed_badge(mut v, s.theme, "blu", t(s, "String_BluBadge"), .Blu)
             }
             tbutton(mut v, s, "language", bluestar.i18n.localization.display_name(s.language), .Neutral, .ToggleLanguage)
         }
@@ -2555,7 +2533,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
             v.text("sel", card.name, v.style(ui.Style { color: .Some(p.muted) }))
         }
         if s.member {
-            ui.kit.badge(mut v, "blu", t(s, "String_BluBadge"), .Accent, .Dark)
+            bluestar.gui.library.themed_badge(mut v, s.theme, "blu", t(s, "String_BluBadge"), .Blu)
         }
         let language_label = if labelled {
             bluestar.i18n.localization.display_name(s.language)
@@ -2595,7 +2573,7 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
             v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
         )
         if s.member {
-            ui.kit.badge(mut v, "blu-pill", t(s, "String_BluBadge"), .Accent, .Dark)
+            bluestar.gui.library.themed_badge(mut v, s.theme, "blu-pill", t(s, "String_BluBadge"), .Blu)
         }
         v.text("screen-title", screen_title, v.style(ui.Style { color: .Some(p.secondary_text) }))
         v.space()
@@ -2715,7 +2693,7 @@ priv fn download_banner(mut v: ui.View<Msg>, s: State, card: bluestar.gui.librar
                 card.name,
                 v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
             )
-            ui.kit.badge(mut v, "banner-status", status_label(s, card.status), status_tone(card.status), .Dark)
+            bluestar.gui.library.themed_badge(mut v, s.theme, "banner-status", status_label(s, card.status), status_tone(card.status))
             v.space()
             tbutton(mut v, s, "banner-downloads", t(s, "String_ViewDownloads"), .Neutral, .ShowDownloads)
         }
@@ -2770,22 +2748,10 @@ priv fn featured_hero(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.
                 v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_BOLD), color: .Some(p.text) }),
             )
             v.row("hero-badges", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                ui.kit.badge(
-                    mut v,
-                    "hero-status",
-                    status_label(s, card.status),
-                    status_tone(card.status),
-                    .Dark,
-                )
-                ui.kit.badge(mut v, "hero-origin", origin_label(card.origin_code), .Neutral, .Dark)
+                bluestar.gui.library.themed_badge(mut v, s.theme, "hero-status", status_label(s, card.status), status_tone(card.status))
+                bluestar.gui.library.themed_badge(mut v, s.theme, "hero-origin", origin_label(card.origin_code), .Neutral)
                 if card.has_update_available {
-                    ui.kit.badge(
-                        mut v,
-                        "hero-update",
-                        "↑ ${t_or(s, "String_UpdateAvailable", "Update")}",
-                        .Warn,
-                        .Dark,
-                    )
+                    bluestar.gui.library.themed_badge(mut v, s.theme, "hero-update", "↑ ${t_or(s, "String_UpdateAvailable", "Update")}", .Warn)
                 }
             }
             if card.genres.len() > 0 {
@@ -3014,17 +2980,17 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             bigpicture_main(mut v, s)
         }
         v.scope(
-            "dialogs",
-            |move m: bluestar.gui.dialogs.Msg| -> Msg { .Dialog(move m) },
-            |mut v| {
-                bluestar.gui.dialogs.draw(s.dialog, mut v)
-            },
-        )
-        v.scope(
             "surfaces",
             |move m: bluestar.gui.surfaces.Msg| -> Msg { .Surfaces(move m) },
             |mut v| {
                 bluestar.gui.surfaces.draw(s.surfaces, mut v)
+            },
+        )
+        v.scope(
+            "dialogs",
+            |move m: bluestar.gui.dialogs.Msg| -> Msg { .Dialog(move m) },
+            |mut v| {
+                bluestar.gui.dialogs.draw(s.dialog, mut v)
             },
         )
         return
@@ -3086,17 +3052,17 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.scope(
-        "dialogs",
-        |move m: bluestar.gui.dialogs.Msg| -> Msg { .Dialog(move m) },
-        |mut v| {
-            bluestar.gui.dialogs.draw(s.dialog, mut v)
-        },
-    )
-    v.scope(
         "surfaces",
         |move m: bluestar.gui.surfaces.Msg| -> Msg { .Surfaces(move m) },
         |mut v| {
             bluestar.gui.surfaces.draw(s.surfaces, mut v)
+        },
+    )
+    v.scope(
+        "dialogs",
+        |move m: bluestar.gui.dialogs.Msg| -> Msg { .Dialog(move m) },
+        |mut v| {
+            bluestar.gui.dialogs.draw(s.dialog, mut v)
         },
     )
 }

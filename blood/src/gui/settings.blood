@@ -1858,7 +1858,7 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
             ) { mut _v => {} }
         }
         if locked {
-            ui.kit.badge(mut v, "blu-lock", "🔒 ${t(s, "String_BluBadge")}", .Warn, .Dark)
+            bluestar.gui.library.themed_badge(mut v, s.theme, "blu-lock", "🔒 ${t(s, "String_BluBadge")}", .Warn)
         }
         // Visual toggle (vía AT): switch leaf for toggle rows,
         // value text for cycles/actions.
@@ -2144,7 +2144,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             v.space()
             if s.member {
-                ui.kit.badge(mut v, "blu", t(s, "String_BluBadge"), .Accent, .Dark)
+                bluestar.gui.library.themed_badge(mut v, s.theme, "blu", t(s, "String_BluBadge"), .Blu)
             }
         }
         v.row("settings-body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
