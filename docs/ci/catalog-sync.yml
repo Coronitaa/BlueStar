@@ -65,10 +65,10 @@ jobs:
         with:
           repository: Coronitaa/DepotDownloaderMod
           # Mismo pin que package-blood.yml (head de feat/rust-rewrite
-          # verificado 2026-12-31). Sin esto, un runner limpio no
+          # verificado 2027-01-02, vía AV/QR). Sin esto, un runner limpio no
           # linkea: package.blood enlaza depotdownloader_mod desde
           # blood/native/ (gitignored) en todo build/test (auditoría Z).
-          ref: 75969cfcc150aa506b60bc11ad7fbfb704d70ed2
+          ref: 3a53a3dd2f11ffedda569e9b9d2ad2c4cab14762
           path: engine
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch head, verificado 2026-12-31

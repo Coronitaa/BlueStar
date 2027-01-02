@@ -226,8 +226,16 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   validada, sin valores. `steam login` con cuenta de prueba:
   Guard por app o código, token guardado 0600-equivalente, la
   password nunca aparece en argv/logs; `steam logout` borra la
-  sesión local y el status lo refleja. `--qr` responde
-  `not_ported` honesto.
+  sesión local y el status lo refleja. `steam login --qr`
+  muestra el QR y el escaneo con la app de Steam completa el
+  login (challenge rotando, cancelar con Ctrl+C/stdin).
+- [ ] GUI Settings → Advanced → Steam account (vía AY): estado
+  anónimo/configurada + sesión guardada, «Sign in with QR»
+  pinta el QR escaneable (blanco/negro, rota solo), Cancel
+  corta el login sin guardar nada, el escaneo guarda la cuenta
+  y las descargas siguientes la usan sin reiniciar; «Sign out»
+  borra la sesión del motor y vuelve a anónimo; cerrar la
+  ventana con un QR pendiente no deja el proceso colgado.
 - [ ] Descarga de una branch protegida con password por job
   (diálogo GUI y `downloads start --branch`): password no
   persiste ni se loguea; password incorrecta falla honesto.

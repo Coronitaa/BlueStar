@@ -1073,6 +1073,126 @@ pub fn stroke_icon<Msg>(
     )
 }
 
+/// One QR module grid decoded from the engine's `qr_ascii`
+/// (vía AY): the motor renders half-blocks with a 4-module quiet
+/// zone (`█` both, `▀` top, `▄` bottom, space neither), two
+/// module rows per text line. `dark` is row-major, `width`
+/// modules per row; empty when the text is not that shape, so
+/// the caller falls back to the challenge URL text instead of
+/// painting a broken code.
+pub struct QrGrid {
+    pub width: u64 = 0
+    pub dark: Vec<bool> = []
+}
+
+pub fn qr_grid_from_ascii(ascii: str) -> QrGrid {
+    let grid = QrGrid {}
+    let rows: Vec<Vec<bool>> = []
+    for line in ascii.lines() {
+        let top: Vec<bool> = []
+        let bottom: Vec<bool> = []
+        for c in line.chars() {
+            if c == std.text.Char(9608) {
+                top.push(true); bottom.push(true)
+            } else if c == std.text.Char(9600) {
+                top.push(true); bottom.push(false)
+            } else if c == std.text.Char(9604) {
+                top.push(false); bottom.push(true)
+            } else if c == std.text.Char(32) {
+                top.push(false); bottom.push(false)
+            } else {
+                return QrGrid {}
+            }
+        }
+        if top.len() == 0 {
+            continue
+        }
+        if grid.width == 0 {
+            grid.width = top.len()
+        } else if top.len() != grid.width {
+            return QrGrid {}
+        }
+        rows.push(top)
+        rows.push(bottom)
+    }
+    if grid.width < 21 || rows.len() < grid.width {
+        return QrGrid {}
+    }
+    // The motor pads to a square (quiet zone included); keep
+    // exactly `width` module rows so the canvas stays square.
+    for i in 0..grid.width {
+        for cell in rows[i] {
+            grid.dark.push(cell)
+        }
+    }
+    move grid
+}
+
+/// Paints a QR grid as horizontal runs of thick canvas lines on
+/// a white box (vía AY): black on white regardless of theme, so
+/// the Steam app can scan it in dark mode too. `key` must change
+/// per challenge rotation (the caller folds a counter in) so
+/// `canvas_static` repaints instead of keeping the stale code.
+pub fn qr_canvas<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    grid: QrGrid,
+    size: f32,
+) {
+    if grid.width == 0 {
+        return
+    }
+    let cell = size / grid.width.to_f32()
+    let runs: Vec<(f32, f32, f32)> = []
+    for y in 0..grid.width {
+        let x: u64 = 0
+        while x < grid.width {
+            if grid.dark[y * grid.width + x] {
+                let start = x
+                while x < grid.width && grid.dark[y * grid.width + x] {
+                    x += 1
+                }
+                runs.push((
+                    start.to_f32() * cell,
+                    y.to_f32() * cell + cell / 2.0,
+                    x.to_f32() * cell,
+                ))
+            } else {
+                x += 1
+            }
+        }
+    }
+    v.col(
+        "${key}-box",
+        ui.Box {
+            w: .Fixed { pt: size },
+            h: .Fixed { pt: size },
+            style: v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+                radius: 8.0,
+            }),
+        },
+    ) { mut v =>
+        v.canvas_static(
+            key,
+            ui.Size { w: size, h: size },
+            |mut c: ui.canvas.Ctx| {
+                let st = ui.canvas.StrokeStyle {
+                    width: cell + 0.5,
+                    ink: ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
+                }
+                for run in runs {
+                    c.line(
+                        ui.canvas.Pt.new(run.0, run.1),
+                        ui.canvas.Pt.new(run.2, run.1),
+                        st,
+                    )
+                }
+            },
+        )
+    }
+}
+
 /// Host facts the launch plan and executor need, gathered by the
 /// entry point (`bluestar.main --gui` / `bluestar.gui.main`): the
 /// compat runners located on this host (`umu_run`, `proton_script`,
@@ -2006,4 +2126,43 @@ test "cover pixels decode real bytes and fall back to placeholder" {
     let missing = cover_pixels_or_placeholder("Fixture", .None)
     assert missing.rgba == fallback.rgba
     assert cover_pixels([1, 2, 3]) is .None
+}
+
+test "qr grid decodes engine half-blocks and rejects bad shapes (vía AY)" {
+    // 21 módulos de ancho: línea 0 todo oscuro arriba / claro
+    // abajo (▀), resto claro; 11 líneas = 22 filas de módulos,
+    // se recorta al cuadrado de 21.
+    let line_dark_top = ""
+    let line_clear = ""
+    for _ in 0..21 {
+        line_dark_top = "${line_dark_top}▀"
+        line_clear = "${line_clear} "
+    }
+    let ascii = line_dark_top.clone()
+    for _ in 0..10 {
+        ascii = "${ascii}\n${line_clear}"
+    }
+    let grid = qr_grid_from_ascii(ascii)
+    assert grid.width == 21
+    assert grid.dark.len() == 21 * 21
+    assert grid.dark[0] && grid.dark[20]
+    assert !grid.dark[21] && !grid.dark[440]
+    // █ = ambos, ▄ = solo abajo.
+    let mixed = "█▄"
+    for _ in 0..19 {
+        mixed = "${mixed} "
+    }
+    let ascii2 = mixed.clone()
+    for _ in 0..10 {
+        ascii2 = "${ascii2}\n${line_clear}"
+    }
+    let grid2 = qr_grid_from_ascii(ascii2)
+    assert grid2.dark[0] && grid2.dark[21]
+    assert !grid2.dark[1] && grid2.dark[22]
+    // Formas inválidas: vacío, texto ajeno, ancho desigual,
+    // demasiado chico.
+    assert qr_grid_from_ascii("").width == 0
+    assert qr_grid_from_ascii("not a qr").width == 0
+    assert qr_grid_from_ascii("${line_clear}\nshort").width == 0
+    assert qr_grid_from_ascii("████\n████").width == 0
 }

@@ -16,7 +16,7 @@ history, direct-archive runner, multi-depot runs through the bounded
 Rust depot sidecar or the opt-in in-process FFI), services (mods
 local/online with the BLU gate, Import DLCs, shortcuts/playtime,
 launcher/supervisor, BLU activation, secrets, update
-check/download/apply), a 82-command grouped CLI, and the GUI
+check/download/apply), an 87-command grouped CLI, and the GUI
 (Home/Library/Explore/Settings/InstanceDetail, dialogs/modals,
 command palette and surfaces, Big Picture, gamepad input,
 WebView2/WebKitGTK bridge). The known gaps that matter most are
@@ -55,15 +55,12 @@ blood build bluestar.main -o ./bluestar
 ./bluestar --gui --fixture   # GUI head (needs the wgpu build, see below)
 ```
 
-In the migration workspace the toolchain is not on `PATH`; use the
-pinned binary with its cache and home redirected:
+If the pinned toolchain is not on `PATH`, point `BLOOD_TOOLCHAIN`
+at it explicitly and invoke the binary by path:
 
 ```sh
-export TMPDIR=~/workspace/work/bluestar-blood/tmp
 export BLOOD_TOOLCHAIN=local
-export BLOOD_CACHE_DIR=~/workspace/work/bluestar-blood/cache
-export BLOOD_HOME=~/workspace/work/bluestar-blood/toolchain
-B=~/workspace/work/bluestar-blood/toolchain/bin/blood
+B=/path/to/blood-0.0.29/bin/blood
 $B check && $B test && $B lint
 $B build bluestar.main -o /tmp/bluestar-blood-linux-x64
 ```

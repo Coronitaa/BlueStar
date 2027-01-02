@@ -23,8 +23,8 @@
 /// delegate to the engine sidecar's `-login-only`/`-logout`/
 /// `-auth-status`; BlueStar persists only username/remember and
 /// the engine owns password/token/Guard) and Workshop depot
-/// downloads run through that engine; QR login stays
-/// unimplemented in the engine (exit 4). Catalog divergence,
+/// downloads run through that engine; QR login streams the
+/// engine challenge (vía AV; old engines exit 4). Catalog divergence,
 /// deliberate: `catalog search|suggest|explore` answer from the
 /// local catalog (offline-first) where the .NET CLI queried Steam
 /// online; the live commands say so in their `source` field.
@@ -2485,7 +2485,8 @@ priv fn run_cli_post_steps(
         }
     }
     post.prereq_consent_given = false
-    post.spanish = bluestar.storage.settings_language(settings) == "es"
+    post.spanish = bluestar.i18n.localization.normalize_language(
+        bluestar.storage.settings_language(settings)) == "es"
     post.engine_type = match instance.engine {
         .Some(engine) => engine.name.clone()
         .None => ""

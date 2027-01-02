@@ -13,7 +13,7 @@ Blood más el motor de depots en Rust (`Coronitaa/DepotDownloaderMod`,
 | `bluestar` / `bluestar.exe` | BlueStar compilado con Blood (toolchain fijada en `blood/package.blood`). |
 | `DepotDownloaderMod` / `.exe` | Motor Rust como proceso sidecar de descargas; debe quedar junto al binario principal. Blood lo resuelve junto al ejecutable si existe; `BLUESTAR_DEPOT_ENGINE` lo pisa si está seteada (en Linux, `run-bluestar.sh` también la setea). |
 | `lib/libdepotdownloader_mod.so` / `lib/depotdownloader_mod.dll` + `include/depotdownloader_mod.h` | Librería FFI del motor y su header C, si la build del motor la produjo. Para integración en proceso; el uso normal no la necesita. |
-| `lib/libwgpu_native.so` | Solo Linux, si `ldd`/`$WGPU_LIB` la resolvió fuera del sistema. En Windows `wgpu_native.dll` todavía **no** se empaqueta (falta `dumpbin` real, ver brechas). |
+| `lib/libwgpu_native.so` | Solo Linux, si `ldd`/`$WGPU_LIB` la resolvió fuera del sistema; en el artefacto de CI viaja siempre (`--require-wgpu`, vía BA), en build local solo si se resolvió. En Windows `wgpu_native.dll` todavía **no** se empaqueta (falta `dumpbin` real, ver brechas). |
 | `WebView2Loader.dll` | Solo Windows: loader del runtime WebView2 junto al exe, desde `blood/native/webview/vendor/<arch>/` (lo prepara `blood/tools/build-webview-native.ps1`) o `-WebView2Loader`. Si falta, el script avisa, marca `webview2_loader=missing` en `VERSION` y sigue (`-RequireWebView2Loader` lo vuelve error). |
 | `LICENSE` | GPL-3.0 de BlueStar. |
 | `LICENSE-DepotDownloaderMod` | GPL-3.0-or-later del motor Rust. Viaja **siempre** que el motor se redistribuye, también con `--engine-bin`/`-EngineBin` precompilado: sale de la fuente del motor, de `--engine-license`/`-EngineLicense`, o como fallback avisado del `LICENSE` GPL-3 de este repo. Solo se omite con `--no-engine`/`-NoEngine`. |
@@ -129,8 +129,12 @@ artefactos. Está **sin activar**: vive en `docs/ci/` y no toca
   `run-bluestar.sh`/AppRun lo exponen vía `LD_LIBRARY_PATH`; ejecutar
   `./bluestar` directo sin wgpu instalado puede fallar al cargar. El resto
   de libs se asumen del sistema: no hay bundle completo tipo AppImage
-  linuxdeploy todavía, y en CI hay que proveer wgpu-native para compilar
-  y empaquetar.
+  linuxdeploy todavía. En CI lo provee el job Linux de
+  `docs/ci/package-blood.yml` (vía BA): instala wgpu-native pineado
+  con `blood/tools/build-gui-linux.sh --install-only`, pasa
+  `WGPU_LIB=/usr/local/lib/libwgpu_native.so` y `--require-wgpu`, y
+  el smoke exige `wgpu_lib_packaged=1`; un portable sin wgpu hace
+  fallar el job. A mano, `--require-wgpu` da la misma garantía.
 - **CI sin activar**: el workflow de empaquetado está en `docs/ci/`
   pendiente de aprobación; hasta entonces los artefactos se generan a mano
   con los scripts de `packaging/blood/`. Tampoco publica releases: solo

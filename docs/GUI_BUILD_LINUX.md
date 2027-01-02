@@ -10,16 +10,25 @@ en este repo, aunque sí funciona dentro del repo de Blood.
 blood/tools/build-gui-linux.sh                 # fetch pineado + install + build
 blood/tools/build-gui-linux.sh --headless-png blood/build/home.png --frames 2
 blood/tools/build-gui-linux.sh --bundle dist/bluestar-gui-linux
+blood/tools/build-gui-linux.sh --install-only   # solo fetch+install (CI)
 ```
 
-El script descarga wgpu-native **v29.0.1.1**
-(`wgpu-linux-x86_64-release.zip`), verifica su sha256
-(`95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`;
-el release no publica checksum oficial, es el pin verificado contra
-referencia pública), instala `include/webgpu/{webgpu,wgpu}.h` y
+El script descarga wgpu-native **v29.0.1.1** para la arquitectura
+del host (`wgpu-linux-x86_64-release.zip` o
+`wgpu-linux-aarch64-release.zip`), verifica su sha256
+(x86_64 `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`,
+aarch64 `015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a`
+pineado en la vía BA el 2027-01-02; el release no publica checksum
+oficial, son pines verificados descargando el asset), instala
+`include/webgpu/{webgpu,wgpu}.h` y
 `lib/libwgpu_native.so` en `/usr/local` (sudo solo si hace falta, y
 solo reinstala lo que cambió) y compila el entry GUI definitivo
 (`bluestar.gui.main.main`) a `blood/build/bluestar-gui`, sin wrapper.
+
+La CI (`docs/ci/blood-migration.yml` y `package-blood.yml`, vía BA,
+sin activar) usa el mismo pin con `--install-only` antes de compilar
+y el smoke de empaquetado exige `wgpu_lib_packaged=1` +
+`lib/libwgpu_native.so` + DT_NEEDED en el binario.
 
 Requisitos de build: clang ≥ 19 y los dev packages de Wayland, XCB,
 xkbcommon, FreeType, HarfBuzz y Fontconfig. Requisitos de runtime:
@@ -121,9 +130,11 @@ blood/tools/build-gui-linux.sh --headless-png blood/build/home-headless.png --fr
 
 ## Brechas
 
-- **arm64 Linux**: el script rechaza arches sin pin. Falta pinear el
-  asset aarch64 de wgpu-native v29.0.1.1 con su sha256 y probarlo en
-  hardware/VM arm64; el resto del mecanismo (`/usr/local`) es igual.
+- **arm64 Linux**: el asset aarch64 de wgpu-native v29.0.1.1 ya
+  está pineado con su sha256 (vía BA) y los jobs Linux de
+  `docs/ci/` lo instalan con `--install-only`; falta probarlo en
+  hardware/CI arm64 real, el resto del mecanismo (`/usr/local`) es
+  igual. Otras arches siguen rechazadas sin pin.
 - **Windows**: si el binario importa `wgpu_native.dll`
   dinámicamente, estáticamente o no la necesita está sin
   verificar hasta correr `dumpbin /dependents` sobre un

@@ -84,8 +84,8 @@
 /// depot keys still come from the host selection or discovery;
 /// account auth (username from settings/env, vía AS) and a
 /// non-public branch with its per-job password reach both the
-/// sidecar and the FFI engine, while QR login stays honestly
-/// unimplemented in the engine (exit 4); a pinned manifest that
+/// sidecar and the FFI engine, and QR login streams the engine
+/// challenge (vía AV, GUI panel vía AY); a pinned manifest that
 /// no provider can supply fails naming the providers tried; a
 /// source archive instance with no depots fails
 /// honestly instead of importing. The active queue is process
@@ -1161,6 +1161,30 @@ pub fn pump_update_settings(
         if !box.host.pause_downloads_while_playing {
             let _ = requeue_auto_paused(mut box)
         }
+        box.seq += 1
+        true
+    }) {
+        .Some(value) => value
+        .None => false
+    }
+}
+
+/// Live Steam account switch (vía AY): GUI QR login/logout
+/// changes the account without a restart. `with_settings`
+/// only fills an empty account (env override wins at startup),
+/// so the auth fold sets it explicitly here; queued jobs pick
+/// it up when they start, a running job keeps its own.
+pub fn pump_set_steam_account(
+    box_id: u64,
+    account: Option<str>,
+    remember: bool,
+) -> bool {
+    if box_id == 0 {
+        return false
+    }
+    match std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+        box.host.steam_account = account.clone()
+        box.host.steam_remember = remember
         box.seq += 1
         true
     }) {

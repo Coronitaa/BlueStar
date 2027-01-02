@@ -50,6 +50,9 @@
 #     --strict-licenses     Falla si alguna licencia de terceros viaja solo
 #                           como aviso sin texto completo (ver
 #                           blood/tools/licenses/README.md).
+#     --require-wgpu        Falla si libwgpu_native.so no se empaqueta en
+#                           lib/ (CI: un portable sin wgpu sale con la GUI
+#                           degradada y no debe pasar en silencio).
 #     --dry-run             Muestra el plan (orden, rutas, licencias) sin
 #                           compilar ni escribir nada.
 #
@@ -76,6 +79,7 @@ no_engine=0
 want_appimage=0
 require_appimage=0
 strict_licenses=0
+require_wgpu=0
 dry_run=0
 
 while [ $# -gt 0 ]; do
@@ -94,6 +98,7 @@ while [ $# -gt 0 ]; do
     --appimage) want_appimage=1; shift ;;
     --require-appimage) want_appimage=1; require_appimage=1; shift ;;
     --strict-licenses) strict_licenses=1; shift ;;
+    --require-wgpu) require_wgpu=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     -h|--help) sed -n '2,62p' "$0"; exit 0 ;;
     *) echo "opción desconocida: $1" >&2; exit 2 ;;
@@ -156,7 +161,7 @@ if [ "$dry_run" -eq 1 ]; then
     echo "[dry-run] 2. depositar libdepotdownloader_mod.a en $native_target_dir/ (+ copia plana $native_dir/ con marcador) desde ${engine_static:-${engine_src:-<existente en native/>}}"
     echo "[dry-run] 3. blood build bluestar.main --release (después del motor)"
   fi
-  echo "[dry-run] 4. stage: bluestar, DepotDownloaderMod, lib/ FFI+wgpu, LICENSE, LICENSE-DepotDownloaderMod (si hay motor), LICENSE-wgpu-native.md (+ textos en licenses/ si se encuentran), README, VERSION, SHA256SUMS"
+  echo "[dry-run] 4. stage: bluestar, DepotDownloaderMod, lib/ FFI+wgpu${require_wgpu:+ (require_wgpu=$require_wgpu)}, LICENSE, LICENSE-DepotDownloaderMod (si hay motor), LICENSE-wgpu-native.md (+ textos en licenses/ si se encuentran), README, VERSION, SHA256SUMS"
   echo "[dry-run] 5. $out/$stem.tar.gz reproducible (sort, owner 0, mtime @$epoch, gzip -n) + .sha256 + SHA256SUMS de esta corrida"
   [ "$want_appimage" -eq 0 ] || echo "[dry-run] 6. AppImage con appimagetool (SOURCE_DATE_EPOCH exportado; reproducibilidad bit a bit no garantizada, ver docs/PACKAGING.md)"
   exit 0
@@ -299,6 +304,10 @@ if [ -n "$wgpu_lib" ] && [ -f "$wgpu_lib" ]; then
   echo "==> libwgpu_native.so empaquetada desde $wgpu_lib"
 else
   echo "AVISO: libwgpu_native.so no empaquetada (ldd no la resolvió fuera del sistema y no hay WGPU_LIB); el portable puede no arrancar sin wgpu-native instalado." >&2
+  if [ "$require_wgpu" -eq 1 ]; then
+    echo "error: --require-wgpu y libwgpu_native.so no se empaquetó; instalá wgpu-native pineado (blood/tools/build-gui-linux.sh --install-only) o pasá WGPU_LIB." >&2
+    exit 1
+  fi
 fi
 
 # Licencia wgpu-native siempre (el binario la enlaza): aviso de referencia

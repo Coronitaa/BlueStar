@@ -46,8 +46,8 @@
 /// Shutdown cancels the active download before joining the
 /// executor. Account/branch facts resolve like the CLI (vía AS:
 /// username from settings/env, per-job branch password from the
-/// install dialog, both engines carry them; QR login stays
-/// unimplemented in the engine). Honest gaps: the active queue
+/// install dialog, both engines carry them; QR login runs on
+/// the Settings Steam account panel, vía AY). Honest gaps: the active queue
 /// is memory-only and prerequisites have no real system scan yet.
 ///
 /// The Detail WebView panel is hosted here too: Detail records
@@ -179,7 +179,10 @@ pub fn local_hour() -> u64 needs { std.sys.Process } {
 }
 
 priv fn box_spanish(settings: bluestar.storage.SettingsRecord) -> bool {
-    bluestar.storage.settings_language(settings) == "es"
+    // Normalize like the tables do: a stored `es-419`/`ES`
+    // must not fall back to English consumers (vía AZ).
+    bluestar.i18n.localization.normalize_language(
+        bluestar.storage.settings_language(settings)) == "es"
 }
 
 /// Host notice through the i18n tables (vía AW): the executor
@@ -193,11 +196,143 @@ priv fn host_notice(
     fallback: str,
     args: Vec<str>,
 ) -> str {
+    notice_in(
+        bluestar.storage.settings_language(settings), key, fallback, args)
+}
+/// Localized post-steps summary (vía AZ): built from the
+/// step results so failed/partial steps surface their
+/// service code through `service_notice`; the service
+/// `outcome_summary` stays English for the CLI JSON.
+priv fn post_steps_notice(
+    language: str,
+    outcome: bluestar.services.install_plan_apply.PostStepsOutcome,
+) -> str {
+    let done: Vec<str> = []
+    let pending: Vec<str> = []
+    for step in outcome.steps {
+        if step.status == "done" {
+            done.push(step.kind.id())
+        } else if step.status != "skipped" {
+            pending.push(
+                "${step.kind.id()}:${step.status} ${service_notice(language, step.code, step.message)}")
+        }
+    }
+    if pending.len() == 0 {
+        return notice_in(
+            language, "String_HostPostStepsDoneFormat",
+            "Install post-steps done: {0}.",
+            [std.text.join(done, ", ")])
+    }
+    notice_in(
+        language, "String_HostPostStepsPartialFormat",
+        "Install post-steps partial. Done: {0}. Pending: {1}.",
+        [std.text.join(done, ", "), std.text.join(pending, ", ")])
+}
+
+/// Notice in an explicit language (vía AZ): same table lookup
+/// as `host_notice` for callers that carry a language string
+/// (Elm state, pump snapshots) instead of a settings record.
+priv fn notice_in(
+    language: str,
+    key: str,
+    fallback: str,
+    args: Vec<str>,
+) -> str {
     let table = bluestar.i18n.localization.load()
-    let language = bluestar.storage.settings_language(settings)
     let template = table.text_or(language, key, fallback)
     bluestar.i18n.localization.format(template, args)
 }
+
+/// Service outcome notice (vía AZ): services return a stable
+/// `code` plus an English `message` with dynamic detail baked
+/// in (paths, counts, OS errors) and no structured args, so
+/// the host localizes by code: static codes get a full
+/// localized sentence, detail codes get a localized frame
+/// with the English message as `{0}` detail, and unknown
+/// codes (including plain `ok` successes, whose text the
+/// call sites already localize) pass the message through
+/// unchanged. Services and the CLI are untouched, so CLI
+/// English/JSON stay stable by construction.
+priv fn service_notice(language: str, code: str, message: str) -> str {
+    match code {
+        "blu_required" => notice_in(language, "String_ServiceBluRequired", "This feature requires a BLU membership.", [])
+        "api_key_required" => notice_in(language, "String_ServiceApiKeyRequired", "An API key is required for this provider (Nexus/CurseForge). Add it in Settings.", [])
+        "missing_api_key" => notice_in(language, "String_ServiceApiKeyRequired", "An API key is required for this provider (Nexus/CurseForge). Add it in Settings.", [])
+        "invalid_api_key" => notice_in(language, "String_ServiceInvalidApiKeyFormat", "The API key was rejected: {0}", [message.clone()])
+        "rate_limited" => notice_in(language, "String_ServiceRateLimited", "The provider is rate limiting requests; try again later.", [])
+        "steam_auth_required" => notice_in(language, "String_ServiceSteamAuthRequired", "Steam sign-in is required for this content.", [])
+        "requires_owned_account" => notice_in(language, "String_ServiceRequiresOwnedAccount", "This content requires an account that owns the game.", [])
+        "offline" => notice_in(language, "String_ServiceOffline", "The service could not be reached (offline or provider down).", [])
+        "provider_unavailable" => notice_in(language, "String_ServiceProviderUnavailableFormat", "The provider is unavailable: {0}", [message.clone()])
+        "empty" => notice_in(language, "String_ServiceEmpty", "Nothing was found.", [])
+        "not_cancelable" => notice_in(language, "String_ServiceNotCancelable", "This download cannot be canceled in its current state.", [])
+        "unsupported_loader" => notice_in(language, "String_ServiceUnsupportedLoader", "This loader is not supported for this game.", [])
+        "already_active" => notice_in(language, "String_ServiceAlreadyActive", "That profile is already active.", [])
+        "already_running" => notice_in(language, "String_ServiceAlreadyRunning", "The game is already running.", [])
+        "nexus_manual_required" => notice_in(language, "String_ServiceNexusManualRequired", "Open the Nexus download link from the mod page; the nxm handler captures it.", [])
+        "disclaimer_required" => notice_in(language, "String_ServiceDisclaimerRequired", "Accept the Import DLCs disclaimer before installing.", [])
+        "not_installed" => notice_in(language, "String_ServiceNotInstalled", "The game is not installed yet; download or install it first.", [])
+        "fix_not_found" => notice_in(language, "String_ServiceFixNotFound", "That game fix was not found in the catalog.", [])
+        "cancelled" => notice_in(language, "String_ServiceCancelled", "Canceled.", [])
+        "canceled" => notice_in(language, "String_ServiceCancelled", "Canceled.", [])
+        "paused" => notice_in(language, "String_ServicePaused", "Download paused.", [])
+        "resumed" => notice_in(language, "String_ServiceResumed", "Download resumed.", [])
+        "queued" => notice_in(language, "String_ServiceQueued", "Download queued.", [])
+        "enqueued" => notice_in(language, "String_ServiceQueued", "Download queued.", [])
+        "completed" => notice_in(language, "String_ServiceCompleted", "Download completed.", [])
+        "removed" => notice_in(language, "String_ServiceRemoved", "Removed.", [])
+        "io_error" => notice_in(language, "String_ServiceIoErrorFormat", "File operation failed: {0}", [message.clone()])
+        "invalid_archive" => notice_in(language, "String_ServiceInvalidArchiveFormat", "The archive is invalid or unsafe: {0}", [message.clone()])
+        "invalid_argument" => notice_in(language, "String_ServiceInvalidArgumentFormat", "Invalid request: {0}", [message.clone()])
+        "download_failed" => notice_in(language, "String_ServiceDownloadFailedFormat", "Download failed: {0}", [message.clone()])
+        "conflict" => notice_in(language, "String_ServiceConflictFormat", "Conflict: {0}", [message.clone()])
+        "needs_confirmation" => notice_in(language, "String_ServiceNeedsConfirmationFormat", "Confirmation needed: {0}", [message.clone()])
+        "dependency_cycle" => notice_in(language, "String_ServiceDependencyCycleFormat", "Dependency cycle: {0}", [message.clone()])
+        "dependency_invalid" => notice_in(language, "String_ServiceDependencyInvalidFormat", "Invalid dependency: {0}", [message.clone()])
+        "dependency_missing" => notice_in(language, "String_ServiceDependencyMissingFormat", "Missing dependency: {0}", [message.clone()])
+        "duplicate_entry" => notice_in(language, "String_ServiceDuplicateEntryFormat", "Duplicate entry: {0}", [message.clone()])
+        "dest_exists" => notice_in(language, "String_ServiceDestExistsFormat", "Destination already exists: {0}", [message.clone()])
+        "empty_export" => notice_in(language, "String_ServiceEmptyExportFormat", "Nothing to export: {0}", [message.clone()])
+        "invalid_modpack" => notice_in(language, "String_ServiceInvalidModpackFormat", "Invalid modpack: {0}", [message.clone()])
+        "missing_instance_json" => notice_in(language, "String_ServiceMissingInstanceJsonFormat", "Instance data is missing: {0}", [message.clone()])
+        "source_changed" => notice_in(language, "String_ServiceSourceChangedFormat", "The source changed during the operation: {0}", [message.clone()])
+        "too_large" => notice_in(language, "String_ServiceTooLargeFormat", "Too large: {0}", [message.clone()])
+        "too_many_entries" => notice_in(language, "String_ServiceTooManyEntriesFormat", "Too many entries: {0}", [message.clone()])
+        "unsafe_path" => notice_in(language, "String_ServiceUnsafePathFormat", "Unsafe path refused: {0}", [message.clone()])
+        "entrypoint_missing" => notice_in(language, "String_ServiceEntrypointMissingFormat", "Loader entrypoint is missing: {0}", [message.clone()])
+        "install_blocked" => notice_in(language, "String_ServiceInstallBlockedFormat", "Install blocked: {0}", [message.clone()])
+        "digest_mismatch" => notice_in(language, "String_ServiceDigestMismatchFormat", "Digest mismatch: {0}", [message.clone()])
+        "invalid_nxm" => notice_in(language, "String_ServiceInvalidNxmFormat", "Invalid Nexus link: {0}", [message.clone()])
+        "not_ported" => notice_in(language, "String_ServiceNotPortedFormat", "Not available yet: {0}", [message.clone()])
+        "not_found" => notice_in(language, "String_ServiceNotFoundFormat", "Not found: {0}", [message.clone()])
+        "file_not_found" => notice_in(language, "String_ServiceNotFoundFormat", "Not found: {0}", [message.clone()])
+        "invalid_instance" => notice_in(language, "String_ServiceInvalidInstanceFormat", "Invalid instance: {0}", [message.clone()])
+        "invalid_source" => notice_in(language, "String_ServiceInvalidSourceFormat", "Invalid source: {0}", [message.clone()])
+        "ledger_write_failed" => notice_in(language, "String_ServiceLedgerWriteFailedFormat", "Could not save the mod ledger: {0}", [message.clone()])
+        "payload_unavailable" => notice_in(language, "String_ServicePayloadUnavailableFormat", "Payload unavailable: {0}", [message.clone()])
+        "payload_missing" => notice_in(language, "String_ServicePayloadMissingFormat", "Payload missing: {0}", [message.clone()])
+        "exe_not_found" => notice_in(language, "String_ServiceExeNotFoundFormat", "Executable not found: {0}", [message.clone()])
+        "shortcut_failed" => notice_in(language, "String_ServiceShortcutFailedFormat", "Shortcut failed: {0}", [message.clone()])
+        "partial" => notice_in(language, "String_ServicePartialFormat", "Partially completed: {0}", [message.clone()])
+        "no_app_data" => notice_in(language, "String_ServiceNoAppDataFormat", "No app data directory: {0}", [message.clone()])
+        "instance_json_missing" => notice_in(language, "String_ServiceInstanceJsonMissingFormat", "Instance data is missing: {0}", [message.clone()])
+        "instance_json_patch_failed" => notice_in(language, "String_ServiceInstanceJsonPatchFailedFormat", "Could not save instance data: {0}", [message.clone()])
+        "prereq_system_scan_unavailable" => notice_in(language, "String_ServicePrereqScanUnavailableFormat", "System prerequisites could not be verified: {0}", [message.clone()])
+        "fix_deploy_incomplete" => notice_in(language, "String_ServiceFixDeployIncompleteFormat", "Game fix deployment was incomplete: {0}", [message.clone()])
+        "dry_run" => notice_in(language, "String_ServiceDryRunFormat", "Dry run: {0}", [message.clone()])
+        "not_requested" => notice_in(language, "String_ServiceNotRequestedFormat", "Not requested: {0}", [message.clone()])
+        "installed" => notice_in(language, "String_ServiceInstalledDetailFormat", "Installed: {0}", [message.clone()])
+        "uninstalled" => notice_in(language, "String_ServiceUninstalledDetailFormat", "Uninstalled: {0}", [message.clone()])
+        "deployed" => notice_in(language, "String_ServiceDeployedDetailFormat", "Deployed: {0}", [message.clone()])
+        "updated" => notice_in(language, "String_ServiceUpdatedDetailFormat", "Updated: {0}", [message.clone()])
+        "applied_restart_required" => notice_in(language, "String_ServiceRestartRequiredFormat", "Applied; restart required: {0}", [message.clone()])
+        "setup_launched" => notice_in(language, "String_ServiceSetupLaunchedFormat", "Setup launched: {0}", [message.clone()])
+        "failed" => notice_in(language, "String_ServiceFailedDetailFormat", "Failed: {0}", [message.clone()])
+        "refused" => notice_in(language, "String_ServiceRefusedDetailFormat", "Refused: {0}", [message.clone()])
+        _ => message.clone()
+    }
+}
+
 
 priv fn parse_count_text(text: str) -> u64 {
     let value: u64 = 0
@@ -499,7 +634,7 @@ priv fn open_protocol_app(
     }
     if !present {
         state.explore_state.notice =
-            "App ${host.open_app_id} is not in the local catalog yet, so its detail cannot open from the link."
+            notice_in(state.language, "String_HostProtocolAppNotInCatalogFormat", "App {0} is not in the local catalog yet, so its detail cannot open from the link.", ["${host.open_app_id}"])
         state.notice = state.explore_state.notice.clone()
         return
     }
@@ -744,6 +879,18 @@ pub struct ExecutorBox {
     /// se instalan en la tarea ejecutora y avisan por
     /// `screen_notices`.
     pub protocol_queue: Vec<(bool, u64)> = []
+    /// Steam auth task (vía AY): actions queued by the Elm loop
+    /// (`steam_login_qr`/`steam_logout`/`steam_auth_status`),
+    /// executed on their own forked task so a QR login polling
+    /// for minutes never stalls downloads or launches on the
+    /// executor. `steam_auth_cancel` is the Cancel button /
+    /// shutdown flag the QR drain polls.
+    pub steam_auth_queue: Vec<str> = []
+    pub steam_auth_cancel: bool = false
+    /// Cancel pressed before the auth task picked the login up:
+    /// the pump must not reset it away when the login starts.
+    pub steam_auth_cancel_next: bool = false
+    pub steam_auth_running: bool = false
 }
 
 /// One finished session awaiting its community-telemetry
@@ -961,6 +1108,14 @@ pub struct HostResult {
     pub online_fix_label: str = ""
     pub online_fix_detail: str = ""
     pub fixes_code: str = ""
+    /// Steam auth outcomes (vía AY): challenge intermediate
+    /// (`steam_qr_challenge`, ascii+url display only) and settled
+    /// login/logout/status with the account + session presence.
+    pub steam_qr_ascii: str = ""
+    pub steam_qr_url: str = ""
+    pub steam_account: str = ""
+    pub steam_session_saved: bool = false
+    pub steam_session_known: bool = false
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -1004,7 +1159,7 @@ pub fn queue_new_launches(
             continue
         }
         if box_id == 0 {
-            state.notice = "Launch executor unavailable: shared mailbox could not be created."
+            state.notice = notice_in(state.language, "String_HostLaunchExecutorUnavailable", "Launch executor unavailable: shared mailbox could not be created.", [])
             continue
         }
         let launch_card = card ?? bluestar.gui.library.fixture_cards()[0].clone()
@@ -1031,7 +1186,7 @@ pub fn queue_new_launches(
         if state.detail.present && state.detail.record.id == intent.instance_id {
             state.detail.record.status_code = 5
         }
-        state.notice = "Launching ${intent.instance_name}..."
+        state.notice = notice_in(state.language, "String_HostLaunchingFormat", "Launching {0}...", [intent.instance_name.clone()])
     }
     total
 }
@@ -1117,6 +1272,10 @@ priv fn executor_should_stop(box_id: u64) -> bool {
 priv fn executor_request_stop(box_id: u64) {
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         box.stop = true
+        // A pending QR login must not keep the process alive
+        // polling a challenge after the window closed (vía AY).
+        box.steam_auth_cancel = true
+        box.steam_auth_cancel_next = true
         true
     })
 }
@@ -1180,12 +1339,12 @@ pub fn apply_outcomes(
         } else if outcome.notice is .Some(text) {
             text.clone()
         } else if outcome.killed {
-            "${outcome.instance_name} stopped (${outcome.playtime_ms / 1000}s played)."
+            notice_in(state.language, "String_HostLaunchStoppedFormat", "{0} stopped ({1}s played).", [outcome.instance_name.clone(), "${outcome.playtime_ms / 1000}"])
         } else {
-            "${outcome.instance_name} exited (${outcome.playtime_ms / 1000}s played)."
+            notice_in(state.language, "String_HostLaunchExitedFormat", "{0} exited ({1}s played).", [outcome.instance_name.clone(), "${outcome.playtime_ms / 1000}"])
         }
         if outcome.error is .None && outcome.playtime_ms > 0 && !outcome.persisted {
-            state.notice = "${state.notice} Playtime could not be persisted: ${outcome.persist_note}."
+            state.notice = "${state.notice} ${notice_in(state.language, "String_HostPlaytimePersistFailedFormat", "Playtime could not be persisted: {0}.", [outcome.persist_note.clone()])}"
         }
         if state.detail.present && state.detail.record.id == outcome.instance_id {
             // Keep Detail's notice in step so the next sync_detail
@@ -1338,7 +1497,7 @@ priv fn execute_install_job(
         .Ok(value) => value
         .Err(error) => {
             result.notice =
-                "Install refused for ${job.record.name}: ${error.code}: ${error.message}"
+                host_notice(job.settings, "String_HostInstallRefusedFormat", "Install refused for {0}: {1}", [job.record.name.clone(), service_notice(bluestar.storage.settings_language(job.settings), error.code, error.message)])
             return (result, .None)
         }
     }
@@ -1349,7 +1508,7 @@ priv fn execute_install_job(
         .Ok(record) => record
         .Err(error) => {
             result.notice =
-                "Install could not be prepared for ${job.record.name}: ${error.code}: ${error.message}"
+                host_notice(job.settings, "String_HostInstallPrepareFailedFormat", "Install could not be prepared for {0}: {1}", [job.record.name.clone(), service_notice(bluestar.storage.settings_language(job.settings), error.code, error.message)])
             return (result, .None)
         }
     }
@@ -1362,7 +1521,7 @@ priv fn execute_install_job(
             .Ok(_) => {}
             .Err(error) => {
                 disclaimer_note =
-                    " Disclaimer acceptance could not be saved: ${error.message}"
+                    " ${host_notice(job.settings, "String_HostDisclaimerSaveFailedFormat", "Disclaimer acceptance could not be saved: {0}", [error.message.clone()])}"
             }
         }
     }
@@ -1375,23 +1534,23 @@ priv fn execute_install_job(
         download_box, request)
     if !outcome.ok {
         result.notice =
-            "Install for ${job.record.name} was not queued: ${outcome.message}${disclaimer_note}"
+            host_notice(job.settings, "String_HostInstallNotQueuedFormat", "Install for {0} was not queued: {1}{2}", [job.record.name.clone(), service_notice(bluestar.storage.settings_language(job.settings), outcome.code, outcome.message), disclaimer_note.clone()])
         return (result, .None)
     }
     let warnings: Vec<str> = []
     for warning in prepared.warnings {
-        warnings.push(warning.code.clone())
+        warnings.push(service_notice(bluestar.storage.settings_language(job.settings), warning.code, warning.message))
     }
     let ffi_note = if prepared.download.requires_ffi && !pump_host.use_ffi {
-        " This plan pins a manifest; the sidecar acquires it through the manifest providers before downloading."
+        " ${host_notice(job.settings, "String_HostInstallManifestPinNote", "This plan pins a manifest; the sidecar acquires it through the manifest providers before downloading.", [])}"
     } else {
         ""
     }
     result.ok = true
     result.notice =
-        "Install queued for ${job.record.name} (${prepared.download.depots.len()} depot(s)).${ffi_note}${disclaimer_note}"
+        host_notice(job.settings, "String_HostInstallQueuedFormat", "Install queued for {0} ({1} depot(s)).{2}{3}", [job.record.name.clone(), "${prepared.download.depots.len()}", ffi_note.clone(), disclaimer_note.clone()])
     if warnings.len() > 0 {
-        result.notice = "${result.notice} Warnings: ${std.text.join(warnings, ", ")}."
+        result.notice = "${result.notice} ${host_notice(job.settings, "String_HostInstallWarningsFormat", "Warnings: {0}.", [std.text.join(warnings, ", ")])}"
     }
     (result, .Some(PendingPost { prepared: prepared }))
 }
@@ -1530,7 +1689,7 @@ pub fn download_post_pump(box_id: u64) -> u64
     }
 {
     if box_id == 0 { return 0 }
-    let taken = match std.hot.try_with_box_mut<ExecutorBox, (Vec<PendingPost>, u64, str, str, Vec<(str, str)>, str, Option<str>, str, Option<str>, str, bool)>(box_id, { mut box =>
+    let taken = match std.hot.try_with_box_mut<ExecutorBox, (Vec<PendingPost>, u64, str, str, Vec<(str, str)>, str, Option<str>, str, Option<str>, str, bool, str)>(box_id, { mut box =>
         (
             std.mem.take(mut box.pending_post), box.download_box,
             box.app_data.clone(), box.separator.clone(),
@@ -1538,6 +1697,7 @@ pub fn download_post_pump(box_id: u64) -> u64
             box.launcher_path.clone(), box.self_path.clone(),
             box.bundled_depotbox_key.clone(),
             box.depotbox_base_url.clone(), box.spanish,
+            bluestar.storage.settings_language(box.current_settings),
         )
     }) {
         .Some(values) => values
@@ -1545,7 +1705,7 @@ pub fn download_post_pump(box_id: u64) -> u64
     }
     let (pending, download_box, app_data, separator, env_snapshot,
         steam_root, launcher_path, self_path, bundled_depotbox_key,
-        depotbox_base_url, spanish) = taken
+        depotbox_base_url, spanish, language) = taken
     if pending.len() == 0 { return 0 }
     let snapshot = bluestar.services.download_pump.pump_snapshot(download_box)
     let kept: Vec<PendingPost> = []
@@ -1562,7 +1722,7 @@ pub fn download_post_pump(box_id: u64) -> u64
         }
         if job is .None {
             notices.push(
-                "Install post-steps for ${item.prepared.record.name} were not run: the download job is no longer in the queue.")
+                notice_in(language, "String_HostPostStepsJobGoneFormat", "Install post-steps for {0} were not run: the download job is no longer in the queue.", [item.prepared.record.name.clone()]))
             done += 1
             continue
         }
@@ -1674,11 +1834,10 @@ pub fn download_post_pump(box_id: u64) -> u64
             for effect in outcome.host_effects {
                 host_messages.push(effect.message.clone())
             }
-            let notice = bluestar.services.install_plan_apply
-                .outcome_summary(outcome)
+            let notice = post_steps_notice(language, outcome)
             results.push(PostResult {
                 record: outcome.record.clone(),
-                notice: "${item.prepared.record.name} ready. ${notice}",
+                notice: notice_in(language, "String_HostPostStepsReadyFormat", "{0} ready. {1}", [item.prepared.record.name.clone(), notice.clone()]),
                 host_messages: host_messages,
             })
             done += 1
@@ -1686,7 +1845,7 @@ pub fn download_post_pump(box_id: u64) -> u64
             && found.finished_seq != item.handled_finished_seq {
             item.handled_finished_seq = found.finished_seq
             notices.push(
-                "Install download ${found.status.name()} for ${item.prepared.record.name}: ${found.error.clone() ?? found.status_message}. Post-steps were not run; retry from Downloads to finish the install.")
+                notice_in(language, "String_HostPostStepsDownloadFailedFormat", "Install download {0} for {1}: {2}. Post-steps were not run; retry from Downloads to finish the install.", [found.status.name(), item.prepared.record.name.clone(), found.error.clone() ?? found.status_message]))
             kept.push(move item)
             done += 1
         } else {
@@ -1836,6 +1995,7 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
         .None => return
     }
     let jobs: Vec<HostJob> = []
+    let auth_actions: Vec<str> = []
     let i = counts.0
     while i < state.host_effects.len() {
         let effect = state.host_effects[i].clone()
@@ -1847,6 +2007,14 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
         }
         if state.detail.present && state.detail.record.id == effect.target {
             record = state.detail.record.clone()
+        }
+        if effect.kind == "steam_login_qr"
+            || effect.kind == "steam_logout"
+            || effect.kind == "steam_auth_status"
+            || effect.kind == "steam_login_cancel" {
+            auth_actions.push(effect.kind.clone())
+            i += 1
+            continue
         }
         jobs.push(HostJob { effect: effect, record: record })
         if state.host_effects[i].kind == "blu_activation"
@@ -1870,6 +2038,19 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
         k += 1
     }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        for action in auth_actions {
+            if action == "steam_login_cancel" {
+                if box.steam_auth_running {
+                    box.steam_auth_cancel = true
+                } else {
+                    // Login still queued: cancel it as it starts
+                    // instead of losing the press in the reset.
+                    box.steam_auth_cancel_next = true
+                }
+            } else {
+                box.steam_auth_queue.push(action.clone())
+            }
+        }
         for job in jobs { box.host_queue.push(job.clone()) }
     for mutation in mutations { box.mutation_queue.push(mutation.clone()) }
         box.host_drained = state.host_effects.len()
@@ -2235,6 +2416,322 @@ priv fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
     false
 }
 
+/// Same username gate as the CLI `steam` surface: the account
+/// the engine reports is persisted only if it is a plausible
+/// Steam username (1..64 bytes, no leading dash, no controls).
+priv fn valid_steam_account_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 || name.starts_with("-") {
+        return false
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if byte <= 32 || byte == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Freshest settings snapshot from the box: a QR login runs for
+/// minutes, so persisting the snapshot taken when it started
+/// would roll back any setting changed meanwhile.
+priv fn auth_fresh_settings(
+    box_id: u64,
+    fallback: bluestar.storage.SettingsRecord,
+) -> bluestar.storage.SettingsRecord {
+    match std.hot.try_with_box_mut<ExecutorBox, bluestar.storage.SettingsRecord>(
+        box_id, { mut box => box.current_settings.clone() }) {
+        .Some(settings) => settings
+        .None => fallback
+    }
+}
+
+/// Steam auth task pump (vía AY): runs ONE queued auth action
+/// (`steam_login_qr` / `steam_logout` / `steam_auth_status`)
+/// against the depot engine sidecar and folds the outcome back
+/// through `host_results`, exactly like the CLI `steam` surface
+/// (vía AS/AV): the account persists only after the engine
+/// confirms a login with a saved token, logout clears local
+/// config and declares partial states, status is local presence
+/// only. Runs on its own forked task (see `run`): a QR login
+/// polls for minutes and must not stall the executor loop.
+/// The challenge URL/ascii travel only in the intermediate
+/// `steam_qr_challenge` result for display, never to disk/logs.
+pub fn auth_pump(
+    box_id: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if box_id == 0 {
+        return 0
+    }
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (str, bluestar.services.download_pump.PumpHost, str, str, bluestar.storage.SettingsRecord, bool)>(box_id, { mut box =>
+        if box.steam_auth_queue.len() == 0 || box.steam_auth_running {
+            ("", box.pump_host.clone(), "", "/", box.current_settings.clone(), box.use_fixtures)
+        } else {
+            let action = box.steam_auth_queue[0].clone()
+            let rest: Vec<str> = []
+            for i in 1..box.steam_auth_queue.len() {
+                rest.push(box.steam_auth_queue[i].clone())
+            }
+            box.steam_auth_queue = rest
+            box.steam_auth_running = true
+            box.steam_auth_cancel = box.steam_auth_cancel_next
+                && action == "steam_login_qr"
+            box.steam_auth_cancel_next = false
+            (action, box.pump_host.clone(), box.app_data.clone(),
+                box.separator.clone(), box.current_settings.clone(),
+                box.use_fixtures)
+        }
+    }) {
+        .Some(values) => values
+        .None => return 0
+    }
+    let (action, pump_host, app_data, separator, settings, fixtures) = job
+    if action.len() == 0 {
+        return 0
+    }
+    let spanish = box_spanish(settings)
+    let result = HostResult { kind: action.clone() }
+    let program = match pump_host.engine_program {
+        .Some(path) => if path.trim().len() > 0 {
+            path.trim().clone()
+        } else {
+            ""
+        }
+        .None => ""
+    }
+    if fixtures {
+        result.notice = if spanish {
+            "Modo fixture: el inicio de sesión de Steam no se ejecuta."
+        } else {
+            "Fixture mode: Steam sign-in is not executed."
+        }
+    } else if program.len() == 0 {
+        result.notice = host_notice(settings,
+            "String_SteamAuthEngineUnavailable",
+            "No depot engine program is configured (BLUESTAR_DEPOT_ENGINE or the DepotDownloaderMod sidecar beside the executable), so Steam sign-in cannot run.",
+            [])
+    } else if action == "steam_login_qr" {
+        let engine = bluestar.downloads.depot_sidecar
+            .run_engine_auth_qr_cancellable(
+                program, true, pump_host.extra_env, pump_host.timeout_ms,
+                { url, ascii =>
+                    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id, { mut box =>
+                            box.host_results.push(HostResult {
+                                kind: "steam_qr_challenge",
+                                steam_qr_ascii: ascii.clone(),
+                                steam_qr_url: url.clone(),
+                            })
+                            true
+                        })
+                },
+                { =>
+                    match std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id, { mut box => box.steam_auth_cancel }) {
+                        .Some(flag) => flag
+                        .None => true
+                    }
+                },
+            )
+        let cancelled = match std.hot.try_with_box_mut<ExecutorBox, bool>(
+            box_id, { mut box => box.steam_auth_cancel }) {
+            .Some(flag) => flag
+            .None => false
+        }
+        let account = engine.account ?? ""
+        if cancelled {
+            result.notice = host_notice(settings,
+                "String_SteamLoginCancelled",
+                "Steam QR sign-in cancelled; nothing was saved.", [])
+        } else if engine.spawn_error is .Some(message) {
+            result.notice = host_notice(settings,
+                "String_SteamLoginFailedFormat",
+                "Steam QR sign-in failed: {0}", [message.clone()])
+        } else if engine.exit_code == .Some(0) && engine.event == "login"
+            && valid_steam_account_name(account) && engine.token_saved {
+            let updated = auth_fresh_settings(box_id, settings).clone()
+            updated.steam_account = .Some(account.clone())
+            updated.steam_remember_password = true
+            let persisted = app_data.len() > 0 && match (try bluestar.storage
+                .persist_settings(
+                    "${app_data}${separator}settings.json", updated, .None)) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            result.ok = persisted
+            result.steam_account = account.clone()
+            result.steam_session_saved = true
+            result.steam_session_known = true
+            if persisted {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id, { mut box =>
+                        box.current_settings = updated.clone()
+                        box.pump_host.steam_account = .Some(account.clone())
+                        box.pump_host.steam_remember = true
+                        true
+                    })
+                let _ = bluestar.services.download_pump
+                    .pump_set_steam_account(
+                        match std.hot.try_with_box_mut<ExecutorBox, u64>(
+                            box_id, { mut box => box.download_box }) {
+                            .Some(id) => id
+                            .None => 0
+                        },
+                        .Some(account.clone()), true)
+                result.notice = host_notice(settings,
+                    "String_SteamLoginSuccessFormat",
+                    "Steam account '{0}' signed in by QR; depot and Workshop downloads will use it.",
+                    [account.clone()])
+            } else {
+                result.notice = host_notice(settings,
+                    "String_SteamLoginFailedFormat",
+                    "Steam QR sign-in failed: {0}",
+                    [if spanish {
+                        "el motor confirmó la cuenta y guardó su token, pero la cuenta no se pudo guardar en los ajustes locales"
+                    } else {
+                        "the engine confirmed the account and saved its token, but the account could not be persisted locally"
+                    }])
+            }
+        } else {
+            let reason = if engine.exit_code == .Some(5) {
+                if spanish {
+                    "desafío vencido, denegado en la app o límite de intentos (exit 5)"
+                } else {
+                    "challenge expired, denied in the app, or rate limit (exit 5)"
+                }
+            } else if engine.exit_code == .Some(4) {
+                if spanish {
+                    "esta build del motor no puede login QR (exit 4, sin CM)"
+                } else {
+                    "this engine build cannot run QR login (exit 4, without CM)"
+                }
+            } else if engine.exit_code == .Some(2) {
+                if spanish {
+                    "el motor rechazó '-login-only -qr' (exit 2; motor viejo, actualizalo)"
+                } else {
+                    "the engine rejected '-login-only -qr' (exit 2; old engine, update it)"
+                }
+            } else if engine.exit_code == .Some(0) && !engine.token_saved {
+                if spanish {
+                    "el motor autenticó pero no guardó el token de refresco"
+                } else {
+                    "the engine authenticated but did not save its refresh token"
+                }
+            } else if spanish {
+                "el motor no confirmó el inicio de sesión"
+            } else {
+                "the engine did not confirm the sign-in"
+            }
+            result.notice = host_notice(settings,
+                "String_SteamLoginFailedFormat",
+                "Steam QR sign-in failed: {0}", [reason])
+        }
+    } else if action == "steam_logout" {
+        let previous = bluestar.storage.settings_steam_account(settings)
+        if previous is .None {
+            result.ok = true
+            result.steam_session_known = true
+            result.notice = if spanish {
+                "No había cuenta de Steam configurada; las descargas siguen anónimas."
+            } else {
+                "No Steam account was configured; downloads stay anonymous."
+            }
+        } else {
+            let account = previous ?? ""
+            let engine = bluestar.downloads.depot_sidecar.run_engine_auth(
+                program, "logout", .Some(account.clone()), false,
+                pump_host.extra_env, pump_host.timeout_ms)
+            let engine_confirmed = engine.exit_code == .Some(0)
+                && engine.event == "logout" && engine.spawn_error is .None
+            let updated = auth_fresh_settings(box_id, settings).clone()
+            updated.steam_account = .None
+            updated.steam_remember_password = false
+            let persisted = app_data.len() > 0 && match (try bluestar.storage
+                .persist_settings(
+                    "${app_data}${separator}settings.json", updated, .None)) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            if persisted {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id, { mut box =>
+                        box.current_settings = updated.clone()
+                        box.pump_host.steam_account = .None
+                        box.pump_host.steam_remember = false
+                        true
+                    })
+                let _ = bluestar.services.download_pump
+                    .pump_set_steam_account(
+                        match std.hot.try_with_box_mut<ExecutorBox, u64>(
+                            box_id, { mut box => box.download_box }) {
+                            .Some(id) => id
+                            .None => 0
+                        },
+                        .None, false)
+            } else {
+                // Local config still names the account: say so
+                // through the fold instead of clearing the UI.
+                result.steam_account = account.clone()
+            }
+            result.ok = engine_confirmed && persisted
+            result.steam_session_known = true
+            result.steam_session_saved = !engine_confirmed
+            result.notice = if engine_confirmed && persisted {
+                host_notice(settings, "String_SteamLogoutSuccessFormat",
+                    "Steam account '{0}' signed out; its saved session was deleted.",
+                    [account.clone()])
+            } else {
+                host_notice(settings, "String_SteamLogoutFailedFormat",
+                    "Steam sign-out failed: {0}",
+                    [if !persisted {
+                        if spanish {
+                            "la cuenta local no se pudo borrar de los ajustes"
+                        } else {
+                            "the local account could not be cleared from settings"
+                        }
+                    } else if spanish {
+                        "la cuenta local se borró, pero el motor no confirmó el borrado de la sesión guardada"
+                    } else {
+                        "the local account was cleared, but the engine did not confirm deleting the saved session"
+                    }])
+            }
+        }
+    } else {
+        // steam_auth_status: local presence only, no network.
+        let account = bluestar.storage.settings_steam_account(settings)
+        let engine = bluestar.downloads.depot_sidecar.run_engine_auth(
+            program, "status", account, false,
+            pump_host.extra_env, pump_host.timeout_ms)
+        if engine.exit_code == .Some(0) && engine.event == "auth_status"
+            && engine.spawn_error is .None {
+            result.ok = true
+            result.steam_session_known = true
+            result.steam_account = account ?? ""
+            for row in engine.accounts {
+                if result.steam_account.len() > 0
+                    && std.text.ascii_lower_str(row.account)
+                        == std.text.ascii_lower_str(result.steam_account) {
+                    result.steam_session_saved = row.has_refresh_token
+                }
+            }
+        } else {
+            result.notice = if spanish {
+                "Estado de sesión de Steam no disponible: el motor no respondió '-auth-status' (motor viejo o error de configuración)."
+            } else {
+                "Steam session status unavailable: the engine did not answer '-auth-status' (old engine or configuration error)."
+            }
+        }
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.steam_auth_running = false
+        box.steam_auth_cancel = false
+        box.steam_auth_cancel_next = false
+        box.host_results.push(result.clone())
+        true
+    })
+    1
+}
+
 /// Executor-side host jobs (vía O): delete/uninstall/cache/wipe,
 /// mod/modpack removal through their services, install
 /// preparation, BLU format gate, native picker, and Detail
@@ -2309,6 +2806,13 @@ pub fn host_pump(box_id: u64) -> u64
             })
         }
     }
+    let host_language = match std.hot.try_with_box_mut<ExecutorBox, str>(
+        box_id, { mut box =>
+            bluestar.storage.settings_language(box.current_settings)
+        }) {
+        .Some(value) => value
+        .None => "en"
+    }
     if catalog_sync && app_data.len() > 0 {
         let outcome = bluestar.services.fresh_install.check_and_update_catalog(
             app_data, separator, catalog_manifest_url, false, blu_now)
@@ -2316,7 +2820,7 @@ pub fn host_pump(box_id: u64) -> u64
             results.push(HostResult {
                 kind: "catalog_sync", target: "",
                 ok: true,
-                notice: outcome.message.clone(),
+                notice: service_notice(host_language, outcome.code, outcome.message),
                 picked_path: "", deleted: false,
                 has_catalog_rows: true,
                 catalog_rows: load_explore_apps(app_data, separator),
@@ -2325,7 +2829,7 @@ pub fn host_pump(box_id: u64) -> u64
             results.push(HostResult {
                 kind: "catalog_sync", target: "",
                 ok: false,
-                notice: outcome.message.clone(),
+                notice: service_notice(host_language, outcome.code, outcome.message),
                 picked_path: "", deleted: false,
             })
         }
@@ -2427,7 +2931,7 @@ pub fn host_pump(box_id: u64) -> u64
             results.push(HostResult {
                 kind: "detail_mutation", target: record.id.clone(),
                 ok: false,
-                notice: "Detail changes could not be persisted for ${record.name}.",
+                notice: host_notice(an3.2, "String_HostDetailPersistFailedFormat", "Detail changes could not be persisted for {0}.", [record.name.clone()]),
                 picked_path: "", deleted: false,
             })
         }
@@ -2447,9 +2951,9 @@ pub fn host_pump(box_id: u64) -> u64
         match effect.kind {
             "delete_instance" => {
                 if running.contains(effect.target) {
-                    result.notice = "Close the game before deleting it."
+                    result.notice = host_notice(an3.2, "String_HostDeleteCloseGameFirst", "Close the game before deleting it.", [])
                 } else if app_data.len() == 0 || !safe_instance_id(effect.target) {
-                    result.notice = "Delete refused: unsafe instance id or no app data."
+                    result.notice = host_notice(an3.2, "String_HostDeleteRefusedUnsafe", "Delete refused: unsafe instance id or no app data.", [])
                 } else {
                     let dir = "${app_data}${separator}instances${separator}${effect.target}"
                     let removed = match (try std.sys.Fs.remove_tree(dir)) {
@@ -2460,21 +2964,21 @@ pub fn host_pump(box_id: u64) -> u64
                         if safe_delete_path(record.install_path, app_data) {
                             let _ = try std.sys.Fs.remove_tree(record.install_path)
                         } else {
-                            result.notice = "Instance removed; install path was not deleted (unsafe path)."
+                            result.notice = host_notice(an3.2, "String_HostInstanceRemovedPathKept", "Instance removed; install path was not deleted (unsafe path).", [])
                         }
                     }
                     result.ok = removed
                     result.deleted = removed
                     if result.notice.len() == 0 {
                         result.notice = if removed {
-                            "${record.name} deleted."
-                        } else { "Could not delete ${record.name}." }
+                            host_notice(an3.2, "String_HostInstanceDeletedFormat", "{0} deleted.", [record.name.clone()])
+                        } else { host_notice(an3.2, "String_HostInstanceDeleteFailedFormat", "Could not delete {0}.", [record.name.clone()]) }
                     }
                 }
             }
             "uninstall_files" => {
                 if running.contains(effect.target) {
-                    result.notice = "Close the game before uninstalling its files."
+                    result.notice = host_notice(an3.2, "String_HostUninstallCloseGameFirst", "Close the game before uninstalling its files.", [])
                 } else if safe_delete_path(record.install_path, app_data) {
                     let removed = match (try std.sys.Fs.remove_tree(record.install_path)) {
                         .Ok(_) => true
@@ -2484,10 +2988,10 @@ pub fn host_pump(box_id: u64) -> u64
                         app_data, separator, record, [("status", "0")])
                     result.ok = removed && persisted
                     result.notice = if result.ok {
-                        "Files uninstalled for ${record.name}."
-                    } else { "Uninstall incomplete for ${record.name}." }
+                        host_notice(an3.2, "String_HostFilesUninstalledFormat", "Files uninstalled for {0}.", [record.name.clone()])
+                    } else { host_notice(an3.2, "String_HostUninstallIncompleteFormat", "Uninstall incomplete for {0}.", [record.name.clone()]) }
                 } else {
-                    result.notice = "Uninstall refused: unsafe install path."
+                    result.notice = host_notice(an3.2, "String_HostUninstallRefusedUnsafe", "Uninstall refused: unsafe install path.", [])
                 }
             }
             "clear_cache" => {
@@ -2506,9 +3010,9 @@ pub fn host_pump(box_id: u64) -> u64
                         }
                     }
                     result.ok = true
-                    result.notice = "Cache cleared."
+                    result.notice = host_notice(an3.2, "String_HostCacheCleared", "Cache cleared.", [])
                 } else {
-                    result.notice = "Cache clear unavailable: no app data."
+                    result.notice = host_notice(an3.2, "String_HostCacheClearUnavailable", "Cache clear unavailable: no app data.", [])
                 }
             }
             "wipe_data" => {
@@ -2519,9 +3023,9 @@ pub fn host_pump(box_id: u64) -> u64
                         let _ = try std.sys.Fs.remove(path)
                     }
                     result.ok = true
-                    result.notice = "BlueStar data wiped (instances and games kept)."
+                    result.notice = host_notice(an3.2, "String_HostDataWiped", "BlueStar data wiped (instances and games kept).", [])
                 } else {
-                    result.notice = "Wipe unavailable: no app data."
+                    result.notice = host_notice(an3.2, "String_HostWipeUnavailable", "Wipe unavailable: no app data.", [])
                 }
             }
             "delete_mod" => {
@@ -2536,10 +3040,10 @@ pub fn host_pump(box_id: u64) -> u64
                 match (try bluestar.services.mods.uninstall(context, effect.target)) {
                     .Ok(_) => {
                         result.ok = true
-                        result.notice = "Mod removed."
+                        result.notice = host_notice(an3.2, "String_HostModRemoved", "Mod removed.", [])
                     }
                     .Err(error) => {
-                        result.notice = "Mod could not be removed: ${error.message}"
+                        result.notice = host_notice(an3.2, "String_HostModRemoveFailedFormat", "Mod could not be removed: {0}", [service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
                     }
                 }
             }
@@ -2549,10 +3053,10 @@ pub fn host_pump(box_id: u64) -> u64
                     membership, separator, root, effect.target)) {
                     .Ok(_) => {
                         result.ok = true
-                        result.notice = "Modpack deleted."
+                        result.notice = host_notice(an3.2, "String_HostModpackDeletedGeneric", "Modpack deleted.", [])
                     }
                     .Err(error) => {
-                        result.notice = "Modpack could not be deleted: ${error.message}"
+                        result.notice = host_notice(an3.2, "String_HostModpackDeleteFailedFormat", "Modpack could not be deleted: {0}", [service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
                     }
                 }
             }
@@ -2571,7 +3075,7 @@ pub fn host_pump(box_id: u64) -> u64
                 }
                 if record.install_path.trim().len() == 0 {
                     result.notice =
-                        "Download refused for ${record.name}: no install path; use Install to choose one."
+                        host_notice(an3.2, "String_HostDownloadRefusedNoPathFormat", "Download refused for {0}: no install path; use Install to choose one.", [record.name.clone()])
                 } else {
                     let request = job_request_for_start(
                         record, depot_ids,
@@ -2580,9 +3084,9 @@ pub fn host_pump(box_id: u64) -> u64
                         .pump_enqueue(download_box, request)
                     result.ok = outcome.ok
                     result.notice = if outcome.ok {
-                        "Download queued for ${record.name}."
+                        host_notice(an3.2, "String_HostDownloadQueuedFormat", "Download queued for {0}.", [record.name.clone()])
                     } else {
-                        "Download for ${record.name} was not queued: ${outcome.message}"
+                        host_notice(an3.2, "String_HostDownloadNotQueuedFormat", "Download for {0} was not queued: {1}", [record.name.clone(), service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)])
                     }
                 }
             }
@@ -2590,7 +3094,7 @@ pub fn host_pump(box_id: u64) -> u64
                 // Canal viejo: el install confirmado viaja como
                 // InstallPlan (install_queue), no como efecto.
                 result.notice =
-                    "Install for ${record.name} must go through the install plan; nothing was queued."
+                    host_notice(an3.2, "String_HostInstallMustUsePlanFormat", "Install for {0} must go through the install plan; nothing was queued.", [record.name.clone()])
             }
             "blu_activation" => {
                 // Real activation service (vía S). The code comes
@@ -2776,7 +3280,7 @@ pub fn host_pump(box_id: u64) -> u64
                     record.install_path.clone()
                 }
                 if path.trim().len() == 0 || !is_dir_path(path) {
-                    result.notice = "Install folder not found for ${record.name}."
+                    result.notice = host_notice(an3.2, "String_HostInstallFolderNotFoundFormat", "Install folder not found for {0}.", [record.name.clone()])
                 } else {
                     let opened = match bluestar.platform.current_os() {
                         .Windows => run_opener("explorer.exe", [path.clone()])
@@ -2785,9 +3289,9 @@ pub fn host_pump(box_id: u64) -> u64
                     }
                     result.ok = opened
                     result.notice = if opened {
-                        "Opened install folder for ${record.name}."
+                        host_notice(an3.2, "String_HostInstallFolderOpenedFormat", "Opened install folder for {0}.", [record.name.clone()])
                     } else {
-                        "Could not open the install folder for ${record.name}."
+                        host_notice(an3.2, "String_HostInstallFolderOpenFailedFormat", "Could not open the install folder for {0}.", [record.name.clone()])
                     }
                 }
             }
@@ -2812,13 +3316,13 @@ pub fn host_pump(box_id: u64) -> u64
                     .Some(path) => {
                         result.ok = true
                         result.notice =
-                            "Diagnostic report generated: ${path}"
+                            host_notice(an3.2, "String_HostDiagnosticGeneratedFormat", "Diagnostic report generated: {0}", [path.clone()])
                     }
                     .None => {
                         result.notice = if an3.2.enable_debug_system {
-                            "Could not generate the diagnostic report."
+                            host_notice(an3.2, "String_HostDiagnosticFailed", "Could not generate the diagnostic report.", [])
                         } else {
-                            "Enable the debug system first (Settings → Advanced)."
+                            host_notice(an3.2, "String_HostEnableDebugFirst", "Enable the debug system first (Settings → Advanced).", [])
                         }
                     }
                 }
@@ -2826,7 +3330,7 @@ pub fn host_pump(box_id: u64) -> u64
             "debug_log_folder" => {
                 if !an3.2.enable_debug_system {
                     result.notice =
-                        "Enable the debug system first (Settings → Advanced)."
+                        host_notice(an3.2, "String_HostEnableDebugFirst", "Enable the debug system first (Settings → Advanced).", [])
                 } else {
                     let dir = bluestar.services.debug_system
                         .log_dir(app_data, separator)
@@ -2838,9 +3342,9 @@ pub fn host_pump(box_id: u64) -> u64
                     }
                     result.ok = opened
                     result.notice = if opened {
-                        "Opened logs folder: ${dir}"
+                        host_notice(an3.2, "String_HostLogsFolderOpenedFormat", "Opened logs folder: {0}", [dir.clone()])
                     } else {
-                        "Logs folder: ${dir}"
+                        host_notice(an3.2, "String_HostLogsFolderFormat", "Logs folder: {0}", [dir.clone()])
                     }
                 }
             }
@@ -2850,9 +3354,9 @@ pub fn host_pump(box_id: u64) -> u64
                 // tool on stdin and is never echoed in the notice.
                 result.ok = copy_to_clipboard(effect.value)
                 result.notice = if result.ok {
-                    "Logs copied to the clipboard."
+                    host_notice(an3.2, "String_HostLogsCopied", "Logs copied to the clipboard.", [])
                 } else {
-                    "No clipboard tool found (wl-copy/xclip/xsel/clip.exe)."
+                    host_notice(an3.2, "String_HostClipboardToolMissing", "No clipboard tool found (wl-copy/xclip/xsel/clip.exe).", [])
                 }
             }
             "shutdown_pc" => {
@@ -2860,7 +3364,7 @@ pub fn host_pump(box_id: u64) -> u64
                 // BlueStar never shuts the PC down from here without
                 // an explicit product decision; say so honestly.
                 result.notice =
-                    "Shutdown is not executed by BlueStar; use the system power menu."
+                    host_notice(an3.2, "String_HostShutdownNotExecuted", "Shutdown is not executed by BlueStar; use the system power menu.", [])
             }
             "import_dlcs" => {
                 let selected = selected_dlc_ids(effect.selected)
@@ -2891,7 +3395,7 @@ pub fn host_pump(box_id: u64) -> u64
                 if !ini_route && request.payload64 is .None
                     && request.payload32 is .None {
                     result.notice =
-                        "No Smoke/Cream payload DLL is available for ${record.name} (looked under app-data tools/dlc and the SmokeAPI cache); nothing was installed."
+                        host_notice(an3.2, "String_HostDlcPayloadMissingFormat", "No Smoke/Cream payload DLL is available for {0} (looked under app-data tools/dlc and the SmokeAPI cache); nothing was installed.", [record.name.clone()])
                 } else {
                     match (try bluestar.services.emulator_dlc.install_dlc(
                         separator, record.install_path, request, false)) {
@@ -2915,14 +3419,14 @@ pub fn host_pump(box_id: u64) -> u64
                             result.ok = saved
                             result.updated_record = .Some(updated)
                             result.notice = if saved {
-                                "DLCs imported for ${record.name}."
+                                host_notice(an3.2, "String_HostDlcsImportedFormat", "DLCs imported for {0}.", [record.name.clone()])
                             } else {
-                                "DLCs installed for ${record.name}, but the instance record could not be saved."
+                                host_notice(an3.2, "String_HostDlcsImportedUnsavedFormat", "DLCs installed for {0}, but the instance record could not be saved.", [record.name.clone()])
                             }
                         }
                         .Err(error) => {
                             result.notice =
-                                "DLC import failed for ${record.name}: ${error.message}"
+                                host_notice(an3.2, "String_HostDlcImportFailedFormat", "DLC import failed for {0}: {1}", [record.name.clone(), service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
                         }
                     }
                 }
@@ -2946,14 +3450,14 @@ pub fn host_pump(box_id: u64) -> u64
                         result.ok = saved
                         result.updated_record = .Some(updated)
                         result.notice = if saved {
-                            "DLC unlocker removed for ${record.name}."
+                            host_notice(an3.2, "String_HostDlcUnlockerRemovedFormat", "DLC unlocker removed for {0}.", [record.name.clone()])
                         } else {
-                            "DLC unlocker removed for ${record.name}, but the instance record could not be saved."
+                            host_notice(an3.2, "String_HostDlcUnlockerRemovedUnsavedFormat", "DLC unlocker removed for {0}, but the instance record could not be saved.", [record.name.clone()])
                         }
                     }
                     .Err(error) => {
                         result.notice =
-                            "DLC unlocker removal failed for ${record.name}: ${error.message}"
+                            host_notice(an3.2, "String_HostDlcUnlockerRemoveFailedFormat", "DLC unlocker removal failed for {0}: {1}", [record.name.clone(), service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
                     }
                 }
             }
@@ -2961,7 +3465,7 @@ pub fn host_pump(box_id: u64) -> u64
                 let option = bluestar.core.emulator.EmulatorOption
                     .parse(effect.value)
                 if option is .None {
-                    result.notice = "Unknown emulator option: ${effect.value}"
+                    result.notice = host_notice(an3.2, "String_HostEmulatorUnknownOptionFormat", "Unknown emulator option: {0}", [effect.value.clone()])
                 } else {
                     let found = option ?? .Valve
                     let payload = bluestar.services.emulator_dlc
@@ -2973,7 +3477,7 @@ pub fn host_pump(box_id: u64) -> u64
                         )
                     if payload is .None {
                         result.notice =
-                            "No ReFix suite payload tree for '${found.id()}' is available (looked under app-data tools/ReFix_deploy/bin/${found.payload_dir()}); nothing was deployed."
+                            host_notice(an3.2, "String_HostEmulatorPayloadMissingFormat", "No ReFix suite payload tree for '{0}' is available (looked under app-data tools/ReFix_deploy/bin/{1}); nothing was deployed.", [found.id(), found.payload_dir()])
                     } else {
                         let user_name = env_from(env_snapshot, "USERNAME")
                             ?? env_from(env_snapshot, "USER") ?? ""
@@ -3018,7 +3522,7 @@ pub fn host_pump(box_id: u64) -> u64
                             && status_before.refix_ini_paths.len() == 0
                         if cream_restore_missing {
                             result.notice =
-                                "No Cream payload DLL is available to restore DLCs for ${record.name}; nothing was changed."
+                                host_notice(an3.2, "String_HostDlcRestoreCreamMissingFormat", "No Cream payload DLL is available to restore DLCs for {0}; nothing was changed.", [record.name.clone()])
                         } else {
                             let outcome = if switching {
                                 try bluestar.services.emulator_dlc
@@ -3060,14 +3564,14 @@ pub fn host_pump(box_id: u64) -> u64
                                     result.ok = saved
                                     result.updated_record = .Some(updated)
                                     result.notice = if saved {
-                                        "${found.display_name()} deployed for ${record.name}."
+                                        host_notice(an3.2, "String_HostEmulatorDeployedFormat", "{0} deployed for {1}.", [found.display_name(), record.name.clone()])
                                     } else {
-                                        "${found.display_name()} deployed for ${record.name}, but the instance record could not be saved."
+                                        host_notice(an3.2, "String_HostEmulatorDeployedUnsavedFormat", "{0} deployed for {1}, but the instance record could not be saved.", [found.display_name(), record.name.clone()])
                                     }
                                 }
                                 .Err(error) => {
                                     result.notice =
-                                        "Emulator deploy failed for ${record.name}: ${error.message}"
+                                        host_notice(an3.2, "String_HostEmulatorDeployFailedFormat", "Emulator deploy failed for {0}: {1}", [record.name.clone(), service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
                                 }
                             }
                         }
@@ -3104,7 +3608,7 @@ pub fn host_pump(box_id: u64) -> u64
                         && status_before.refix_ini_paths.len() > 0)
                 if restore_missing {
                     result.notice =
-                        "No Smoke/Cream payload DLL is available to restore DLCs for ${record.name}; nothing was changed."
+                        host_notice(an3.2, "String_HostDlcRestorePayloadMissingFormat", "No Smoke/Cream payload DLL is available to restore DLCs for {0}; nothing was changed.", [record.name.clone()])
                 } else {
                     let failed = ""
                     if status_before.dlc_installed {
@@ -3132,7 +3636,7 @@ pub fn host_pump(box_id: u64) -> u64
                     }
                     if failed.len() > 0 {
                         result.notice =
-                            "Emulator uninstall failed for ${record.name}: ${failed}"
+                            host_notice(an3.2, "String_HostEmulatorUninstallFailedFormat", "Emulator uninstall failed for {0}: {1}", [record.name.clone(), failed.clone()])
                     } else {
                         let updated = record.clone()
                         updated.emulator_enabled = false
@@ -3155,9 +3659,9 @@ pub fn host_pump(box_id: u64) -> u64
                         result.ok = saved
                         result.updated_record = .Some(updated)
                         result.notice = if saved {
-                            "Emulator removed for ${record.name}."
+                            host_notice(an3.2, "String_HostEmulatorRemovedFormat", "Emulator removed for {0}.", [record.name.clone()])
                         } else {
-                            "Emulator removed for ${record.name}, but the instance record could not be saved."
+                            host_notice(an3.2, "String_HostEmulatorRemovedUnsavedFormat", "Emulator removed for {0}, but the instance record could not be saved.", [record.name.clone()])
                         }
                     }
                 }
@@ -3190,9 +3694,9 @@ pub fn host_pump(box_id: u64) -> u64
                 result.prerequisites = items.clone()
                 result.has_prerequisites = true
                 result.notice = if scan.system_scan_available {
-                    "Prerequisites scanned for ${record.name}: ${items.len()} (${scan.missing_essential} missing essential)."
+                    host_notice(an3.2, "String_HostPrereqsScannedFormat", "Prerequisites scanned for {0}: {1} ({2} missing essential).", [record.name.clone(), "${items.len()}", "${scan.missing_essential}"])
                 } else {
-                    "Prerequisites for ${record.name}: system state cannot be verified on this platform; ${items.len()} bundled installer(s) detected in the game folder."
+                    host_notice(an3.2, "String_HostPrereqsUnverifiableFormat", "Prerequisites for {0}: system state cannot be verified on this platform; {1} bundled installer(s) detected in the game folder.", [record.name.clone(), "${items.len()}"])
                 }
             }
             "fix_layer_uninstall" => {
@@ -3208,7 +3712,7 @@ pub fn host_pump(box_id: u64) -> u64
                 match layer {
                     .None => {
                         result.notice =
-                            "Fix layer '${effect.value}' is not installed on ${record.name}."
+                            host_notice(an3.2, "String_HostFixLayerNotInstalledFormat", "Fix layer '{0}' is not installed on {1}.", [effect.value.clone(), record.name.clone()])
                     }
                     .Some(found) => {
                         let outcome = bluestar.services.game_fixes
@@ -3241,12 +3745,12 @@ pub fn host_pump(box_id: u64) -> u64
                             result.ok = saved
                             result.updated_record = .Some(updated)
                             result.notice = if saved {
-                                outcome.message.clone()
+                                service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
                             } else {
-                                "${outcome.message} The instance record could not be saved."
+                                "${service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)} ${host_notice(an3.2, "String_HostRecordSaveFailedSuffix", "The instance record could not be saved.", [])}"
                             }
                         } else {
-                            result.notice = outcome.message.clone()
+                            result.notice = service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
                         }
                     }
                 }
@@ -3292,7 +3796,7 @@ pub fn host_pump(box_id: u64) -> u64
                 let listed = bluestar.services.host_mods.loader_releases(
                     membership, effect.value, false)
                 if !listed.ok {
-                    result.notice = listed.message.clone()
+                    result.notice = service_notice(bluestar.storage.settings_language(an3.2), listed.code, listed.message)
                 } else {
                     let picked: Option<bluestar.services.mods_online.LoaderRelease> = .None
                     for release in listed.releases {
@@ -3314,13 +3818,13 @@ pub fn host_pump(box_id: u64) -> u64
                                     },
                                 )
                             result.ok = outcome.ok
-                            result.notice = outcome.message.clone()
+                            result.notice = service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
                             result.loader_statuses = loader_status_snapshot(
                                 membership, record.install_path, separator)
                             result.has_loader_statuses = true
                         }
                         .None => {
-                            result.notice = "No stable ${effect.value} release available."
+                            result.notice = host_notice(an3.2, "String_HostLoaderNoStableReleaseFormat", "No stable {0} release available.", [effect.value.clone()])
                         }
                     }
                 }
@@ -3331,7 +3835,7 @@ pub fn host_pump(box_id: u64) -> u64
                     separator, !effect.checked,
                 )
                 result.ok = outcome.ok
-                result.notice = outcome.message.clone()
+                result.notice = service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
                 result.loader_statuses = loader_status_snapshot(
                     membership, record.install_path, separator)
                 result.has_loader_statuses = true
@@ -3350,7 +3854,7 @@ pub fn host_pump(box_id: u64) -> u64
                     separator, effect.checked,
                 )
                 result.ok = outcome.ok
-                result.notice = outcome.message.clone()
+                result.notice = service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
                 result.loader_statuses = loader_status_snapshot(
                     membership, record.install_path, separator)
                 result.has_loader_statuses = true
@@ -3507,13 +4011,13 @@ pub fn host_pump(box_id: u64) -> u64
                             blu_now,
                         )
                     result.ok = true
-                    result.notice = "Thanks for the feedback (${outcome.positive} positive / ${outcome.negative} negative)."
+                    result.notice = host_notice(an3.2, "String_HostVoteThanksFormat", "Thanks for the feedback ({0} positive / {1} negative).", ["${outcome.positive}", "${outcome.negative}"])
                 } else {
-                    result.notice = "Vote refused: unknown emulator option."
+                    result.notice = host_notice(an3.2, "String_HostVoteRefusedUnknownOption", "Vote refused: unknown emulator option.", [])
                 }
             }
             _ => {
-                result.notice = "${effect.kind}: not executed by the GUI host yet."
+                result.notice = host_notice(an3.2, "String_HostNotExecutedFormat", "{0}: not executed by the GUI host yet.", [effect.kind.clone()])
             }
         }
         results.push(result)
@@ -3663,6 +4167,56 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
             if state.focus_index >= state.cards.len() && state.cards.len() > 0 {
                 state.focus_index = state.cards.len() - 1
             }
+        }
+        if result.kind == "steam_qr_challenge" {
+            // Live QR rotation for the Settings panel; the
+            // challenge is display-only state there.
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamQrChallenge {
+                    ascii: result.steam_qr_ascii.clone(),
+                    url: result.steam_qr_url.clone(),
+                },
+            )
+            state.host_polling = true
+        }
+        if result.kind == "steam_login_qr" {
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamLoginSettled {
+                    ok: result.ok,
+                    account: result.steam_account.clone(),
+                },
+            )
+        }
+        if result.kind == "steam_logout" {
+            if result.steam_account.len() == 0 {
+                state.settings_state.settings.steam_account = .None
+                state.settings_state.settings.steam_remember_password =
+                    false
+            }
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamAccountStatus {
+                    account: result.steam_account.clone(),
+                    session_saved: result.steam_session_saved,
+                    known: result.steam_session_known,
+                },
+            )
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamLoginSettled { ok: false, account: "" },
+            )
+        }
+        if result.kind == "steam_auth_status" && result.ok {
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamAccountStatus {
+                    account: result.steam_account.clone(),
+                    session_saved: result.steam_session_saved,
+                    known: result.steam_session_known,
+                },
+            )
         }
         if result.ok
             && (result.kind == "personal_api_key_save"
@@ -3995,7 +4549,7 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
             // yet (declared gap, same as .NET).
         } else if effect.code.starts_with("host_required")
             && effect.kind != "cancel_task" {
-            surface_notices.push("${effect.kind}: host_required ${effect.value}")
+            surface_notices.push(notice_in(state.language, "String_HostSurfaceHostRequiredFormat", "{0}: host_required {1}", [effect.kind.clone(), effect.value.clone()]))
         }
         k += 1
     }
@@ -4063,25 +4617,29 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
                 let outcome = bluestar.services.download_pump.pump_command(
                     download_box, id, .Pause, "")
                 bluestar.gui.home.apply_download_command_result(
-                    mut state, id, outcome.ok, outcome.message)
+                    mut state, id, outcome.ok,
+                        service_notice(state.language, outcome.code, outcome.message))
             }
             .Resume { id } => {
                 let outcome = bluestar.services.download_pump.pump_command(
                     download_box, id, .Resume, "")
                 bluestar.gui.home.apply_download_command_result(
-                    mut state, id, outcome.ok, outcome.message)
+                    mut state, id, outcome.ok,
+                        service_notice(state.language, outcome.code, outcome.message))
             }
             .Cancel { id } => {
                 let outcome = bluestar.services.download_pump.pump_command(
                     download_box, id, .Cancel, "")
                 bluestar.gui.home.apply_download_command_result(
-                    mut state, id, outcome.ok, outcome.message)
+                    mut state, id, outcome.ok,
+                        service_notice(state.language, outcome.code, outcome.message))
             }
             .Retry { id } => {
                 let outcome = bluestar.services.download_pump.pump_command(
                     download_box, id, .Retry, "")
                 bluestar.gui.home.apply_download_command_result(
-                    mut state, id, outcome.ok, outcome.message)
+                    mut state, id, outcome.ok,
+                        service_notice(state.language, outcome.code, outcome.message))
             }
             .CancelPowerAction => {
                 let canceled = download_box != 0
@@ -4090,61 +4648,61 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
                 bluestar.gui.home.apply_download_command_result(
                     mut state, "", canceled,
                     if canceled {
-                        "Post-download power action canceled."
+                        notice_in(state.language, "String_HostPowerActionCanceled", "Post-download power action canceled.", [])
                     } else {
-                        "No power action was armed."
+                        notice_in(state.language, "String_HostPowerActionNotArmed", "No power action was armed.", [])
                     })
             }
             .PauseAll => {
                 if download_box == 0 {
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", false,
-                        "Download pump unavailable: shared mailbox could not be created.")
+                        notice_in(state.language, "String_HostDownloadPumpUnavailable", "Download pump unavailable: shared mailbox could not be created.", []))
                 } else {
                     let asked = bluestar.services.download_pump
                         .pump_pause_all(download_box)
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", true,
-                        "Pause all requested (${asked} job(s) asked to pause; queue held).")
+                        notice_in(state.language, "String_HostPauseAllFormat", "Pause all requested ({0} job(s) asked to pause; queue held).", ["${asked}"]))
                 }
             }
             .ResumeAll => {
                 if download_box == 0 {
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", false,
-                        "Download pump unavailable: shared mailbox could not be created.")
+                        notice_in(state.language, "String_HostDownloadPumpUnavailable", "Download pump unavailable: shared mailbox could not be created.", []))
                 } else {
                     let resumed = bluestar.services.download_pump
                         .pump_resume_all(download_box)
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", true,
-                        "Resume all requested (${resumed} job(s) resumed; queue released).")
+                        notice_in(state.language, "String_HostResumeAllFormat", "Resume all requested ({0} job(s) resumed; queue released).", ["${resumed}"]))
                 }
             }
             .ClearCompleted => {
                 if download_box == 0 {
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", false,
-                        "Download pump unavailable: shared mailbox could not be created.")
+                        notice_in(state.language, "String_HostDownloadPumpUnavailable", "Download pump unavailable: shared mailbox could not be created.", []))
                 } else {
                     let cleared = bluestar.services.download_pump
                         .pump_clear_completed(download_box)
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", true,
-                        "Cleared ${cleared} completed download(s).")
+                        notice_in(state.language, "String_HostClearCompletedFormat", "Cleared {0} completed download(s).", ["${cleared}"]))
                 }
             }
             .ClearHistory => {
                 if download_box == 0 {
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", false,
-                        "Download pump unavailable: shared mailbox could not be created.")
+                        notice_in(state.language, "String_HostDownloadPumpUnavailable", "Download pump unavailable: shared mailbox could not be created.", []))
                 } else {
                     let cleared = bluestar.services.download_pump
                         .pump_clear_history(download_box)
                     bluestar.gui.home.apply_download_command_result(
                         mut state, "", true,
-                        "Download history cleared (${cleared} card(s) removed).")
+                        notice_in(state.language, "String_HostClearHistoryFormat", "Download history cleared ({0} card(s) removed).", ["${cleared}"]))
                 }
             }
             .Notice { message } => {
@@ -4162,7 +4720,7 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
             state.detail.screenshots_loading = false
             if state.detail.screenshot_images.len() == 0 {
                 state.detail.screenshots_notice =
-                    "Fixture mode: screenshots are not fetched."
+                    notice_in(state.language, "String_HostFixtureScreenshots", "Fixture mode: screenshots are not fetched.", [])
             }
         } else {
             let known = match std.hot.try_with_box_mut<ExecutorBox, u64>(box_id, { mut box =>
@@ -4182,7 +4740,7 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
     }
     if fixtures && loads.len() > 0 {
         state.explore_state.loading = false
-        state.explore_state.notice = "Fixture mode: online store lists are not fetched."
+        state.explore_state.notice = notice_in(state.language, "String_HostFixtureStoreLists", "Fixture mode: online store lists are not fetched.", [])
     }
     if fixtures && details.len() > 0 {
         state.detail.screenshots_loading = false
@@ -4191,7 +4749,7 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
                 mut state.explore_state,
                 .SetAppMeta { meta: bluestar.gui.explore.AppMeta {
                     app_id: app.app_id,
-                    screenshots_notice: "Fixture mode: screenshots are not fetched.",
+                    screenshots_notice: notice_in(state.language, "String_HostFixtureScreenshots", "Fixture mode: screenshots are not fetched.", []),
                 } },
             )
         }
@@ -4431,6 +4989,7 @@ priv fn surface_with_packs(
 }
 
 priv fn execute_surface_job(
+    language: str,
     job: SurfaceJob,
     app_data: str,
     cache_dir: str,
@@ -4475,14 +5034,14 @@ priv fn execute_surface_job(
                     membership, separator, modpacks_root, to_save,
                 )) {
                     .Ok(_) => surface_with_packs(membership, separator, modpacks_root, surface_result(
-                        kind, true, "ok", "Modpack ${to_save.name} saved.",
+                        kind, true, "ok", notice_in(language, "String_HostModpackSavedFormat", "Modpack {0} saved.", [to_save.name.clone()]),
                     ))
                     .Err(error) => surface_result(
                         kind, false, error.code.clone(), error.message.clone(),
                     )
                 }
             } else {
-                surface_result(kind, false, "invalid_argument", "No modpack to save.")
+                surface_result(kind, false, "invalid_argument", notice_in(language, "String_HostModpackNoneToSave", "No modpack to save.", []))
             }
         }
         "modpack_apply" => {
@@ -4492,7 +5051,7 @@ priv fn execute_surface_job(
                 .Ok(outcome) => {
                     let result = surface_with_packs(membership, separator, modpacks_root, surface_result(
                         kind, true, "ok",
-                        "Modpack ${effect.value} applied (${outcome.enabled} enabled, ${outcome.disabled} disabled).",
+                        notice_in(language, "String_HostModpackAppliedFormat", "Modpack {0} applied ({1} enabled, {2} disabled).", [effect.value.clone(), "${outcome.enabled}", "${outcome.disabled}"]),
                     ))
                     result.value = effect.value.clone()
                     move result
@@ -4507,7 +5066,7 @@ priv fn execute_surface_job(
                 membership, separator, modpacks_root, .None,
             )) {
                 .Ok(_) => surface_with_packs(membership, separator, modpacks_root, surface_result(
-                    kind, true, "ok", "Default mod selection restored.",
+                    kind, true, "ok", notice_in(language, "String_HostModpackDefaultRestored", "Default mod selection restored.", []),
                 ))
                 .Err(error) => surface_result(
                     kind, false, error.code.clone(), error.message.clone(),
@@ -4520,7 +5079,7 @@ priv fn execute_surface_job(
             )) {
                 .Ok(_) => {
                     let result = surface_with_packs(membership, separator, modpacks_root, surface_result(
-                        kind, true, "ok", "Modpack ${effect.value} deleted.",
+                        kind, true, "ok", notice_in(language, "String_HostModpackDeletedFormat", "Modpack {0} deleted.", [effect.value.clone()]),
                     ))
                     result.value = effect.value.clone()
                     move result
@@ -4535,7 +5094,7 @@ priv fn execute_surface_job(
                 membership, separator, modpacks_root, effect.path,
             )) {
                 .Ok(pack) => surface_with_packs(membership, separator, modpacks_root, surface_result(
-                    kind, true, "ok", "Modpack ${pack.name} imported.",
+                    kind, true, "ok", notice_in(language, "String_HostModpackImportedFormat", "Modpack {0} imported.", [pack.name.clone()]),
                 ))
                 .Err(error) => surface_result(
                     kind, false, error.code.clone(), error.message.clone(),
@@ -4554,7 +5113,7 @@ priv fn execute_surface_job(
                 .Ok(outcome) => {
                     let result = surface_result(
                         kind, true, "ok",
-                        "Modpack ${outcome.pack_name} exported to ${outcome.path}.",
+                        notice_in(language, "String_HostModpackExportedFormat", "Modpack {0} exported to {1}.", [outcome.pack_name.clone(), outcome.path.clone()]),
                     )
                     result.path = outcome.path.clone()
                     move result
@@ -4567,7 +5126,7 @@ priv fn execute_surface_job(
         "modpack_icon" => {
             // Picker confirmation only: the draft already holds the
             // path; nothing to persist until the pack is saved.
-            surface_result(kind, true, "ok", "Icon selected.")
+            surface_result(kind, true, "ok", notice_in(language, "String_HostModpackIconSelected", "Icon selected.", []))
         }
         "modpack_draft_import" => {
             match (try bluestar.services.host_archive.import_modpack_zip(
@@ -4578,7 +5137,7 @@ priv fn execute_surface_job(
                     for entry in pack.mods { ids.push(entry.id.clone()) }
                     let result = surface_with_packs(membership, separator, modpacks_root, surface_result(
                         kind, true, "ok",
-                        "Modpack ${pack.name} imported into the draft.",
+                        notice_in(language, "String_HostModpackDraftImportedFormat", "Modpack {0} imported into the draft.", [pack.name.clone()]),
                     ))
                     result.value = std.text.join(ids, ",")
                     move result
@@ -4620,7 +5179,8 @@ priv fn execute_surface_job(
                 })
             }
             let result = surface_result(
-                kind, outcome.ok, outcome.code.clone(), outcome.message.clone(),
+                kind, outcome.ok, outcome.code.clone(),
+                service_notice(language, outcome.code, outcome.message),
             )
             result.has_browser = outcome.ok
             result.browser_items = items
@@ -4655,7 +5215,8 @@ priv fn execute_surface_job(
                 },
             )
             surface_result(
-                kind, outcome.ok, outcome.code.clone(), outcome.message.clone(),
+                kind, outcome.ok, outcome.code.clone(),
+                service_notice(language, outcome.code, outcome.message),
             )
         }
         "manual_download" => {
@@ -4665,7 +5226,7 @@ priv fn execute_surface_job(
                 // capture owns it. Say so instead of faking a wait.
                 surface_result(
                     kind, false, "nexus_manual_required",
-                    "Open the Nexus download link from the mod page; the nxm handler captures it outside this panel.",
+                    notice_in(language, "String_HostNexusManualRequired", "Open the Nexus download link from the mod page; the nxm handler captures it outside this panel.", []),
                 )
             } else {
                 let provider = effect.value.clone()
@@ -4682,14 +5243,15 @@ priv fn execute_surface_job(
                     context, config, provider, input, record.app_id,
                 )
                 surface_result(
-                    kind, outcome.ok, outcome.code.clone(), outcome.message.clone(),
+                    kind, outcome.ok, outcome.code.clone(),
+                service_notice(language, outcome.code, outcome.message),
                 )
             }
         }
         "browser_open_page" => {
             surface_result(
                 kind, false, "host_required",
-                "Opening the mod page is not wired yet; use the Nexus/Workshop panel.",
+                notice_in(language, "String_HostBrowserOpenPageNotWired", "Opening the mod page is not wired yet; use the Nexus/Workshop panel.", []),
             )
         }
         "export_instance" => {
@@ -4729,7 +5291,7 @@ priv fn execute_surface_job(
                 .Ok(outcome) => {
                     let result = surface_result(
                         kind, true, "ok",
-                        "Exported ${outcome.files} files (${outcome.zip_bytes} bytes) to ${outcome.path}.",
+                        notice_in(language, "String_HostInstanceExportedFormat", "Exported {0} files ({1} bytes) to {2}.", ["${outcome.files}", "${outcome.zip_bytes}", outcome.path.clone()]),
                     )
                     result.path = outcome.path.clone()
                     move result
@@ -4740,7 +5302,7 @@ priv fn execute_surface_job(
             }
         }
         "create_shortcuts" => {
-            create_shortcuts_host(effect, record, separator, steam_root, env_snapshot, app_data)
+            create_shortcuts_host(language, effect, record, separator, steam_root, env_snapshot, app_data)
         }
         "restart_steam" => {
             let program = if steam_root.trim().len() > 0 {
@@ -4762,11 +5324,11 @@ priv fn execute_surface_job(
             match (try std.sys.Process.run_status(command)) {
                 .Ok(_) => surface_result(
                     kind, true, "ok",
-                    "Steam shutdown requested; reopen Steam to see new shortcuts.",
+                    notice_in(language, "String_HostSteamShutdownRequested", "Steam shutdown requested; reopen Steam to see new shortcuts.", []),
                 )
                 .Err(_) => surface_result(
                     kind, false, "steam_not_found",
-                    "Steam could not be restarted from here; restart it manually.",
+                    notice_in(language, "String_HostSteamRestartFailed", "Steam could not be restarted from here; restart it manually.", []),
                 )
             }
         }
@@ -4776,17 +5338,17 @@ priv fn execute_surface_job(
                 [("executablePath", std.json.encode<str>(effect.path))],
             )
             if saved {
-                surface_result(kind, true, "ok", "Executable saved.")
+                surface_result(kind, true, "ok", notice_in(language, "String_HostExecutableSaved", "Executable saved.", []))
             } else {
                 surface_result(
                     kind, false, "io_error",
-                    "Executable selected but could not be saved.",
+                    notice_in(language, "String_HostExecutableSaveFailed", "Executable selected but could not be saved.", []),
                 )
             }
         }
         _ => surface_result(
             kind, false, "host_required",
-            "${kind}: not executed by the GUI host yet.",
+            notice_in(language, "String_HostNotExecutedFormat", "{0}: not executed by the GUI host yet.", [kind.clone()]),
         )
     }
 }
@@ -4884,6 +5446,7 @@ needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
 /// (vía R). Partial success is reported per destination, never
 /// rounded up to a clean ok.
 priv fn create_shortcuts_host(
+    language: str,
     effect: bluestar.gui.detail_surfaces.Effect,
     record: bluestar.storage.GameInstanceRecord,
     separator: str,
@@ -4931,7 +5494,7 @@ priv fn create_shortcuts_host(
                     _ => ""
                 }
                 if dir.len() == 0 {
-                    failures.push("${destination}: home directory not found")
+                    failures.push(notice_in(language, "String_HostShortcutHomeNotFoundFormat", "{0}: home directory not found", [destination.clone()]))
                 } else {
                     let outcome = if os is .Windows {
                         bluestar.services.host_desktop.create_windows_shortcut(
@@ -4945,7 +5508,7 @@ priv fn create_shortcuts_host(
                     if outcome.created {
                         created.push(destination.clone())
                     } else {
-                        failures.push("${destination}: ${outcome.message}")
+                        failures.push(notice_in(language, "String_HostShortcutDestinationFailedFormat", "{0}: {1}", [destination.clone(), service_notice(language, outcome.code, outcome.message)]))
                     }
                 }
             }
@@ -4995,31 +5558,31 @@ priv fn create_shortcuts_host(
                             false,
                         )
                     artwork_note = if artwork.deployed_files.len() > 0 {
-                        " Artwork: ${artwork.deployed_files.len()} grid file(s) (${std.text.join(artwork.sources, ", ")})."
+                        " ${notice_in(language, "String_HostShortcutArtworkFormat", "Artwork: {0} grid file(s) ({1}).", ["${artwork.deployed_files.len()}", std.text.join(artwork.sources, ", ")])}"
                     } else {
-                        " Artwork: none available locally, in cache or from PICS/CDN."
+                        " ${notice_in(language, "String_HostShortcutArtworkNone", "Artwork: none available locally, in cache or from PICS/CDN.", [])}"
                     }
                 } else {
-                    failures.push("steam: ${result.message}")
+                    failures.push(notice_in(language, "String_HostShortcutSteamFailedFormat", "steam: {0}", [result.message.clone()]))
                 }
             }
-            _ => failures.push("${destination}: unknown destination")
+            _ => failures.push(notice_in(language, "String_HostShortcutUnknownDestinationFormat", "{0}: unknown destination", [destination.clone()]))
         }
     }
     if created.len() > 0 && failures.len() == 0 {
         surface_result(
             "create_shortcuts", true, "ok",
-            "Shortcuts created: ${std.text.join(created, ", ")}.${artwork_note}",
+            notice_in(language, "String_HostShortcutsCreatedFormat", "Shortcuts created: {0}.{1}", [std.text.join(created, ", "), artwork_note.clone()]),
         )
     } else if created.len() > 0 {
         surface_result(
             "create_shortcuts", false, "partial",
-            "Created ${std.text.join(created, ", ")}; failed: ${std.text.join(failures, "; ")}.${artwork_note}",
+            notice_in(language, "String_HostShortcutsPartialFormat", "Created {0}; failed: {1}.{2}", [std.text.join(created, ", "), std.text.join(failures, "; "), artwork_note.clone()]),
         )
     } else {
         surface_result(
             "create_shortcuts", false, "shortcut_failed",
-            "No shortcuts created: ${std.text.join(failures, "; ")}.",
+            notice_in(language, "String_HostShortcutsNoneCreatedFormat", "No shortcuts created: {0}.", [std.text.join(failures, "; ")]),
         )
     }
 }
@@ -5028,7 +5591,7 @@ pub fn screen_pump(
     box_id: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, bluestar.services.secrets.Dpapi } {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bool, Option<bluestar.services.host_desktop.UpdateBannerInfo>, str, Option<str>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>, bluestar.services.download_pump.PumpHost)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bool, Option<bluestar.services.host_desktop.UpdateBannerInfo>, str, Option<str>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>, bluestar.services.download_pump.PumpHost, str)>(box_id, { mut box =>
         let records = std.mem.take(mut box.settings_queue)
         let adds = std.mem.take(mut box.add_queue)
         let loads = std.mem.take(mut box.load_queue)
@@ -5055,7 +5618,8 @@ pub fn screen_pump(
             update_install, box.update_retained.clone(),
             box.self_path.clone(), box.appimage_path.clone(),
             box.secret_store.clone(), box.bundled_curseforge_key.clone(),
-            box.bundled_nexus_key.clone(), box.pump_host.clone())
+            box.bundled_nexus_key.clone(), box.pump_host.clone(),
+            bluestar.storage.settings_language(box.current_settings))
     }) {
         .Some(values) => values
         .None => return 0
@@ -5064,7 +5628,7 @@ pub fn screen_pump(
         separator, fixtures, cooldown_until, surface_jobs, update_queued,
         membership, steam_root, env_snapshot, update_install,
         update_retained, self_path, appimage_path, secret_store,
-        bundled_curseforge_key, bundled_nexus_key, pump_host) = job
+        bundled_curseforge_key, bundled_nexus_key, pump_host, language) = job
     let done = records.len() + adds.len()
         + (if loads.len() > 0 { 1 } else { 0 })
         + (if details.len() > 0 { 1 } else { 0 }) + covers.len()
@@ -5078,7 +5642,7 @@ pub fn screen_pump(
             match (try bluestar.storage.persist_settings(
                 "${app_data}${separator}settings.json", record, .None)) {
                 .Ok(_) => {}
-                .Err(error) => { notices.push("Settings could not be saved: ${error.message}") }
+                .Err(error) => { notices.push(notice_in(language, "String_HostSettingsSaveFailedFormat", "Settings could not be saved: {0}", [error.message.clone()])) }
             }
         }
         for app in adds {
@@ -5087,14 +5651,14 @@ pub fn screen_pump(
             if fs_exists("${dir}${separator}instance.json") {
                 // Already in the library: never overwrite the
                 // existing record (vía AC duplicate guard).
-                notices.push("${app.name} is already in your library.")
+                notices.push(notice_in(language, "String_HostAlreadyInLibraryFormat", "{0} is already in your library.", [app.name.clone()]))
                 continue
             }
             let _ = try std.sys.Fs.make_dir_all(dir)
             let json = "{\"id\":\"${id}\",\"name\":${std.json.encode<str>(app.name)},\"appId\":${app.app_id},\"status\":0}"
             match (try std.sys.write_text("${dir}${separator}instance.json", json)) {
                 .Ok(_) => { added.push(app.clone()) }
-                .Err(error) => { notices.push("Could not add ${app.name}: ${error}") }
+                .Err(error) => { notices.push(notice_in(language, "String_HostAddToLibraryFailedFormat", "Could not add {0}: {1}", [app.name.clone(), "${error}"])) }
             }
         }
     } else {
@@ -5142,7 +5706,7 @@ pub fn screen_pump(
         ) {
             bluestar.services.explore_online.DetailsLoad {
                 rate_limited: true,
-                error: "Steam store is cooling down after a rate limit; screenshots were not fetched.",
+                error: notice_in(language, "String_HostSteamStoreCooldown", "Steam store is cooling down after a rate limit; screenshots were not fetched.", []),
             }
         } else {
             bluestar.services.explore_online.fetch_app_details(latest.app.app_id)
@@ -5201,7 +5765,7 @@ pub fn screen_pump(
     let surface_results: Vec<SurfaceResult> = []
     for surface_job in surface_jobs {
         surface_results.push(execute_surface_job(
-            surface_job, app_data, cache_dir, separator, membership,
+            language, surface_job, app_data, cache_dir, separator, membership,
             steam_root, env_snapshot, secret_store,
             bundled_curseforge_key, bundled_nexus_key, pump_host,
         ))
@@ -5227,7 +5791,7 @@ pub fn screen_pump(
         )
         if pending is .Some(found) {
             notices.push(
-                "Update v${found.version} is downloaded and waiting to be applied.",
+                notice_in(language, "String_HostUpdateDownloadedFormat", "Update v{0} is downloaded and waiting to be applied.", [found.version.clone()]),
             )
         }
     }
@@ -5269,14 +5833,14 @@ pub fn screen_pump(
                     bluestar.services.updates_apply.ApplyControl.Continue
                 },
             )) {
-                .Ok(outcome) => notices.push(outcome.message.clone())
+                .Ok(outcome) => notices.push(service_notice(language, outcome.code, outcome.message))
                 .Err(error) => notices.push(
-                    "Update failed [${error.code}]: ${error.message}",
+                    notice_in(language, "String_HostUpdateFailedFormat", "Update failed: {0}", [service_notice(language, error.code, error.message)]),
                 )
             }
         } else {
             notices.push(
-                "Update install requested but no checked update is retained.",
+                notice_in(language, "String_HostUpdateNoneRetained", "Update install requested but no checked update is retained.", []),
             )
         }
     }
@@ -5388,7 +5952,7 @@ priv fn apply_details_result(
         meta.description = found.short_description.clone()
         meta.screenshot_urls = found.screenshots.clone()
         meta.screenshots_notice = if found.screenshots.len() == 0 {
-            "Steam returned no screenshots for this app."
+            notice_in(state.language, "String_HostNoScreenshots", "Steam returned no screenshots for this app.", [])
         } else {
             ""
         }
@@ -5625,7 +6189,7 @@ pub fn apply_screen_results(
             if existing.app_id == app.app_id && app.app_id > 0 { exists = true }
         }
         if exists {
-            state.notice = "${app.name} is already in your library."
+            state.notice = notice_in(state.language, "String_HostAlreadyInLibraryFormat", "{0} is already in your library.", [app.name.clone()])
             continue
         }
         let record = bluestar.storage.empty_instance()
@@ -5664,7 +6228,7 @@ pub fn apply_screen_results(
             })
             state.host_polling = true
         }
-        state.notice = "${app.name} added to your library."
+        state.notice = notice_in(state.language, "String_HostAddedToLibraryFormat", "{0} added to your library.", [app.name.clone()])
     }
     let still_pending = match std.hot.try_with_box_mut<ExecutorBox, u64>(box_id, { mut box =>
         box.settings_queue.len() + box.add_queue.len() + box.load_queue.len()
@@ -5677,6 +6241,10 @@ pub fn apply_screen_results(
     state.host_polling = still_pending > 0
         || state.explore_state.loading
         || state.detail.screenshots_loading
+        // A pending QR login (vía AY) folds its challenge and
+        // settled result through host results for minutes; the
+        // tick chain must outlive the executor queues.
+        || state.settings_state.steam_login_pending
 }
 
 priv fn webview_surface_of(id: str) -> bluestar.platform.webview.Surface {
@@ -5775,7 +6343,7 @@ priv fn webview_apply_event(
             } else {
                 webview_set_status(
                     mut state,
-                    "navigation failed: ${event.message} (${event.code})",
+                    notice_in(state.language, "String_HostWebViewNavigationFailedFormat", "navigation failed: {0} ({1})", [event.message.clone(), event.code.clone()]),
                     false,
                     true,
                 )
@@ -5784,7 +6352,7 @@ priv fn webview_apply_event(
         "download_started" => {
             webview_set_status(
                 mut state,
-                "download started: ${event.path} (${event.total_bytes} bytes)",
+                notice_in(state.language, "String_HostWebViewDownloadStartedFormat", "download started: {0} ({1} bytes)", [event.path.clone(), "${event.total_bytes}"]),
                 state.detail.webview_loading,
                 true,
             )
@@ -5792,7 +6360,7 @@ priv fn webview_apply_event(
         "download_progress" => {
             webview_set_status(
                 mut state,
-                "downloading: ${event.bytes_received} / ${event.total_bytes} bytes",
+                notice_in(state.language, "String_HostWebViewDownloadingFormat", "downloading: {0} / {1} bytes", ["${event.bytes_received}", "${event.total_bytes}"]),
                 state.detail.webview_loading,
                 false,
             )
@@ -5801,9 +6369,9 @@ priv fn webview_apply_event(
             webview_set_status(
                 mut state,
                 if event.success {
-                    "download completed: ${event.path}"
+                    notice_in(state.language, "String_HostWebViewDownloadCompletedFormat", "download completed: {0}", [event.path.clone()])
                 } else {
-                    "download failed: ${event.message} (${event.code})"
+                    notice_in(state.language, "String_HostWebViewDownloadFailedFormat", "download failed: {0} ({1})", [event.message.clone(), event.code.clone()])
                 },
                 state.detail.webview_loading,
                 true,
@@ -5812,7 +6380,7 @@ priv fn webview_apply_event(
         "download_failed" | "download_interrupted" => {
             webview_set_status(
                 mut state,
-                "download failed: ${event.message} (${event.code})",
+                notice_in(state.language, "String_HostWebViewDownloadFailedFormat", "download failed: {0} ({1})", [event.message.clone(), event.code.clone()]),
                 state.detail.webview_loading,
                 true,
             )
@@ -5820,7 +6388,7 @@ priv fn webview_apply_event(
         "nxm_captured" => {
             webview_set_status(
                 mut state,
-                "nxm captured: ${event.game_domain} mod ${event.mod_id} file ${event.file_id}",
+                notice_in(state.language, "String_HostWebViewNxmCapturedFormat", "nxm captured: {0} mod {1} file {2}", [event.game_domain.clone(), "${event.mod_id}", "${event.file_id}"]),
                 state.detail.webview_loading,
                 true,
             )
@@ -5834,7 +6402,7 @@ priv fn webview_apply_event(
         "error" | "process_failed" => {
             webview_set_status(
                 mut state,
-                "WebView error: ${event.message} (${event.code})",
+                notice_in(state.language, "String_HostWebViewErrorFormat", "WebView error: {0} ({1})", [event.message.clone(), event.code.clone()]),
                 false,
                 true,
             )
@@ -5906,7 +6474,7 @@ pub fn service_webview(mut state: bluestar.gui.home.State, box_id: u64) {
             && !state.detail.webview_status.contains("unavailable") {
             webview_set_status(
                 mut state,
-                "WebView unavailable: shared mailbox could not be created",
+                notice_in(state.language, "String_HostWebViewMailboxUnavailable", "WebView unavailable: shared mailbox could not be created", []),
                 false,
                 true,
             )
@@ -6132,6 +6700,13 @@ pub fn webview_pump_once(
     if box_id == 0 {
         return 0
     }
+    let language = match std.hot.try_with_box_mut<ExecutorBox, str>(
+        box_id, { mut box =>
+            bluestar.storage.settings_language(box.current_settings)
+        }) {
+        .Some(value) => value
+        .None => "en"
+    }
     let handled: u64 = 0
     let pending: Option<bluestar.platform.webview.Config> =
         match std.hot.try_with_box_mut<ExecutorBox, Option<bluestar.platform.webview.Config>>(
@@ -6150,7 +6725,7 @@ pub fn webview_pump_once(
         if !availability.available {
             webview_push_outcome(box_id, bluestar.platform.webview.Event {
                 kind: "unavailable",
-                message: "WebView unavailable: ${availability.message} (${availability.code})",
+                message: notice_in(language, "String_HostWebViewUnavailableFormat", "WebView unavailable: {0} ({1})", [availability.message.clone(), availability.code.clone()]),
                 code: availability.code.clone(),
             })
         } else {
@@ -6166,7 +6741,7 @@ pub fn webview_pump_once(
             if created.handle == 0 {
                 webview_push_outcome(box_id, bluestar.platform.webview.Event {
                     kind: "unavailable",
-                    message: "WebView unavailable: create failed: ${created.message} (${created.code})",
+                    message: notice_in(language, "String_HostWebViewCreateFailedFormat", "WebView unavailable: create failed: {0} ({1})", [created.message.clone(), created.code.clone()]),
                     code: created.code.clone(),
                 })
             } else {
@@ -6207,14 +6782,14 @@ pub fn webview_pump_once(
                 if code != 0 {
                     webview_push_outcome(box_id, bluestar.platform.webview.Event {
                         kind: "error",
-                        message: "command ${command} failed: ${bluestar.platform.webview.WebViewHost.last_error()}",
+                        message: notice_in(language, "String_HostWebViewCommandFailedFormat", "command {0} failed: {1}", [command.clone(), bluestar.platform.webview.WebViewHost.last_error()]),
                         code: "${code}",
                     })
                 }
             } else {
                 webview_push_outcome(box_id, bluestar.platform.webview.Event {
                     kind: "unavailable",
-                    message: "WebView unavailable: no live surface for ${command}",
+                    message: notice_in(language, "String_HostWebViewNoLiveSurfaceFormat", "WebView unavailable: no live surface for {0}", [command.clone()]),
                     code: "webview_unavailable",
                 })
             }
@@ -6256,7 +6831,7 @@ pub fn webview_pump_once(
                     webview_push_outcome(
                         box_id, bluestar.platform.webview.Event {
                             kind: "cookie_import",
-                            message: "Steam session already present in BlueStar profile; cookie import skipped",
+                            message: notice_in(language, "String_HostSteamSessionPresent", "Steam session already present in BlueStar profile; cookie import skipped", []),
                             success: true,
                         })
                 } else {
@@ -6434,7 +7009,7 @@ pub fn ipc_pump(box_id: u64) -> u64 needs {
     if box_id == 0 {
         return 0
     }
-    let snapshot = match std.hot.try_with_box_mut<ExecutorBox, (str, str, bool, str, bluestar.core.blu.BluMembership, Vec<(str, str)>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>)>(box_id, { mut box =>
+    let snapshot = match std.hot.try_with_box_mut<ExecutorBox, (str, str, bool, str, bluestar.core.blu.BluMembership, Vec<(str, str)>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>, str)>(box_id, { mut box =>
         (
             box.app_data.clone(), box.separator.clone(),
             box.use_fixtures, box.cache_dir.clone(),
@@ -6442,6 +7017,7 @@ pub fn ipc_pump(box_id: u64) -> u64 needs {
             box.secret_store.clone(),
             box.bundled_curseforge_key.clone(),
             box.bundled_nexus_key.clone(),
+            bluestar.storage.settings_language(box.current_settings),
         )
     }) {
         .Some(values) => values
@@ -6449,7 +7025,7 @@ pub fn ipc_pump(box_id: u64) -> u64 needs {
     }
     let (app_data, separator, use_fixtures, cache_dir, membership,
         env_snapshot, secret_store, bundled_curseforge,
-        bundled_nexus) = snapshot
+        bundled_nexus, language) = snapshot
     if use_fixtures || app_data.trim().len() == 0 {
         return 0
     }
@@ -6472,7 +7048,7 @@ pub fn ipc_pump(box_id: u64) -> u64 needs {
                     box_id,
                     { mut box =>
                         box.screen_notices.push(
-                            "BlueStar is already running.")
+                            notice_in(language, "String_HostAlreadyRunning", "BlueStar is already running.", []))
                         true
                     },
                 )
@@ -6491,7 +7067,7 @@ pub fn ipc_pump(box_id: u64) -> u64 needs {
                 }
                 .Nxm { game_domain, mod_id: _, file_id: _ } => {
                     let notice = ipc_install_nxm(
-                        app_data, separator, cache_dir, membership,
+                        language, app_data, separator, cache_dir, membership,
                         env_snapshot, secret_store,
                         bundled_curseforge, bundled_nexus,
                         game_domain, link, now_unix,
@@ -6511,7 +7087,7 @@ pub fn ipc_pump(box_id: u64) -> u64 needs {
                     box_id,
                     { mut box =>
                         box.screen_notices.push(
-                            "Ignored an invalid protocol link.")
+                            notice_in(language, "String_HostProtocolLinkIgnored", "Ignored an invalid protocol link.", []))
                         true
                     },
                 )
@@ -6527,6 +7103,7 @@ pub fn ipc_pump(box_id: u64) -> u64 needs {
 /// las claves ya resueltas. El aviso nunca lleva el enlace ni su
 /// token; el outcome del servicio tampoco lo ecoa.
 priv fn ipc_install_nxm(
+    language: str,
     app_data: str,
     separator: str,
     cache_dir: str,
@@ -6559,7 +7136,7 @@ priv fn ipc_install_nxm(
         game_domain, app_ids, names,
     )
     if index is .None {
-        return "Got a Nexus Mods download for '${game_domain}', but no installed instance of that game was found."
+        return notice_in(language, "String_HostNxmNoInstanceFormat", "Got a Nexus Mods download for '{0}', but no installed instance of that game was found.", [game_domain.clone()])
     }
     let instance = instances[index ?? 0].clone()
     let config = host_mods_config(
@@ -6583,10 +7160,12 @@ priv fn ipc_install_nxm(
         instance.app_id,
     )
     if outcome.ok {
-        let verb = if outcome.updated { "Updated" } else { "Installed" }
-        return "${verb} ${outcome.mod_name} on ${instance.name}."
+        if outcome.updated {
+            return notice_in(language, "String_HostNxmUpdatedFormat", "Updated {0} on {1}.", [outcome.mod_name.clone(), instance.name.clone()])
+        }
+        return notice_in(language, "String_HostNxmInstalledFormat", "Installed {0} on {1}.", [outcome.mod_name.clone(), instance.name.clone()])
     }
-    outcome.message.clone()
+    service_notice(language, outcome.code, outcome.message)
 }
 
 /// Aplica destinos `bluestar://` reenviados (vía AP) sobre el
@@ -6639,7 +7218,7 @@ pub fn apply_protocol_queue(
             }
             _ => {
                 state.explore_state.notice =
-                    "App ${target.1} is not loaded in Explore yet, so its detail cannot open from the link."
+                    notice_in(state.language, "String_HostProtocolAppNotLoadedFormat", "App {0} is not loaded in Explore yet, so its detail cannot open from the link.", ["${target.1}"])
                 state.notice = state.explore_state.notice.clone()
             }
         }
@@ -6848,8 +7427,7 @@ pub fn run(
         box.depotbox_base_url =
             state.settings_state.settings.default_api_url.clone()
                 ?? "https://depotbox.lol"
-        box.spanish = bluestar.storage.settings_language(
-            state.settings_state.settings) == "es"
+        box.spanish = box_spanish(state.settings_state.settings)
         box.bigpicture_enabled = state.big_picture_enabled
         box.bigpicture_active = state.screen is .BigPicture
         for name in [
@@ -7024,6 +7602,27 @@ pub fn run(
                 webview_shutdown(box_id)
                 true
             }
+            // Steam auth task (vía AY): QR login polls the engine
+            // for minutes; it gets its own task so downloads and
+            // launches on the executor never stall behind it.
+            let auth_task = fork {
+                loop {
+                    let stopping = match std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id,
+                        { mut box => box.stop },
+                    ) {
+                        .Some(value) => value
+                        .None => true
+                    }
+                    if stopping {
+                        break
+                    }
+                    if auth_pump(box_id) == 0 {
+                        std.sys.Clock.sleep(std.time.nanos(100000000))
+                    }
+                }
+                true
+            }
             // Gamepad task (vía AC): evdev/XInput polling into the
             // mailbox; Elm drains it around GamepadTick.
             let gamepad = fork {
@@ -7040,6 +7639,7 @@ pub fn run(
             )
             executor_request_stop(box_id)
             cancel_downloads_on_shutdown(box_id)
+            let _ = std.tasks.Task.join_ok(move auth_task)
             let _ = std.tasks.Task.join_ok(move gamepad)
             let _ = std.tasks.Task.join_ok(move webview_task)
             let _ = std.tasks.Task.join_ok(move executor_task)
@@ -7090,7 +7690,7 @@ pub fn main() -> u8 needs {
         }
         .Nxm { game_domain: _, mod_id: _, file_id: _ } => {
             protocol_notice =
-                "Nexus Mod Manager links install through the BlueStar entry point, not the standalone GUI head."
+                notice_in("en", "String_HostNxmStandaloneHead", "Nexus Mod Manager links install through the BlueStar entry point, not the standalone GUI head.", [])
         }
         .Invalid { scheme: _, reason: _ } => {
             protocol_notice =
@@ -7498,6 +8098,7 @@ test "gui screen effects persist settings and add explore instance" {
         assert saved.animations_enabled
         assert state.records.len() == 6
         assert state.notice.contains("added to your library")
+            || state.notice.contains("se agregó a tu biblioteca")
     }
 }
 
@@ -8278,6 +8879,7 @@ test "gui install plan enqueues pump, cancel retry reach it, Ready refreshes car
         assert host_pump(box_id) == 1
         apply_host_results(mut state, box_id)
         assert state.notice.contains("Install queued")
+            || state.notice.contains("Instalación en cola")
         // Persistido status 0 antes de descargar; disclaimer en
         // settings; job encolado en el pump.
         let saved = bluestar.storage.load_instances(
@@ -8455,4 +9057,29 @@ test "gui host import prerequisites dlc emulator routing and gamepad drain" {
         assert state.screen == .BigPicture
         assert state.bigpicture_state.real_data
     }
+}
+
+test "gui service notices localize by code with detail fallback" {
+    // Static code: full localized sentence, message not echoed.
+    assert service_notice("es", "blu_required", "BLU required xyz")
+        == "Esta función requiere una membresía BLU."
+    assert service_notice("en", "blu_required", "BLU required xyz")
+        == "This feature requires a BLU membership."
+    // es-419 normalizes to Spanish like the tables.
+    assert service_notice("es-419", "offline", "offline xyz")
+        .contains("sin conexión")
+    // Detail code: localized frame, English detail preserved.
+    assert service_notice("es", "io_error", "Cannot read '/x': denied")
+        == "La operación de archivo falló: Cannot read '/x': denied"
+    // Unknown code and plain ok pass the message through.
+    assert service_notice("es", "some_new_code", "raw message")
+        == "raw message"
+    assert service_notice("es", "ok", "All done.") == "All done."
+    // Host literal keys resolve in Spanish with args.
+    assert notice_in(
+        "es", "String_HostInstanceDeletedFormat", "{0} deleted.",
+        ["Juego"]) == "Juego eliminado."
+    assert notice_in(
+        "en", "String_HostInstanceDeletedFormat", "{0} deleted.",
+        ["Game"]) == "Game deleted."
 }

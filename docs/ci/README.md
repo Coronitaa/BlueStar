@@ -10,8 +10,8 @@ copiarlos a `.github/workflows/`, y eso es decisión explícita de Valen
 
 | Archivo | Qué corre | ¿Publica algo? |
 |---|---|---|
-| `blood-migration.yml` | `blood check/test/lint/build` + smoke en Linux x64 y arm64; Windows x64 experimental (`continue-on-error`) | No. `contents: read` |
-| `package-blood.yml` | Empaqueta portables linux-x64, linux-arm64 (tar.gz + AppImage) y win-x64 experimental (zip portable + Setup Inno, con smoke de instalación silenciosa), con el motor Rust e Inno Setup 6.7.3 pineados | No crea releases; sube artefactos del run. `contents: read`. **Ojo: al activarlo, cualquier push de tag `v*` dispara el empaquetado** |
+| `blood-migration.yml` | `blood check/test/lint/build` + smoke en Linux x64 y arm64 (con wgpu-native pineado instalado antes de compilar, vía BA); Windows x64 experimental (`continue-on-error`) | No. `contents: read` |
+| `package-blood.yml` | Empaqueta portables linux-x64, linux-arm64 (tar.gz + AppImage) y win-x64 experimental (zip portable + Setup Inno, con smoke de instalación silenciosa), con el motor Rust, Inno Setup 6.7.3 y wgpu-native v29.0.1.1 (sha256, x64+aarch64) pineados; el smoke Linux exige `wgpu_lib_packaged=1`, `lib/libwgpu_native.so` y dependencia DT_NEEDED en el binario | No crea releases; sube artefactos del run. `contents: read`. **Ojo: al activarlo, cualquier push de tag `v*` dispara el empaquetado** |
 | `catalog-sync.yml` | Genera el snapshot del catálogo Steam con el generador Blood y lo sube a la release `catalog-latest` de `Coronitaa/BlueStar-Catalog` | **Sí, automático**: cron domingo 04:00 UTC, `contents: write` |
 | `community-stats-sync.yml` | Genera `community-stats.json` y lo sube a la misma release `catalog-latest` | **Sí, automático**: cron diario 06:00 UTC, `contents: write` |
 
@@ -55,7 +55,13 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
 2. **`package-blood.yml`** (artefactos, sin release):
    - Copiar a `.github/workflows/package-blood.yml`.
    - Probar primero con *Run workflow*, **no** con un tag: revisar los
-     artefactos `bluestar-blood-linux-*` / `bluestar-blood-win-x64`.
+     artefactos `bluestar-blood-linux-*` / `bluestar-blood-win-x64` y
+     que el `VERSION` del tar.gz Linux diga `wgpu_lib_packaged=1`.
+   - En la primera corrida verificar también los dev packages de la
+     GUI (Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig, ver
+     `docs/GUI_BUILD_LINUX.md`): el workflow solo instala
+     `unzip`/`binutils`/deps de AppImage y asume el resto de la
+     imagen del runner; si faltan, agregarlos explícitos.
    - Recién cuando el portable convenza, dejar que los tags `v*` lo
      disparen solos.
 3. **`community-stats-sync.yml`** y **`catalog-sync.yml`** (publican):
@@ -85,8 +91,9 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
   2026-12-31 y el toolchain se pide con `with: toolchain: stable`; el
   Rust stable en sí sigue siendo flotante por diseño.
 - **Motor Rust** (`Coronitaa/DepotDownloaderMod`): `ref:` pineado al
-  head de `feat/rust-rewrite` verificado el 2026-12-31
-  (`75969cfcc150aa506b60bc11ad7fbfb704d70ed2`). Para subirlo:
+  head de `feat/rust-rewrite` verificado el 2027-01-02
+  (`3a53a3dd2f11ffedda569e9b9d2ad2c4cab14762`, vía AV con login QR;
+  la vía BA subió los 6 pins que habían quedado en `75969cf`). Para subirlo:
   `git ls-remote https://github.com/Coronitaa/DepotDownloaderMod.git refs/heads/feat/rust-rewrite`
   y actualizar el pin en **los 4 workflows (6 jobs)**: desde la
   auditoría Z todos construyen la staticlib del motor. Actualizar
@@ -130,6 +137,22 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
   corrió**: los workflows siguen sin activar en `docs/ci/`, así que
   estos pines están verificados contra la receta y la VM, no
   contra un runner.
+- **wgpu-native en CI** (vía BA): los jobs Linux de
+  `blood-migration.yml` y `package-blood.yml` instalan wgpu-native
+  pineado antes de compilar/empaquetar, con
+  `sh blood/tools/build-gui-linux.sh --install-only`. El pin
+  (versión v29.0.1.1, asset y SHA-256 por arquitectura x86_64/
+  aarch64) vive solo en ese script; upstream no publica checksums,
+  así que actualizarlo es descargar el asset nuevo, auditarlo y
+  recién ahí cambiar versión + hashes en el script. Sin este paso
+  el binario compila sin renderer y el portable Linux sale con
+  `wgpu_lib_packaged=0` (GUI degradada, brecha de la vía AX);
+  `package-blood.yml` además pasa `WGPU_LIB=/usr/local/lib/libwgpu_native.so`,
+  `--require-wgpu` al empaquetador y verifica
+  `wgpu_lib_packaged=1` + `lib/libwgpu_native.so` en el smoke, así
+  un artefacto sin wgpu hace fallar el job en vez de salir en
+  silencio. Windows sigue sin empaquetar `wgpu_native.dll` hasta
+  el `dumpbin` real.
 - **Licencias en CI**: `package-blood.yml` pasa `--strict-licenses`
   (Linux) y `-StrictLicenses` (Windows); los textos completos de
   wgpu-native y WebView2Loader están vendorizados en

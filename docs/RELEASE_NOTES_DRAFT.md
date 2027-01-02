@@ -75,8 +75,10 @@ nunca por argumentos).
   expone HWND para embeberlo), no hay drag-and-drop de archivos
   del sistema operativo ni raise de ventana al clickear un
   protocolo con la app ya abierta.
-- Login QR de Steam por CLI (`steam login --qr`, begin verificado
-  en vivo; el escaneo real queda en el checklist) y captcha de
+- Login QR de Steam por CLI (`steam login --qr`) y desde la GUI
+  (Settings → Advanced → Steam account, QR pintado en canvas con
+  cancelación; begin verificado en vivo, el escaneo real queda
+  en el checklist) y captcha de
   login sin respuesta posible por diseño del protocolo (exit 5
   sugiriendo QR). La password de branch y las claves se tipean
   enmascaradas (caret/undo degradados al insertar en el medio).

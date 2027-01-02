@@ -55,8 +55,8 @@
 /// over the engine's Steam CM session (PICS, key, request code,
 /// CDN), anonymous by default or with the configured account
 /// (settings `steamAccount` / `BLUESTAR_STEAM_ACCOUNT`, username
-/// only; the engine owns password/token/Guard, QR login stays
-/// unimplemented there). `steam login|logout|status` delegate
+/// only; the engine owns password/token/Guard, QR login streams
+/// its challenge). `steam login|logout|status` delegate
 /// to the same engine program (`-login-only`/`-logout`/
 /// `-auth-status`); without it they answer honest errors and
 /// never claim authentication or token deletion. Workshop

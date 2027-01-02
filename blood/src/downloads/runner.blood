@@ -13,8 +13,8 @@
 /// base / depot key as optional overrides (fixture/LanCache).
 /// Without an engine program the CLI keeps answering `not_ported`
 /// instead of pretending. Account auth runs through the engine
-/// (username only from BlueStar; QR login stays unimplemented in
-/// the engine, exit 4) and Workshop pubfile downloads share the
+/// (username only from BlueStar; QR login streams the engine
+/// challenge, vía AV) and Workshop pubfile downloads share the
 /// sidecar supervisor (vía AS). Manifest providers (DepotBox/Hubcap/ManifestHub)
 /// belong to that depot path in .NET too — a direct archive never
 /// consults them.
