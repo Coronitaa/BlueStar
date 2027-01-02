@@ -84,6 +84,12 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   La ventana es separada (embedding bloqueado: `ui` no expone
   HWND); registrar foco/z-order, no exigir paridad. Login Steam
   persiste tras reiniciar (perfil `webview` en el data dir).
+- [ ] Login QR (vía AV): `steam login --qr --remember` muestra el
+  QR en terminal; escanearlo con la app de Steam y confirmar.
+  Pasa si autentica, persiste la cuenta aprendida y una descarga
+  con cuenta funciona después (scope del token para CM); falla si
+  el QR no escanea, expira sin rotar, o el logon CM rechaza el
+  token. La challenge URL no debe quedar en logs ni settings.
 - [ ] Cookies: sesión Steam en cliente CEF/Edge/Brave/Chrome y
   perfil WebView vacío → abrir Store entra logueado sin tipear
   (import AF-2) o pide login manual en caso v20 app-bound. Nunca

@@ -194,6 +194,10 @@ pub struct ProgressEvent {
     /// by contract: account/branch/message, never a password or
     /// token). Empty for byte-bearing events.
     pub detail: str = ""
+    /// QR challenge (vía AV): secret ephemeral, display only.
+    /// Never in detail/history/logs.
+    pub challenge_url: str = ""
+    pub qr_ascii: str = ""
 }
 
 pub fn empty_event(kind: str) -> ProgressEvent {
@@ -209,6 +213,8 @@ pub fn empty_event(kind: str) -> ProgressEvent {
         chunks_skipped: 0,
         files_completed: 0,
         detail: "",
+        challenge_url: "",
+        qr_ascii: "",
     }
 }
 
@@ -314,7 +320,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 pub fn is_auth_event(kind: str) -> bool {
     match kind {
         "auth" | "auth_required" | "guard_required"
-        | "captcha_required" | "authenticated" | "login_required" => true
+        | "captcha_required" | "authenticated" | "login_required" | "qr_challenge" => true
         _ => false
     }
 }
@@ -379,6 +385,12 @@ pub fn parse_progress_line(line: str) -> Option<ProgressEvent> {
                     }
                     "message" | "detail" => {
                         event.detail = bluestar.storage.as_str(role, key, pair.value)?
+                    }
+                    "challenge_url" => {
+                        event.challenge_url = bluestar.storage.as_str(role, key, pair.value)?
+                    }
+                    "qr_ascii" => {
+                        event.qr_ascii = bluestar.storage.as_opt_str(role, key, pair.value)? ?? ""
                     }
                     "account" | "username" | "branch" => {
                         let named = bluestar.storage.as_str(role, key, pair.value)?
@@ -463,10 +475,10 @@ pub fn map_error(result: SidecarResult) -> str {
             }
             let code = result.exit_code ?? 1
             if code == 4 {
-                return "Depot engine cannot run this download yet (exit 4, not implemented in the engine: QR login is not supported, use account login with a username; a protected branch also needs its branch password)${detail}"
+                return "Depot engine cannot run this download yet (exit 4, not implemented in this engine build; a protected branch also needs its branch password)${detail}"
             }
             if code == 5 {
-                return "Steam account authentication failed (exit 5: credentials, Steam Guard, rate limit, or a captcha this path cannot answer; in sidecar mode the engine needs a saved refresh token or DDM_PASSWORD/DDM_PASSWORD_FILE, plus DDM_GUARD_CODE when Steam asks)${detail}"
+                return "Steam account authentication failed (exit 5: credentials, Steam Guard, rate limit, or a captcha the password path cannot answer — try QR login; in sidecar mode the engine needs a saved refresh token or DDM_PASSWORD/DDM_PASSWORD_FILE, plus DDM_GUARD_CODE when Steam asks)${detail}"
             }
             if code == 2 {
                 return "Depot engine rejected its configuration (exit 2)${detail}"
@@ -1109,6 +1121,9 @@ pub struct EngineAuthResult {
     pub session_file: str
     pub accounts: Vec<EngineAuthAccount>
     pub stderr_tail: str
+    /// Last QR challenge seen (secret ephemeral, display only).
+    pub challenge_url: str = ""
+    pub qr_ascii: str = ""
 }
 
 pub fn empty_engine_auth_result() -> EngineAuthResult {
@@ -1129,6 +1144,8 @@ pub fn empty_engine_auth_result() -> EngineAuthResult {
         session_file: "",
         accounts: [],
         stderr_tail: "",
+        challenge_url: "",
+        qr_ascii: "",
     }
 }
 
@@ -1153,6 +1170,13 @@ pub fn engine_auth_args(
                 args.push("-username")
                 args.push(name.clone())
             }
+            if remember {
+                args.push("-remember-password")
+            }
+        }
+        "qr" => {
+            args.push("-login-only")
+            args.push("-qr")
             if remember {
                 args.push("-remember-password")
             }
@@ -1334,6 +1358,10 @@ pub fn parse_engine_auth_line(line: str) -> Option<EngineAuthResult> {
                         bluestar.storage.as_str(role, key, pair.value)?
                     "accounts" => result.accounts =
                         parse_engine_auth_accounts(role, pair.value)?
+                    "challenge_url" => result.challenge_url =
+                        bluestar.storage.as_str(role, key, pair.value)?
+                    "qr_ascii" => result.qr_ascii =
+                        bluestar.storage.as_opt_str(role, key, pair.value)? ?? ""
                     _ => {
                         let skipped = pair.value
                         bluestar.storage.skip_value(role, mut skipped)?
@@ -1348,7 +1376,7 @@ pub fn parse_engine_auth_line(line: str) -> Option<EngineAuthResult> {
     }
     match parsed {
         .Some(value) => match value.event {
-            "login" | "logout" | "auth_status" => .Some(value)
+            "login" | "logout" | "auth_status" | "qr_challenge" => .Some(value)
             _ => .None
         }
         .None => .None
@@ -1427,6 +1455,196 @@ pub fn run_engine_auth(
             move result
         }
     }
+}
+
+/// Streaming QR login (`-login-only -qr --json-progress`): the
+/// challenge must reach the user while the engine polls, so this
+/// spawns with `spawn_io` and drains stdout line by line, calling
+/// `on_challenge(challenge_url, qr_ascii)` on every rotation.
+/// The challenge URL is a short-lived secret: display only, never
+/// in stderr_tail/history. Account secrets never travel (QR needs
+/// none). Timeout 0 leaves the engine login deadline in charge;
+/// on timeout the child is asked to cancel, then killed.
+pub fn run_engine_auth_qr(
+    program: str,
+    remember: bool,
+    extra_env: Vec<str>,
+    timeout_ms: u64,
+    on_challenge: (str, str) -> () from { on_challenge },
+) -> EngineAuthResult needs { std.sys.Process, std.sys.Clock } {
+    let result = empty_engine_auth_result()
+    if program.trim().len() == 0 {
+        result.spawn_error = .Some("Depot engine QR login has no program to run.")
+        return move result
+    }
+    let started_ms = now_ms()
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: engine_auth_args("qr", .None, remember),
+        cwd: "",
+        env: .Some(engine_auth_env(extra_env, false)),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let child = match (try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    })) {
+        .Ok(value) => value
+        .Err(error) => {
+            result.spawn_error = .Some(
+                "cannot start depot engine '${program}': ${error}")
+            return move result
+        }
+    }
+    let pending = ""
+    let stderr_text = ""
+    let stdout_eof = false
+    let cancel_sent_ms: Option<u64> = .None
+    let challenges: Vec<str> = []
+    loop {
+        let now = now_ms()
+        if timeout_ms > 0 && now >= started_ms + timeout_ms
+            && cancel_sent_ms is .None {
+            match (try child.write_all(std.bytes.of_str("cancel\n"))) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            cancel_sent_ms = .Some(now)
+        }
+        if cancel_sent_ms is .Some(sent_ms) && now >= sent_ms + 2000 {
+            match (try child.try_wait()) {
+                .Ok(.Some(status)) => {
+                    match status {
+                        .Code { code } => result.exit_code = .Some(code.to_u64())
+                        .Signal { number } => result.signal = .Some(number.to_u64())
+                        .Unknown => {}
+                    }
+                    std.sys.IoChild.abort(move child)
+                    break
+                }
+                _ => {
+                    std.sys.IoChild.abort(move child)
+                    break
+                }
+            }
+        }
+        if stdout_eof {
+            match (try child.wait_within(50000000)) {
+                .Ok(.Some(status)) => {
+                    match status {
+                        .Code { code } => result.exit_code = .Some(code.to_u64())
+                        .Signal { number } => result.signal = .Some(number.to_u64())
+                        .Unknown => {}
+                    }
+                    match (try std.sys.IoChild.close(move child)) {
+                        .Ok(output) => {
+                            for line in "${pending}${output.stdout}".lines() {
+                                if parse_engine_auth_line(line) is .Some(event) {
+                                    if event.event == "qr_challenge" {
+                                        result.challenge_url = event.challenge_url.clone()
+                                        result.qr_ascii = event.qr_ascii.clone()
+                                        challenges.push(event.challenge_url.clone())
+                                        on_challenge(event.challenge_url, event.qr_ascii)
+                                    } else {
+                                        result.event = event.event.clone()
+                                        result.account = event.account.clone()
+                                        result.steam_id = event.steam_id
+                                        result.via = event.via.clone()
+                                        result.token_saved = event.token_saved
+                                        result.session_file = event.session_file.clone()
+                                    }
+                                }
+                            }
+                            if output.stderr.len() > 0 {
+                                stderr_text = bounded_tail(
+                                    "${stderr_text}${output.stderr}", 8192)
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                    break
+                }
+                .Ok(.None) => continue
+                .Err(_) => {
+                    std.sys.IoChild.abort(move child)
+                    break
+                }
+            }
+        }
+        let buf = std.bytes.Bytes.new()
+        match (try child.read_stdout_within(mut buf, 50000000)) {
+            .Ok(0) => stdout_eof = true
+            .Ok(_) => {
+                pending = "${pending}${std.text.from_utf8_lossy(buf.view_of())}"
+                loop {
+                    let at: Option<u64> = try { .Some(pending.find("\n")?) } catch {
+                        std.NotFound { .. } => .None
+                    }
+                    if at is .None {
+                        break
+                    }
+                    let cut = at ?? 0
+                    let line = pending[0..cut].clone()
+                    pending = pending[cut + 1..pending.len()].clone()
+                    if parse_engine_auth_line(line) is .Some(event) {
+                        if event.event == "qr_challenge" {
+                            result.challenge_url = event.challenge_url.clone()
+                            result.qr_ascii = event.qr_ascii.clone()
+                            challenges.push(event.challenge_url.clone())
+                            on_challenge(event.challenge_url, event.qr_ascii)
+                        } else {
+                            result.event = event.event.clone()
+                            result.account = event.account.clone()
+                            result.steam_id = event.steam_id
+                            result.via = event.via.clone()
+                            result.token_saved = event.token_saved
+                            result.session_file = event.session_file.clone()
+                        }
+                    }
+                }
+                if pending.len() > 1048576 {
+                    pending = bounded_tail(pending, 4096)
+                }
+            }
+            .Err(error) => {
+                if !(error.kind is .TimedOut) {
+                    match (try child.try_wait()) {
+                        .Ok(.Some(_)) => stdout_eof = true
+                        _ => {
+                            std.sys.IoChild.abort(move child)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let err_buf = std.bytes.Bytes.new()
+        match (try child.read_stderr_within(mut err_buf, 0)) {
+            .Ok(n) => {
+                if n > 0 {
+                    stderr_text = bounded_tail(
+                        "${stderr_text}${std.text.from_utf8_lossy(err_buf.view_of())}",
+                        8192,
+                    )
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    // Challenge URLs must never survive in the returned tail.
+    let clean = stderr_text.trim().clone()
+    for url in challenges {
+        if url.len() > 0 {
+            clean = std.text.join(clean.split(url), "<redacted>")
+        }
+    }
+    result.stderr_tail = bounded_tail(clean, 512)
+    move result
 }
 
 /// A `std.sys.Process` that spawns nothing: for tests and hosts
@@ -1678,14 +1896,14 @@ test "error mapping is structured per exit code" {
     assert map_error(base).contains("connection refused")
     base.exit_code = .Some(4)
     assert map_error(base).contains("exit 4")
-    assert map_error(base).contains("not implemented in the engine")
+    assert map_error(base).contains("not implemented in this engine build")
     base.exit_code = .Some(5)
     assert map_error(base).contains("exit 5")
     assert map_error(base).contains("authentication failed")
     assert map_error(base).contains("captcha")
     assert map_error(base).contains("DDM_PASSWORD")
     base.exit_code = .Some(4)
-    assert map_error(base).contains("QR login is not supported")
+    assert map_error(base).contains("not implemented in this engine build")
     base.exit_code = .Some(2)
     assert map_error(base).contains("exit 2")
     base.exit_code = .None
@@ -1821,6 +2039,24 @@ test "engine auth args/env/parse: username only, secrets scoped" {
         "-auth-status", "--json-progress",
     ]
     assert engine_auth_args("bogus", .None, false).len() == 0
+    assert engine_auth_args("qr", .None, true) == [
+        "-login-only", "-qr", "-remember-password", "--json-progress",
+    ]
+    let challenge = parse_engine_auth_line(
+        "{\"event\":\"qr_challenge\",\"challenge_url\":\"https://s.team/q/abc\",\"qr_ascii\":\"██\"}")
+    if challenge is .Some(event) {
+        assert event.event == "qr_challenge"
+        assert event.challenge_url == "https://s.team/q/abc"
+        assert event.qr_ascii == "██"
+    } else {
+        assert false
+    }
+    let progress_challenge = parse_progress_line(
+        "{\"event\":\"qr_challenge\",\"challenge_url\":\"https://s.team/q/abc\",\"qr_ascii\":null}")
+    assert progress_challenge is .Some(event) && event.kind == "qr_challenge"
+    assert progress_challenge is .Some(event)
+        && event.challenge_url == "https://s.team/q/abc"
+    assert is_auth_event("qr_challenge")
     // Env: account secrets only for login; depot/branch secrets
     // never; sidecar marker always, inherited one replaced.
     let extra: Vec<str> = [

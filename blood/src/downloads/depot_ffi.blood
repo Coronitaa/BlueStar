@@ -303,6 +303,12 @@ pub fn parse_ffi_event(line: str) -> Option<bluestar.downloads.depot_sidecar.Pro
                     "message" | "detail" => {
                         event.detail = bluestar.storage.as_str(role, key, pair.value)?
                     }
+                    "challenge_url" => {
+                        event.challenge_url = bluestar.storage.as_str(role, key, pair.value)?
+                    }
+                    "qr_ascii" => {
+                        event.qr_ascii = bluestar.storage.as_opt_str(role, key, pair.value)? ?? ""
+                    }
                     "account" | "username" | "branch" => {
                         let named = bluestar.storage.as_str(role, key, pair.value)?
                         if event.detail.len() == 0 {
@@ -342,8 +348,8 @@ pub fn map_ffi_error(code: i32, detail: str) -> str {
         0 => ""
         2 => "Depot engine rejected its configuration (FFI exit 2)${suffix}"
         3 => "Depot download cancelled${suffix}"
-        4 => "Depot engine cannot run this download yet (FFI exit 4, not implemented in the engine: QR login is not supported, use account login with a username; account/Workshop fields need an engine build that exposes them)${suffix}"
-        5 => "Steam account authentication failed (FFI exit 5: credentials, Steam Guard, rate limit, or a captcha this path cannot answer; the engine needs a saved refresh token or its password environment)${suffix}"
+        4 => "Depot engine cannot run this download yet (FFI exit 4, not implemented in this engine build; account/Workshop/QR fields need an engine build that exposes them)${suffix}"
+        5 => "Steam account authentication failed (FFI exit 5: credentials, Steam Guard, rate limit, or a captcha this path cannot answer — try QR login; the engine needs a saved refresh token or its password environment)${suffix}"
         _ => "Depot engine failed (FFI exit ${code})${suffix}"
     }
 }
@@ -850,10 +856,10 @@ test "ffi error and outcome mapping per return code" {
     assert map_ffi_error(1, "GET chunk: refused").contains("refused")
     assert map_ffi_error(2, "request sin output_dir").contains("FFI exit 2")
     assert map_ffi_error(3, "cancelado").contains("cancelled")
-    assert map_ffi_error(4, "").contains("not implemented in the engine")
+    assert map_ffi_error(4, "").contains("not implemented in this engine build")
     assert map_ffi_error(5, "").contains("authentication failed")
     assert map_ffi_error(5, "").contains("captcha")
-    assert map_ffi_error(4, "").contains("QR login is not supported")
+    assert map_ffi_error(4, "").contains("not implemented in this engine build")
     assert map_ffi_error(9, "").contains("FFI exit 9")
     let none: Option<bluestar.downloads.depot_sidecar.SidecarControl> = .None
     assert outcome_for(0, true, false, none) is .Completed

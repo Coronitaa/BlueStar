@@ -219,7 +219,7 @@ second window or installing headless in parallel.
 | `mods loader-toggle <ref> --loader bepinex\|ue4ss --on\|--off [--dry-run]` | Enable/disable without uninstalling: renames only the entrypoint proxy (`winhttp.dll` / `dwmapi.dll`) to/from `<entrypoint>.disabled`; mods and config stay untouched. Idempotent; refuses when both names exist. |
 | `workshop info <publishedFileId>` | Workshop item details. No BLU required. |
 | `workshop support <appId>` | Whether the app has workshop support. No BLU required. |
-| `steam login <username> [--remember] [--dry-run]` | Authenticate through the depot engine (`-login-only -username <username>`): the engine verifies the session (saved refresh token, or `DDM_PASSWORD`/`DDM_PASSWORD_FILE` plus `DDM_GUARD_CODE`; password never in argv/logs/settings) and saves its refresh token; only then BlueStar persists the username/remember choice. Without an engine program or with an old engine rejecting the mode, an honest error and nothing is persisted. `--qr` answers `not_ported`: the engine has no QR login. `--dry-run` executes and writes nothing. |
+| `steam login <username> [--remember] [--dry-run]` | Authenticate through the depot engine (`-login-only -username <username>`): the engine verifies the session (saved refresh token, or `DDM_PASSWORD`/`DDM_PASSWORD_FILE` plus `DDM_GUARD_CODE`; password never in argv/logs/settings) and saves its refresh token; only then BlueStar persists the username/remember choice. Without an engine program or with an old engine rejecting the mode, an honest error and nothing is persisted. `steam login --qr [--remember] [--dry-run]` instead scans with the Steam app: the QR challenge (ASCII + URL) prints live to stderr (a `qr_challenge` JSON line there in `--json` mode), the account is learned from the engine's confirmation, and only then persisted. The challenge URL is a short-lived secret: shown, never logged or persisted. `--dry-run` executes and writes nothing. |
 | `steam logout [--dry-run]` | Clear the configured account and ask the engine (`-logout -username <account>`) to delete its saved refresh token and guard data; downloads go back to anonymous. If the engine is missing or rejects/fails, the local account still clears but the answer is a declared partial logout (exit 1, token not deleted). Nothing is revoked on Steam's side. |
 | `steam status` | Configured account (or anonymous), remember choice, engine presence, and the engine session store state (`-auth-status`, local, no network: saved-token/guard presence and SteamID, never values). Token presence is local only, not validated against Steam; without a usable engine the local config still answers with the reason. |
 
@@ -299,7 +299,7 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
   (or `BLUESTAR_DEPOT_ENGINE`, or `BLUESTAR_DEPOT_FFI=1`); without it
   they answer `not_ported`. Account auth delegates to the engine
   program's `-login-only`/`-logout`/`-auth-status` modes (the FFI
-  opt-in exposes none of them); QR login is not supported by the
-  engine.
+  opt-in exposes none of them); QR login (`steam login --qr`) streams
+  the challenge from the engine program.
 - Aliases: `instance`/`games` for `instances list|show|launch`,
   `instances remove` for `delete`, `shortcut add`, `--help`, `--version`.
