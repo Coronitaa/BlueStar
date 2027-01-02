@@ -11,9 +11,10 @@ BlueStar cli                 start the interactive REPL
 BlueStar --cli ...           same as `cli`
 ```
 
-On Windows, run it from a terminal; the GUI executable attaches to the
-parent console in CLI mode. Because `BlueStar.exe` is a Windows GUI-subsystem
-binary (`WinExe`), pipe stdout in PowerShell (for example
+On Windows, run it from a terminal. Whether the Blood binary attaches to
+the parent console in CLI mode and behaves as a GUI-subsystem (`WinExe`)
+binary is still pending verification on real Windows (see
+`docs/WINDOWS_TEST_CHECKLIST.md`); until then, pipe stdout in PowerShell (for example
 `BlueStar.exe cli doctor --json | Out-String` or `| ConvertFrom-Json`) so the
 shell waits for the command to finish and captures `$LASTEXITCODE`. Internal
 download engine output and logs are isolated from stdout, so `--json` remains
@@ -44,7 +45,8 @@ Without `--json` the same commands print short human-readable text.
 - Mutating commands accept `--dry-run` and change nothing when it is set.
 - Destructive commands (`instances delete`, `emulator uninstall`,
   `mods uninstall`, `dlc install`, `dlc uninstall`,
-  `refix update-outdated`) require `--yes`. Without it they fail with
+  `refix update-outdated`, `refix suite-uninstall`, `updates install`,
+  `fixes uninstall`, `modpack delete`) require `--yes`. Without it they fail with
   `confirmation_required` and change nothing.
 - Secrets are never accepted as arguments and never printed. The BLU code
   is read from stdin or the `BLUESTAR_BLU_CODE` environment variable.
@@ -75,7 +77,9 @@ fails with the list of candidates.
 |---|---|
 | `instances list [--search <text>] [--status <status>]` | List instances, optionally filtered. |
 | `instances show <ref>` | Full instance details. |
-| `instances launch <ref> [--profile <id>] [--wait] [--allow-multiple] [--dry-run]` | Launch a game. `--profile` activates that ReFix profile (save swap) after the launch plan validates and before spawn; an unknown profile fails before anything is touched. Without `--wait` the command returns at once and playtime is only tracked while a BlueStar process waits; use `--wait` for scripts. `--allow-multiple` starts another copy of a running game. |
+| `instances launch <ref> [--profile <id>] [--wait] [--allow-multiple] [--dry-run]` | Launch a game. `--profile` activates that ReFix profile (save swap) after the launch plan validates and before spawn; an unknown profile fails before anything is touched. Without `--wait` the command returns at once and playtime is only tracked while a BlueStar process waits; use `--wait` for scripts. `--allow-multiple` is accepted but currently decorative: the
+  already-running check is not wired yet, so it does not reliably start
+  another copy of a running game. |
 | `instances clone <ref> --name <new name> [--dry-run]` | Clone an instance entry. |
 | `instances delete <ref> --yes [--delete-files] [--dry-run]` | Remove from the library. Files stay unless `--delete-files` is set; that refuses to delete the home directory or a filesystem root. |
 | `instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]` | Import an existing game folder. |
@@ -149,6 +153,7 @@ login is not supported by the engine (exit 4).
 | `refix profiles <ref>` | ReFix profiles for the instance: game/importable split, active profile, save entries and per-profile `sync.ini` metadata (`lastHash`, `lastSync`, `lastRemoteHash`, `lastRemoteTag`; Steam ids redacted). Root is the `ReFix` sibling of the BlueStar app-data dir, as in .NET. |
 | `refix profile-create --name <name> [--dry-run]` | Create a ReFix profile. |
 | `refix profile-rename <profileId> --name <name> [--dry-run]` | Rename a ReFix profile (only `Name` in `profile.ini`; id, saves and pointers untouched, active profile included). Same surface as the GUI rename in the Emulator tab. |
+| `refix profile-delete <profileId> --yes [--dry-run]` | Delete a ReFix profile and its stashed saves (`Profiles/<id>` whole). `--yes` confirms; refused while `profiles.ini`/`saves.ini` still reference the id (active/default/live saves) -- activate another profile first. Same surface as the GUI delete in the Emulator tab. |
 | `refix profile-activate <ref> <profileId> [--dry-run]` | Activate a profile with a transactional save swap. |
 | `refix profile-import <ref> <profileId> [--dry-run]` | Assign an existing profile to the instance. |
 | `refix profile-progress <ref> <profileId> [--spanish]` | Achievement/progress summary of one profile for the instance: `Profiles/<id>/Stats/<appid>/stats.ini` merged with the cached `Achievements/<appid>/` schema (Spanish first with `--spanish`), playtime, stat count and the profile's `sync.ini` metadata. Read-only, as in .NET (ReFix writes `stats.ini`/`sync.ini`); no Steam id is emitted. |
@@ -219,7 +224,7 @@ second window or installing headless in parallel.
 | `mods loader-toggle <ref> --loader bepinex\|ue4ss --on\|--off [--dry-run]` | Enable/disable without uninstalling: renames only the entrypoint proxy (`winhttp.dll` / `dwmapi.dll`) to/from `<entrypoint>.disabled`; mods and config stay untouched. Idempotent; refuses when both names exist. |
 | `workshop info <publishedFileId>` | Workshop item details. No BLU required. |
 | `workshop support <appId>` | Whether the app has workshop support. No BLU required. |
-| `steam login <username> [--remember] [--dry-run]` | Authenticate through the depot engine (`-login-only -username <username>`): the engine verifies the session (saved refresh token, or `DDM_PASSWORD`/`DDM_PASSWORD_FILE` plus `DDM_GUARD_CODE`; password never in argv/logs/settings) and saves its refresh token; only then BlueStar persists the username/remember choice. Without an engine program or with an old engine rejecting the mode, an honest error and nothing is persisted. `--qr` answers `not_ported`: the engine has no QR login. `--dry-run` executes and writes nothing. |
+| `steam login <username> [--remember] [--dry-run]` | Authenticate through the depot engine (`-login-only -username <username>`): the engine verifies the session (saved refresh token, or `DDM_PASSWORD`/`DDM_PASSWORD_FILE` plus `DDM_GUARD_CODE`; password never in argv/logs/settings) and saves its refresh token; only then BlueStar persists the username/remember choice. Without an engine program or with an old engine rejecting the mode, an honest error and nothing is persisted. `steam login --qr [--remember] [--dry-run]` instead scans with the Steam app: the QR challenge (ASCII + URL) prints live to stderr (a `qr_challenge` JSON line there in `--json` mode), the account is learned from the engine's confirmation, and only then persisted. The challenge URL is a short-lived secret: shown, never logged or persisted. `--dry-run` executes and writes nothing. |
 | `steam logout [--dry-run]` | Clear the configured account and ask the engine (`-logout -username <account>`) to delete its saved refresh token and guard data; downloads go back to anonymous. If the engine is missing or rejects/fails, the local account still clears but the answer is a declared partial logout (exit 1, token not deleted). Nothing is revoked on Steam's side. |
 | `steam status` | Configured account (or anonymous), remember choice, engine presence, and the engine session store state (`-auth-status`, local, no network: saved-token/guard presence and SteamID, never values). Token presence is local only, not validated against Steam; without a usable engine the local config still answers with the reason. |
 
@@ -291,7 +296,7 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
 - ReFix profiles can be listed/created/activated/imported from the
   CLI and selected at launch with `instances launch --profile <id>`;
   the GUI Detail Emulator tab has the same section (active profile,
-  achievement progress, create/activate/import; activation is
+  achievement progress, create/activate/import/rename; activation is
   refused while the game is running).
 - `catalog search`/`suggest`/`explore` answer from the local catalog
   (offline); `metadata`/`dlc`/`events`/`tags` query Steam live.
@@ -299,7 +304,9 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
   (or `BLUESTAR_DEPOT_ENGINE`, or `BLUESTAR_DEPOT_FFI=1`); without it
   they answer `not_ported`. Account auth delegates to the engine
   program's `-login-only`/`-logout`/`-auth-status` modes (the FFI
-  opt-in exposes none of them); QR login is not supported by the
-  engine.
+  opt-in exposes none of them); QR login (`steam login --qr`) streams
+  the challenge from the engine program.
+- The REPL works from a startup snapshot and does not refresh it;
+  restart it to see instances created by another process.
 - Aliases: `instance`/`games` for `instances list|show|launch`,
   `instances remove` for `delete`, `shortcut add`, `--help`, `--version`.

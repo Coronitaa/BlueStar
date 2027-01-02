@@ -3726,7 +3726,7 @@ pub fn classify_workshop_downloader_output(
         && text.contains("pubfile") || text.contains("exit 4") {
         return err(
             "not_ported",
-            "The depot engine build cannot download Workshop items (no CM/pubfile support; QR login is not supported either). Use a current DepotDownloaderMod engine beside the executable.",
+            "The depot engine build cannot download Workshop items (no CM/pubfile support). Use a current DepotDownloaderMod engine beside the executable.",
         )
     }
     err(
@@ -3832,7 +3832,7 @@ pub fn workshop_download_pubfile(
             if result.exit_code == .Some(4) {
                 fail err(
                     "not_ported",
-                    "The depot engine build cannot download Workshop items (exit 4, no CM/pubfile support; QR login is not supported either). Use a current DepotDownloaderMod engine beside the executable.",
+                    "The depot engine build cannot download Workshop items (exit 4, no CM/pubfile support). Use a current DepotDownloaderMod engine beside the executable.",
                 )
             }
             fail classify_workshop_downloader_output(detail)

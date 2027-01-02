@@ -4628,6 +4628,146 @@ pub fn rename_profile(
     }
 }
 
+/// True when any `section` entry in `doc` points at
+/// `profile_id` (case-insensitive value match).
+priv fn ini_section_references_profile(
+    doc: bluestar.core.ini.IniDocument,
+    section: str,
+    profile_id: str,
+    only_key: str,
+) -> bool {
+    let current = ""
+    for line in doc.lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            current = trimmed[1..trimmed.len() - 1].trim().clone()
+            continue
+        }
+        if !eq_ci(current, section) {
+            continue
+        }
+        if trimmed.contains("=") {
+            let index = trimmed.find("=") ?? 0
+            if only_key.len() > 0
+                && !eq_ci(trimmed[0..index].trim(), only_key) {
+                continue
+            }
+            let value = trimmed[index + 1..trimmed.len()].trim()
+            if eq_ci(value, profile_id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Deletes a profile (vía AW; no .NET counterpart -- the WPF
+/// manager never offered it): removes `Profiles/<id>` whole
+/// (profile.ini, stashed saves, avatar). Refuses while any
+/// pointer still references the id -- `profiles.ini`
+/// `[General]`/`[LastProfile]` (active for a game or the
+/// default) or `saves.ini` `[Owners]` (its saves are the live
+/// ones) -- so a delete can never strand live saves or leave a
+/// dangling active pointer; activate another profile first.
+/// The caller owns the confirmation and the game-running
+/// guard. A missing profile is `profile_not_found`, never a
+/// silent success.
+pub fn delete_profile(
+    separator: str,
+    root: str,
+    profile_id: str,
+) needs { std.sys.Fs } fails { SuiteError } {
+    validate_segment(profile_id, "profile id")?
+    if eq_ci(profile_id, "_pc") {
+        fail fail_with(
+            "profile_active",
+            "'_pc' is the PC-native saves sentinel, not a profile",
+        )
+    }
+    let profile_dir = under(
+        separator, root, "Profiles/${profile_id}",
+    )
+    if !path_exists(join(separator, profile_dir, "profile.ini")) {
+        fail fail_with(
+            "profile_not_found",
+            "profile.ini not found for profile '${profile_id}' under '${root}'",
+        )
+    }
+    match read_ini_doc_opt(under(separator, root, "profiles.ini"))? {
+        .Some(doc) => {
+            if ini_section_references_profile(doc, "General", profile_id, "LastProfile")
+                || ini_section_references_profile(
+                    doc, "LastProfile", profile_id, "") {
+                fail fail_with(
+                    "profile_active",
+                    "profile '${profile_id}' is still the active/default profile; activate another profile first",
+                )
+            }
+        }
+        .None => {}
+    }
+    match read_ini_doc_opt(under(separator, root, "saves.ini"))? {
+        .Some(doc) => {
+            if ini_section_references_profile(doc, "Owners", profile_id, "") {
+                fail fail_with(
+                    "profile_active",
+                    "profile '${profile_id}' still owns live saves; activate another profile first",
+                )
+            }
+        }
+        .None => {}
+    }
+    // Drop the profile's sync.ini section so a recreated id
+    // never inherits its hash/sync state; other sections and
+    // comments stay byte-preserved (UTF-8, no BOM, like ReFix).
+    match read_bytes_opt(under(separator, root, "sync.ini")) {
+        .Some(bytes) => {
+            let doc = bluestar.core.ini.parse(decode_ini_bytes(bytes)?)
+            let kept: Vec<str> = []
+            let dropping = false
+            let changed = false
+            for line in doc.lines {
+                let trimmed = line.trim()
+                if trimmed.starts_with("[") && trimmed.ends_with("]") {
+                    dropping = eq_ci(
+                        trimmed[1..trimmed.len() - 1].trim(), profile_id)
+                    if dropping {
+                        changed = true
+                    }
+                }
+                if !dropping {
+                    kept.push(line.clone())
+                }
+            }
+            if changed {
+                write_bytes(
+                    under(separator, root, "sync.ini"),
+                    std.bytes.of_str(
+                        bluestar.core.ini.IniDocument {
+                            lines: kept, newline: doc.newline,
+                        }.render()),
+                )?
+            }
+        }
+        .None => {}
+    }
+    match (try std.sys.Fs.remove_tree(profile_dir)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail fail_with(
+                "io_error",
+                "cannot delete profile '${profile_id}': ${error}",
+            )
+        }
+    }
+    if path_exists(profile_dir) {
+        fail fail_with(
+            "io_error",
+            "profile '${profile_id}' still exists after delete",
+        )
+    }
+}
+
 /// Outcome of activating a profile for one game.
 pub struct ActivateProfileOutcome {
     pub profile_id: str
@@ -8692,6 +8832,57 @@ test "rename profile patches only name in utf16 profile ini" {
         )).is_err()
         assert read_profiles("/", "/refix")?[0].name == "After"
         assert read_profiles("/", "/refix")?.len() == 1
+    }
+}
+
+test "delete profile removes tree and refuses live pointers" {
+    provide { std.sys.MemFs } {
+        let keep = create_profile(
+            "/", "/refix", "Keep", .None,
+            [41, 42, 43, 44, 45, 46, 47, 48], 1700000000,
+        )?
+        let drop = create_profile(
+            "/", "/refix", "Drop", .None,
+            [51, 52, 53, 54, 55, 56, 57, 58], 1700000000,
+        )?
+        // Active/default pointer refuses.
+        std.sys.Fs.write(
+            "/refix/profiles.ini",
+            std.bytes.of_str("[General]\nLastProfile = ${drop.id}\n"),
+        )?
+        assert (try delete_profile("/", "/refix", drop.id)).is_err()
+        assert read_profiles("/", "/refix")?.len() == 2
+        // Live-saves owner refuses too.
+        std.sys.Fs.write(
+            "/refix/profiles.ini",
+            std.bytes.of_str("[General]\nLastProfile = ${keep.id}\n"),
+        )?
+        std.sys.Fs.write(
+            "/refix/saves.ini",
+            std.bytes.of_str("[Owners]\nCoolGame = ${drop.id}\n"),
+        )?
+        assert (try delete_profile("/", "/refix", drop.id)).is_err()
+        // Unreferenced: whole tree goes, keep stays.
+        std.sys.Fs.write(
+            "/refix/saves.ini",
+            std.bytes.of_str("[Owners]\nCoolGame = ${keep.id}\n"),
+        )?
+        std.sys.Fs.write(
+            "/refix/sync.ini",
+            std.bytes.of_str("[${keep.id}]\nLastHash=keep\n\n[${drop.id}]\nLastHash=drop\n"),
+        )?
+        delete_profile("/", "/refix", drop.id)?
+        let sync_text = decode_ini_bytes(
+            std.sys.Fs.read("/refix/sync.ini")?)?
+        assert sync_text.contains("LastHash=keep")
+        assert !sync_text.contains("LastHash=drop")
+        let listed = read_profiles("/", "/refix")?
+        assert listed.len() == 1 && listed[0].id == keep.id
+        assert !path_exists("/refix/Profiles/${drop.id}")
+        // Missing and unsafe ids refuse, never silent success.
+        assert (try delete_profile("/", "/refix", drop.id)).is_err()
+        assert (try delete_profile("/", "/refix", "../evil")).is_err()
+        assert (try delete_profile("/", "/refix", "_pc")).is_err()
     }
 }
 

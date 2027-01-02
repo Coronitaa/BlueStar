@@ -820,6 +820,74 @@ pub fn motion_pref(theme: GuiTheme) -> ui.MotionPref {
     .Instant
 }
 
+/// Masked secret field (vía AW): `ui` 0.0.29 has no password
+/// field, so the scene only ever sees one bullet per scalar of
+/// the real value (`masked_display`) and edits come back as
+/// bullets plus whatever was typed/pasted literally;
+/// `masked_apply` diffs common prefix/suffix in scalars against
+/// the old display and splices the literal middle into the real
+/// value. Covers typing, paste, backspace/delete, selection
+/// replace and select-all. Honest limits: the engine resets
+/// caret/undo when the fed-back display differs after a middle
+/// insertion, a literal bullet inside the secret can make the
+/// diff attribute an edit to the wrong spot, and the length
+/// stays visible (standard for password fields).
+pub fn masked_display(real: str) -> str {
+    let out = ""
+    for _c in real.chars() {
+        out.push("•")
+    }
+    move out
+}
+
+pub fn masked_apply(real: str, edited_display: str) -> str {
+    let old: Vec<std.text.Char> = []
+    for _c in real.chars() {
+        old.push(std.text.Char(8226))
+    }
+    let edited: Vec<std.text.Char> = []
+    for c in edited_display.chars() {
+        edited.push(c)
+    }
+    let real_scalars: Vec<std.text.Char> = []
+    for c in real.chars() {
+        real_scalars.push(c)
+    }
+    let prefix: u64 = 0
+    loop {
+        if prefix >= old.len() || prefix >= edited.len() {
+            break
+        }
+        if old[prefix] != edited[prefix] {
+            break
+        }
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    loop {
+        if suffix >= old.len() - prefix
+            || suffix >= edited.len() - prefix {
+            break
+        }
+        if old[old.len() - 1 - suffix]
+            != edited[edited.len() - 1 - suffix] {
+            break
+        }
+        suffix += 1
+    }
+    let out = ""
+    for i in 0..prefix {
+        out.push_char(real_scalars[i])
+    }
+    for i in prefix..(edited.len() - suffix) {
+        out.push_char(edited[i])
+    }
+    for i in (real_scalars.len() - suffix)..real_scalars.len() {
+        out.push_char(real_scalars[i])
+    }
+    move out
+}
+
 /// Button tone for `themed_button`: Play is the aqua secondary
 /// (WPF Play button), Primary the style accent, Neutral the
 /// elevated surface, Danger the stop/delete red.
@@ -1637,6 +1705,24 @@ pub fn fixture_records() -> Vec<bluestar.storage.GameInstanceRecord> {
 
 pub fn fixture_cards() -> Vec<GameCard> {
     cards_from_instances(fixture_records(), [])
+}
+
+test "masked secret display and diff apply round trip edits" {
+    assert masked_display("") == ""
+    assert masked_display("abc") == "•••"
+    assert masked_display("á🎮b") == "•••"
+    // Type at the end, paste, backspace, middle delete,
+    // selection replace and select-all.
+    assert masked_apply("abc", "•••d") == "abcd"
+    assert masked_apply("", "pasted-key") == "pasted-key"
+    assert masked_apply("abc", "••") == "ab"
+    assert masked_apply("abcd", "•••") == "abc"
+    assert masked_apply("abcd", "••X•") == "abXd"
+    assert masked_apply("abcd", "new") == "new"
+    assert masked_apply("abcd", "") == ""
+    assert masked_apply("á🎮b", "•••!") == "á🎮b!"
+    // Unchanged display keeps the real value.
+    assert masked_apply("secret", masked_display("secret")) == "secret"
 }
 
 test "cards project the real storage fixtures with metadata and status" {

@@ -949,7 +949,8 @@ needs { std.sys.Clock, std.sys.Stdio } {
 /// that ignores the ask is killed after the configured grace, and
 /// the hard timeout takes the same path. Engine failures settle
 /// Failed with the structured sidecar error (exit code plus bounded
-/// stderr); exit 4 (not implemented in the engine, e.g. QR login)
+/// stderr); exit 4 (not implemented in the engine build, e.g.
+/// QR login without CM)
 /// and exit 5 (account authentication failed) are reported as
 /// such, never as success. Only the engine
 /// program is required: without a manifest override the engine

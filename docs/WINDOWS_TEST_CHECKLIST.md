@@ -61,6 +61,9 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   búsqueda/filtros, command palette, confirmaciones, import
   carpeta y ZIP, picker nativo (abrir/guardar/carpeta, cancelar),
   OpenFolder abre Explorer, CopyLogs deja texto en el portapapeles.
+- [ ] Hover/pressed en botones y cards, Play aqua solo en Ready
+  (Install accent, Stop danger), iconos de nav vectoriales,
+  animaciones con el toggle de Settings en vivo (vía AT).
 - [ ] Settings: idioma EN/ES persiste tras reinicio, tema BLU
   bloqueado sin membresía, download-dir por picker persiste.
   Divergencias conocidas: ToggleLanguage del sidebar no persiste;
@@ -84,6 +87,12 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   La ventana es separada (embedding bloqueado: `ui` no expone
   HWND); registrar foco/z-order, no exigir paridad. Login Steam
   persiste tras reiniciar (perfil `webview` en el data dir).
+- [ ] Login QR (vía AV): `steam login --qr --remember` muestra el
+  QR en terminal; escanearlo con la app de Steam y confirmar.
+  Pasa si autentica, persiste la cuenta aprendida y una descarga
+  con cuenta funciona después (scope del token para CM); falla si
+  el QR no escanea, expira sin rotar, o el logon CM rechaza el
+  token. La challenge URL no debe quedar en logs ni settings.
 - [ ] Cookies: sesión Steam en cliente CEF/Edge/Brave/Chrome y
   perfil WebView vacío → abrir Store entra logueado sin tipear
   (import AF-2) o pide login manual en caso v20 app-bound. Nunca
@@ -145,11 +154,22 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   progreso, crear/activar/importar/renombrar --también el activo--;
   activar con el juego abierto se rechaza, renombrar no).
   `cli refix profile-rename <id> --name X` refleja el mismo nombre.
+  Delete (vía AW): GUI eliminar un perfil no activo pide
+  confirmación inline y lo borra con sus saves; el activo no
+  ofrece delete y con el juego abierto se rechaza.
+  `cli refix profile-delete <id>` sin `--yes` pide confirmación
+  (exit 2), `--dry-run` no toca nada, y borrar el activo/default
+  o el dueño de saves vivos falla sin borrar.
   Artwork completo: `shortcuts add --steam` sin artwork local baja
   capsule/hero/logo/header/icono (PICS `clienticon`) con `_2x` y
   los 5 hosts, guarda en `instances/<id>/artworks/` y despliega en
   el grid; repetir no re-descarga (fuente `cache`). GUI: crear
   shortcut Steam desde Detail despliega el mismo artwork.
+- [ ] Campos enmascarados (vía AW): branch password en el modal
+  de instalación, código BLU y claves personales se ven como
+  bullets al tipear/pegar; backspace y pegar una clave larga
+  guardan el valor real (verificar con una clave descartable),
+  copiar el campo da bullets, nunca el secreto.
 - [ ] Clave DepotBox personal: Settings → Advanced, guardar y
   reiniciar: precedencia personal > env > bundled en pump de
   manifests y game fixes, sin aparecer en `settings.json`/logs.
@@ -199,6 +219,21 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   `pending_update.json` reconciliado al reabrir, restart manual
   indicado. Setup: descarga verificada + Setup silencioso detached
   que relanza la GUI. Digest que no coincide: rechaza, no aplica.
+
+## K2. Cuenta Steam / branch / Workshop (vía AS)
+
+- [ ] `steam status` sin cuenta: presencia local declarada no
+  validada, sin valores. `steam login` con cuenta de prueba:
+  Guard por app o código, token guardado 0600-equivalente, la
+  password nunca aparece en argv/logs; `steam logout` borra la
+  sesión local y el status lo refleja. `--qr` responde
+  `not_ported` honesto.
+- [ ] Descarga de una branch protegida con password por job
+  (diálogo GUI y `downloads start --branch`): password no
+  persiste ni se loguea; password incorrecta falla honesto.
+- [ ] Workshop depot tras gate BLU (legacy y depot moderno) con
+  cuenta y anónimo según corresponda; sin BLU, `blu_required`
+  antes de bajar nada.
 
 ## L. Cierre
 

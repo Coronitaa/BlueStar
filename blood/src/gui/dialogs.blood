@@ -155,9 +155,8 @@ pub struct InstallState {
     pub version_mode: str = "latest"
     pub branch: str = "public"
     /// Per-job branch password (vía AS): dialog memory only,
-    /// never persisted, logged or snapshotted. The `ui` kit has
-    /// no masked field, so it is visible while typing, like the
-    /// personal API key fields.
+    /// never persisted, logged or snapshotted; shown masked
+    /// while typing via `library.masked_display` (vía AW).
     pub branch_password: str = ""
     pub build_id: str = ""
     pub manifest_inputs: Vec<ManifestInput> = []
@@ -2207,7 +2206,8 @@ priv fn install_text(mut s: State, field: str, value: str) {
     } else if field == "branch" {
         s.stack[index].install.branch = value.clone()
     } else if field == "branch_password" {
-        s.stack[index].install.branch_password = value.clone()
+        s.stack[index].install.branch_password = bluestar.gui.library.masked_apply(
+            s.stack[index].install.branch_password, value)
     } else if field == "build_id" {
         s.stack[index].install.build_id = value.clone()
     } else if field == "username" {
@@ -2527,11 +2527,21 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 {
                     return s.last_effect.clone()
                 }
-                // BLU: máximo 64 como el input de Settings.
-                s.stack[index].input_value = if s.stack[index].kind == .BluActivation
-                    && value.len() > 64
-                {
-                    value[0..64].clone()
+                // BLU: masked display (vía AW); the 64 cap
+                // applies to the real code, scalar-safe.
+                s.stack[index].input_value = if s.stack[index].kind == .BluActivation {
+                    let real = bluestar.gui.library.masked_apply(
+                        s.stack[index].input_value, value)
+                    let capped = ""
+                    let count: u64 = 0
+                    for c in real.chars() {
+                        if count >= 64 {
+                            break
+                        }
+                        capped.push_char(c)
+                        count += 1
+                    }
+                    capped
                 } else {
                     value.clone()
                 }
@@ -2884,7 +2894,11 @@ priv fn draw_install_field(
     v.field(
         "install-${field}",
         label_fallback,
-        value,
+        if field == "branch_password" {
+            bluestar.gui.library.masked_display(value)
+        } else {
+            value.clone()
+        },
         ui.FieldSpec { w: .Fixed { pt: 320.0 } },
         |move value| .InstallText { field: field_name.clone(), value: move value },
     )
@@ -3164,7 +3178,11 @@ priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
             v.field(
                 "dialog-input",
                 placeholder,
-                d.input_value,
+                if d.kind == .BluActivation {
+                    bluestar.gui.library.masked_display(d.input_value)
+                } else {
+                    d.input_value.clone()
+                },
                 ui.FieldSpec { w: .Fixed { pt: 320.0 } },
                 |move value| .TextChanged { value: move value },
             )
@@ -3696,6 +3714,12 @@ test "dialogs install advanced custom branch build manifest identity shortcuts f
     let _ = on(mut s, .SelectItem(custom))
     let _ = on(mut s, .InstallText { field: "branch", value: "beta" })
     let _ = on(mut s, .InstallText { field: "branch_password", value: "branch-secret-1" })
+    // Masked (vía AW): typing over the bullet display appends
+    // to the real value, never stores bullets.
+    let _ = on(mut s, .InstallText {
+        field: "branch_password",
+        value: "${bluestar.gui.library.masked_display("branch-secret-1")}2",
+    })
     let _ = on(mut s, .InstallText { field: "build_id", value: "12345" })
     // Manifiesto corto: avisa en render, no bloquea, queda en plan.
     let _ = on(mut s, .InstallText { field: "manifest:100", value: "123" })
@@ -3731,7 +3755,7 @@ test "dialogs install advanced custom branch build manifest identity shortcuts f
     }
     assert plan.version_mode == "custom" && plan.branch == "beta"
     // Vía AS: the per-job branch password rides the plan in memory.
-    assert plan.branch_password == "branch-secret-1"
+    assert plan.branch_password == "branch-secret-12"
     assert plan.build_id == "12345"
     assert plan.pin_build && plan.disable_update_checks
     assert plan.manifest_map.len() == 3

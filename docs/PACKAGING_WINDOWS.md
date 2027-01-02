@@ -160,7 +160,7 @@ stage-win-x64\
   WebView2Loader.dll            ; loader oficial, junto al exe (§6.1)
   LICENSE                       ; GPL-3.0 BlueStar
   LICENSE-DepotDownloaderMod    ; GPL-3.0-or-later motor
-  LICENSE-WebView2Loader        ; aviso BSD-3-Clause Microsoft (§6.1) [pendiente]
+  LICENSE-WebView2Loader        ; aviso BSD-3-Clause Microsoft (§6.1), texto vendorizado en blood/tools/licenses/WebView2Loader/ (vía V)
   VERSION                       ; versión, arch, toolchain Blood, motor, runtime WebView2
   SHA256SUMS                    ; de todo el stage (sin sí mismo)
   lib\depotdownloader_mod.dll   ; FFI dinámico SOLO si se decide distribuirlo (§3.3)
@@ -183,7 +183,10 @@ describa lo que realmente viaja.
 
 ### 3.2 Nombre canónico del exe
 
-`BlueStar.exe` en ambas variantes Windows. Motivos: protocolos
+Diseño: `BlueStar.exe` en ambas variantes Windows. **Estado
+actual: solo el instalador Inno renombra; el portable sigue
+saliendo `bluestar.exe`** (decisión de corte pendiente, ver
+`docs/CUTOVER_CHECKLIST.md` Fase 0). Motivos: protocolos
 `nxm://`/`bluestar://`, accesos directos, `UninstallDisplayIcon`,
 detección `unins000.exe` y paridad con la instalación .NET que se
 actualiza in-place. Invocar `bluestar.exe` sigue funcionando
@@ -448,16 +451,17 @@ config → Evergreen instalado → `WebView2Runtime\` junto al exe con
 instalar. El loader se busca junto al exe primero. El diseño de
 empaquetado se apoya en eso sin cambios de código.
 
-### 6.1 Común: loader + licencia BSD [pendiente]
+### 6.1 Común: loader + licencia BSD
 
 - `WebView2Loader.dll` oficial (del NuGet `Microsoft.Web.WebView2`
   pineado 1.0.2903.40 que ya usa `blood/tools/build-webview-native.ps1`)
   junto a `BlueStar.exe` en **ambas** variantes y en MSIX si existe.
   Arquitectura coincidente con el exe; verificar firma Microsoft.
-- **Licencia BSD-3-Clause del loader: pendiente de incluir** el aviso
-  en el paquete (`LICENSE-WebView2Loader` en el stage, §3.1). Sin ese
-  archivo no se publica build con loader. El header `WebView2.h` es
-  solo de build y no viaja.
+- **Licencia BSD-3-Clause del loader: incluida** (vía V): aviso
+  `LICENSE-WebView2Loader.md` y texto completo vendorizado en
+  `blood/tools/licenses/WebView2Loader/LICENSE.txt`, copiados a
+  `licenses/` del portable; `--strict-licenses` lo exige. El header
+  `WebView2.h` es solo de build y no viaja.
 - Pin de versión: loader, header de build y Fixed Version salen de la
   misma línea de SDK/runtime y quedan registrados en `VERSION`. Hoy el
   Fixed .NET es 156.0.4314.42 (URL CAB en `build-release.ps1`); al

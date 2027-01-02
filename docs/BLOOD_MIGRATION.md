@@ -99,7 +99,7 @@ consumidores, no de su código.
 | BigPicture | ventana 3.451 + VM 3.338, 5 layouts, OSK, power menu | verificado headless (vía I: 5 layouts + gamepad físico, FakeShell/fixtures) | UI completa en `blood/src/gui/bigpicture.blood` sobre la lógica pura de `core/bigpicture.blood`: 5 layouts distinguibles (Horizon hero+drawer, Steam editorial+modal, Inline shelf+modal, Spotlight minimal+bottom sheet, Dock hero+dock), zonas Recent/Installed/PopularNew/Catalog con foco visible, navegación gamepad/teclado/mouse (d-pad/flechas, LB/RB o Tab/Shift+Tab zonas, A/Enter, B/Esc, X drawer, Y OSK, Start power), OSK 4×10 exacto del .NET, power menu con hold 1500 ms/drain 350 ms, i18n `String_BigPicture*` EN/ES y tema classic+BLU con gate; acciones salientes como `Effect` para el host (nada se ejecuta). Gamepad físico en `blood/src/platform/gamepad.blood`: evdev Linux (enumeración sysfs, clasificación/exclusiones, decoder `input_event`, hotplug, merge) y XInput Windows por FFI (`XInputGetState`, delay-load `xinput1_4.dll` en `package.blood`), máquina de estados con números .NET exactos (deadzone 18000/12500, trigger 140, repeat 310/155 ms, activity 120 ms, hold Back/Guide 1000 ms) y adaptador `msg_for_event` evento físico→`Msg`. Vía AC: alcanzable desde Home (nav/palette, full-screen), datos reales biblioteca/catálogo con caps por zona, efectos ejecutados/ruteados por Home+host y coordinador gamepad (evdev Linux / XInput Windows `shareable`, mailbox, tick 50 ms con `StepHold`, hold fuera abre BigPicture). Artwork real en tiles+hero desde AF-3 (`Fixture.cover_image` proyectado desde la caché de portadas de Home para poseídos y `AppMeta` de Explore para catálogo, refresh si aterriza con la pantalla abierta; hue/iniciales solo sin artwork). Brechas: shutdown no ejecutado (notice honesto), render real wgpu/Windows sin verificar, gamepad real sin probar en hardware (permisos `/dev/input`, rangos `EVIOCGABS` sin ioctl), link/runtime XInput sin verificar en Windows real, WinMM no portado (DualSense/Pro sin wrapper XInput invisibles en Windows; en Linux entran por evdev), vibración/LED/batería fuera de contrato |
 | Head Linux (Avalonia beta) | 631 líneas C# + ~148 AXAML | pendiente | Referencia de superficie Linux actual; en Blood es el mismo binario que Windows |
 | WebView2 (Steam store/sesión, Workshop, Nexus) | App Services + vistas, 6 elementos en 5 vistas | puente FFI implementado (vía N, headless/stub verificado; runtime real sin verificar) | «na, deja el webview2» (Valen, 2026-12-31): descartados híbrido APIs+navegador externo y CEF. Vía N: contrato puro + política en `blood/src/platform/webview.blood` (superficies store/workshop/nexus/mod_page, allowlist Nexus, captura `nxm://` sin token + URL manual, rewrite `nmm=1→0`, mod page fija tras carga, args livianos y trackers .NET, JS bridge `window.BlueStar.postMessage`, slow-download, config/command/event JSON, servicio `WebViewHost` Live/NoWebView, callback a box compartida) y shim C propio en `blood/native/webview/` compilado por Blood vía `c_sources`: WebView2 COM en Windows (loader dinámico, Evergreen o Fixed `WebView2Runtime`, perfil compartido `webview`, settings/trackers 204, descargas, cookies, low-memory) y WebKitGTK 6.0 en Linux (NetworkSession persistente, decide-policy, descargas, bridge), stub honesto si faltan headers/runtime; doc `docs/WEBVIEW2_BRIDGE.md`, scripts `blood/tools/build-webview-native.{sh,ps1}` (NuGet WebView2 1.0.2903.40 pineado, header/loader nunca commiteados). GUI: Detail sustituye el stub `webview2_host_required` por panel store/workshop/nexus/mod page con gate BLU en mods, slot `View.surface`, back/forward/reload/close, tick de poll y tarea webview dedicada que serializa FFI (mailbox Elm↔tarea); fallback `WebView unavailable` honesto sin runtime. Evidencia VM: check ok, suite 456/456, lint exit 0 solo advices, IR linux-arm64/windows-x64 278 shards c/u, shim stub/Linux/Windows TU compila `-Wall -Wextra -Werror` cayendo a stub (sin headers WebKitGTK ni WebView2.h en VM) con los 8 símbolos. Brechas: build+run real Windows (COM) y Linux (WebKitGTK dev) sin verificar; embedding dentro de la ventana Blood bloqueado porque `ui` no expone HWND/superficie nativa (ventana propia del shim; child ya soportado si llega HWND); import de cookies Steam portado en vía AF-2 (entrada 40; runtime Windows real sin verificar, v20 app-bound fuera); ACL AppContainer del Fixed Runtime queda paso de packaging; Home/Explore store y ModBrowser completo fuera de esta vía (Detail sí) |
-| Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.209 claves ×2 | verificado (datos/writer/i18n, vía E) | Writer `settings.json` byte-compatible por parcheo de spans (secretos/desconocidos preservados, atómico tmp+rename, corrupto no se pisa —divergencia deliberada), migraciones LoadSettings puras, CLI `settings get/set` whitelist .NET (secretos nunca por argv) + `--dry-run`. Apariencia como datos: 26 estilos/9 layouts/11 colores/16 presets/6 secciones con gate BLU y efectivos Free. i18n: 2.209 claves EN/ES con paridad total de claves y placeholders (2.207 antes de vía AU, que sumó las de rename de perfil), lookup/fallback/formato `string.Format` subconjunto, generador reproducible `blood/tools/generate_i18n.py`. Filas de claves personales CurseForge/Nexus/Steam en Advanced (vía W): solo estado configurada + fuente efectiva (`personal`/`env`/`bundled`/`none`), editor inline con draft vacío que se descarta al guardar/cancelar/cambiar de sección, guardar/borrar como efectos host a secure storage y estado que recién cambia cuando el host confirma; el valor nunca vuelve a pantalla, no va a `settings.json` ni a logs (el log de efectos lo saltea y Home lo limpia al encolar). Brechas: aplicación visual sin GUI, persistencia de idioma/LanguageChanged, serialización fresca sin original pierde valores secretos (solo flags en record), campo de clave sin enmascarar mientras se tipea (`ui` no tiene campo masked; igual que el código BLU), guardar en Windows usa DPAPI CurrentUser (vía X, blob `.dat` compatible .NET; runtime Windows sin verificar) |
+| Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.230 claves ×2 | verificado (datos/writer/i18n, vía E) | Writer `settings.json` byte-compatible por parcheo de spans (secretos/desconocidos preservados, atómico tmp+rename, corrupto no se pisa —divergencia deliberada), migraciones LoadSettings puras, CLI `settings get/set` whitelist .NET (secretos nunca por argv) + `--dry-run`. Apariencia como datos: 26 estilos/9 layouts/11 colores/16 presets/6 secciones con gate BLU y efectivos Free. i18n: 2.230 claves EN/ES con paridad total de claves y placeholders (2.209 antes de vía AW, que sumó 21 de notices del host), lookup/fallback/formato `string.Format` subconjunto, generador reproducible `blood/tools/generate_i18n.py`. Filas de claves personales CurseForge/Nexus/Steam en Advanced (vía W): solo estado configurada + fuente efectiva (`personal`/`env`/`bundled`/`none`), editor inline con draft vacío que se descarta al guardar/cancelar/cambiar de sección, guardar/borrar como efectos host a secure storage y estado que recién cambia cuando el host confirma; el valor nunca vuelve a pantalla, no va a `settings.json` ni a logs (el log de efectos lo saltea y Home lo limpia al encolar). Brechas: aplicación visual sin GUI, persistencia de idioma/LanguageChanged, serialización fresca sin original pierde valores secretos (solo flags en record), campo de clave enmascarado propio desde vía AW (entrada 66; caret/undo degradados al insertar en el medio), guardar en Windows usa DPAPI CurrentUser (vía X, blob `.dat` compatible .NET; runtime Windows sin verificar) |
 | Secretos (DPAPI, keyring Linux, `bluestar.dat`) | `SecureStorage`, `LinuxSecureStorage`, `BundledSecrets` | verificado parcial (vía E) | `blood/src/services/secrets.blood`: keyring Linux vía secret-tool (argv/stdin .NET), fallback archivo AEAD ChaCha20-Poly1305 0600 clave HKDF de machine-id con warning (no equivale DPAPI/keyring: machine-id es world-readable), plano solo opt-in, `bluestar.dat` AES-256-CBC+HMAC descifrado tras MAC (fixture openssl + vector FIPS), machine-id Linux /etc/machine-id y parser SMBIOS. Claves personales (vía W, `blood/src/services/personal_keys.blood`): CurseForge/Nexus/Steam bajo `mod_api_key_<provider>` solo en secure storage (keyring vía `secret-tool` con el valor por stdin, o archivo AEAD 0600; nunca `settings.json`, argv, logs ni errores con el valor), resolución personal > entorno (`BLUESTAR_CURSEFORGE_API_KEY`/`BLUESTAR_NEXUSMODS_API_KEY`/`BLUESTAR_STEAM_API_KEY`) > bundled (Steam sin bundled: la clave es de la cuenta del usuario y no se embarca ninguna), placeholder/blancos como ausentes y flags legacy `*_configured` sin tocar. DPAPI Windows (vía X): shim C propio `blood/native/dpapi/` CryptProtectData/CryptUnprotectData CurrentUser + CRYPTPROTECT_UI_FORBIDDEN, sin entropía como .NET, blob crudo en `<hash>.dat` intercambiable con SecureStorage .NET, seam `Dpapi` Live/NoDpapi, guardar en Windows ya no falla cerrado y sin shim sigue sin degradar a plano (`dpapi_unavailable`). Brechas: build+run Windows real del shim sin verificar (stub/IR + fixture en VM; tu prueba con clave real pendiente), clave bundled es del build, sin verificar en vivo con claves reales ni contra un keyring real (fixtures AEAD/stub) |
 | Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | verificado (parsers vía B + shortcuts VDF vía A) | Vía B: `blood/src/launcher/steam_local.blood`: parser VDF, registry.vdf (Pid/ActiveUser/AutoLoginUser, claves sensibles descartadas), libraryfolders + appmanifest → biblioteca/is_installed. Vía A: `shortcuts.vdf` binario byte-idéntico con upsert multi-perfil preservando appid/LastPlayTime/tags (ver Shortcuts). Brechas: registry Windows real, sesión/token (nunca expuesto), doctor Steam sin cablear, .lnk COM pendiente |
 | Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | verificado (scan real, vía AF-1; runtime Windows sin verificar) | `blood/src/launcher/engine.blood` detección por marcas en el orden .NET + primary executable; `prerequisites.blood` modelo/detección por hechos + LinuxRequirements puro. Vía AF-1: `services/prereq_host.blood` recolecta hechos reales — Windows: registro (vista 64-bit, shim C `native/prereq/` con WinVerifyTrust) + fallback de archivos System32/SysWOW64/app/portable, carpetas dotnet 8.* y WebView2 versionado, igual que `DetectInstalled` .NET; Linux: glibc desde banner de libc, python3 en PATH, userns por sysctls /proc, Vulkan y loader 32-bit en disco. Instaladores reconocidos se ejecutan (descarga oficial HTTPS o interno/bundleado, firma Authenticode obligatoria, exit codes .NET o re-scan; desconocidos solo con consentimiento explícito e interactivos, install-all los saltea). CLI `prerequisites check` real en Linux y Windows; Detail y post-pasos del plan escanean de verdad (fuera de Windows: solo bundleados, parcial honesto). Brechas: runtime Windows/arm64 del shim e instaladores sin verificar en VM, sin verb `runas` (elevación = UAC del instalador), hechos de binario (PE arch, Unity FileVersion) y hardware |
@@ -145,14 +145,14 @@ conflicten; la cronología conserva la historia.
 
 | # | Brecha | Evidencia | Esfuerzo |
 |---|---|---|---|
-| 1 | **Descargas GUI cableadas (vía AA), brechas de alcance**: instalar desde la GUI prepara/persiste el plan y encola en el pump global FIFO (1 a la vez) que corre el runner/sidecar o FFI opt-in con progreso/pause/cancel reales; pantalla Downloads con cola/historial, snapshot refresca cards/records/Detail a Ready sin reinicio y al completar corren los post-pasos del plan (emulador→Import DLCs→fixes→shortcuts→prereqs→finalize, fallo parcial honesto). Queda: proveedores de manifests orquestados en el camino GUI (vía AE, `services/manifest_acquire`: caché validada → ManifestHub → DepotBox → Hubcap con circuit breaker; pin de manifest con sidecar adquiere el `.manifest` y sigue, rama no pública sigue exigiendo FFI; claves DepotBox/Hubcap por entorno `BLUESTAR_DEPOTBOX_API_KEY`/`BLUESTAR_HUBCAP_API_KEY`, base DepotBox desde `defaultApiUrl`), cola activa solo en memoria (no sobrevive reinicio; el historial sí persiste), payloads ReFix/Smoke/Cream provisionados lazy vía AB en los post-pasos (root por método `tools/dlc/smoke|cream`, legacy plano como fallback; sin red/digest el paso falla honesto), prereqs con scan real e instaladores ejecutados y online fix/fixes extra desplegados por el servicio real de fixes (vía AF-1: catálogo DepotBox/OnlineFix, descarga, deploy con backup/rollback y capa `installedFixLayers` persistida; vía AG: RAR/7z por extractor del sistema (Windows `tar.exe`/libarchive, bsdtar, 7z; nada bundleado por licencias UnRAR/7-Zip, `BLUESTAR_ARCHIVE_EXTRACTOR` fija programa) a staging revalidado, ZIP/tar/tar.gz en Blood, mismo extractor para mods; catálogo de fixes cargado al modal de instalación (online principal + extras, preselección pending redeploy, estado loading/empty/offline honesto); clave DepotBox personal de settings —storage solo expone el flag— queda pendiente), auth Steam/Workshop/branch cableados en vía AS (QR sigue sin soporte en el motor), executor bloqueado durante la descarga (otros pumps esperan) y runtime Windows/arm64 sin verificar | `services/download_pump.blood`, `services/install_plan_apply.blood`, `gui/downloads.blood`, `gui/home.blood`, `gui/main.blood`, `gui/detail.blood` | cola persistente 1; verificación Windows/arm64 con Valen |
+| 1 | **Descargas GUI cableadas (vía AA), brechas de alcance**: instalar desde la GUI prepara/persiste el plan y encola en el pump global FIFO (1 a la vez) que corre el runner/sidecar o FFI opt-in con progreso/pause/cancel reales; pantalla Downloads con cola/historial, snapshot refresca cards/records/Detail a Ready sin reinicio y al completar corren los post-pasos del plan (emulador→Import DLCs→fixes→shortcuts→prereqs→finalize, fallo parcial honesto). Queda: proveedores de manifests orquestados en el camino GUI (vía AE, `services/manifest_acquire`: caché validada → ManifestHub → DepotBox → Hubcap con circuit breaker; pin de manifest con sidecar adquiere el `.manifest` y sigue, rama no pública sigue exigiendo FFI; claves DepotBox/Hubcap por entorno `BLUESTAR_DEPOTBOX_API_KEY`/`BLUESTAR_HUBCAP_API_KEY`, base DepotBox desde `defaultApiUrl`), cola activa solo en memoria (no sobrevive reinicio; el historial sí persiste), payloads ReFix/Smoke/Cream provisionados lazy vía AB en los post-pasos (root por método `tools/dlc/smoke|cream`, legacy plano como fallback; sin red/digest el paso falla honesto), prereqs con scan real e instaladores ejecutados y online fix/fixes extra desplegados por el servicio real de fixes (vía AF-1: catálogo DepotBox/OnlineFix, descarga, deploy con backup/rollback y capa `installedFixLayers` persistida; vía AG: RAR/7z por extractor del sistema (Windows `tar.exe`/libarchive, bsdtar, 7z; nada bundleado por licencias UnRAR/7-Zip, `BLUESTAR_ARCHIVE_EXTRACTOR` fija programa) a staging revalidado, ZIP/tar/tar.gz en Blood, mismo extractor para mods; catálogo de fixes cargado al modal de instalación (online principal + extras, preselección pending redeploy, estado loading/empty/offline honesto); clave DepotBox personal de settings —storage solo expone el flag— queda pendiente), auth Steam/Workshop/branch cableados en vía AS y QR en vía AV, executor bloqueado durante la descarga (otros pumps esperan) y runtime Windows/arm64 sin verificar | `services/download_pump.blood`, `services/install_plan_apply.blood`, `gui/downloads.blood`, `gui/home.blood`, `gui/main.blood`, `gui/detail.blood` | cola persistente 1; verificación Windows/arm64 con Valen |
 | 2 | ~~**Instalación fresca sin catálogo ni payloads**~~ cerrado en vía AB: sync semanal del snapshot al arrancar la GUI (due con catálogo vacío), import atómico verificado, community-stats, y provisión lazy digest-verificada de ReFix/Smoke + Cream por commit en `emulator deploy`/`dlc install` y en la GUI (post-pasos AA + acciones AC vía `ensured_*_payload_root`); queda verificación en vivo (red real, Windows) | `services/fresh_install.blood`, `gui/main.blood`, `cli.blood` | verificación |
 | 3 | **BigPicture alcanzable (vía AC)**: `Screen.BigPicture` full-screen, entrada en nav + palette (gate por setting), datos reales de biblioteca/catálogo (`set_items`, vacío real no muestra fixtures), efectos ruteados (launch/stop/install→Detail/search→Explore/settings/exit, drawer/sheet) y coordinador gamepad evdev/XInput con mailbox + tick de hold; hold Back/Guide fuera abre BigPicture. Artwork real desde AF-3 (portadas de la caché/decoder de Home y meta de Explore en tiles+hero, hue/iniciales solo fallback). Queda: shutdown no ejecutado (notice honesto del host), filtros→Explore por término, gamepad en hardware y paridad pixel sin verificar | `gui/home.blood`, `gui/bigpicture.blood`, `gui/main.blood` | hardware |
 | 4 | **Importar importa (vía AC)**: servicio `services/import_instance.blood` — scan Steam (libraryfolders+appmanifest, excluidos fuera), Epic (`%ProgramData%` manifests `.item`), Microsoft/XboxGames (sin caminar `WindowsApps` por ACL, notice honesto), carpeta (metadata `instance.json` si parsea, sin moverla) y ZIP (validación zip-slip/duplicados antes de inflar, wrapper, límites 1 GiB/20k entradas/4 GiB inflado por dep in-memory, destino `imports/<slug>-<hash>` sin pisar); id determinístico GUID, duplicado por ruta/source-archive/origen+platform, persistencia atómica `instance.json`, host pliega records/cards/covers. Queda: drag-and-drop sin API en `ui`, Epic/Microsoft reales en Windows sin verificar | `services/import_instance.blood`, `gui/home.blood`, `gui/main.blood` | drag-and-drop (toolchain) |
 | 5 | **Acciones Detail/Settings ruteadas (vía AC)**: Import DLCs (selección+método en el efecto, payload provisionado lazy vía AB o legacy tools/cache, `payload_unavailable` honesto si la provisión falla, persistencia de flags), deploy/uninstall emulador (option id, switch preservando DLC como CLI), scan prerequisites (walk acotado + lista en tab), OpenFolder (explorer/xdg-open/open), FindSimilar→Explore, CopyLogs→clipboard por stdin (texto scrubbeado del log de Home), LaunchAdditional→segundo intent supervisado; Settings `clear_cache`/download-dir (picker→`SetDownloadDirectory`+persist)/api-keys (editor personal Advanced)/download-server (notice localizado) sin ids crudos. Queda: clipboard/opener reales por plataforma y provisión de payloads en vivo sin verificar | `gui/detail.blood`, `gui/home.blood`, `gui/main.blood`, `services/emulator_dlc.blood` | verificación plataforma |
-| 6 | ~~**CLI: 14 comandos `not_ported`**~~ cerrado en vía AD: `instances clone\|delete\|import\|create\|update` (clone parchea el JSON almacenado con id/nombre nuevos y playtime reseteado; delete con `--yes`/`--delete-files` y guardas home/raíz; import carpeta/ZIP vía `import_instance` con overrides; create NotInstalled con dedupe por appId; update byte-preserving), `catalog suggest` local, `metadata`/`dlc` appdetails en vivo + local, `events` secciones featured de la tienda, `tags` conteos locales + diccionario Steam (`services/catalog_online.blood`), `refix show` (INI con SteamId redactado), `check-update`/`releases`/`update-outdated` (refresh de suite + redeploy por instancia). REPL interactivo (`json on\|off`, `exit`/`quit`, comillas) y `--depotdownloader` reenviando argv al motor sidecar (sin engine, `not_ported` honesto; auth cuenta cableada en vía AS, QR sin soporte en el motor). Paridad mods GUI↔CLI: `mods search --provider` (4 proveedores), `mods install-online`, `mods manual` (nxm por stdin/env) y grupo `modpack list\|create\|apply\|default\|delete\|import\|export`, todo tras gate BLU con claves personal>env>bundled resueltas en el entry. `docs/CLI.md` reescrito contra el dispatch real. Queda: verificación en vivo (appdetails/tags/events/releases y providers con claves reales) y snapshot del REPL sin refresco entre comandos | `cli.blood`, `main.blood`, `services/catalog_online.blood`, `docs/CLI.md` | verificación |
+| 6 | ~~**CLI: 14 comandos `not_ported`**~~ cerrado en vía AD: `instances clone\|delete\|import\|create\|update` (clone parchea el JSON almacenado con id/nombre nuevos y playtime reseteado; delete con `--yes`/`--delete-files` y guardas home/raíz; import carpeta/ZIP vía `import_instance` con overrides; create NotInstalled con dedupe por appId; update byte-preserving), `catalog suggest` local, `metadata`/`dlc` appdetails en vivo + local, `events` secciones featured de la tienda, `tags` conteos locales + diccionario Steam (`services/catalog_online.blood`), `refix show` (INI con SteamId redactado), `check-update`/`releases`/`update-outdated` (refresh de suite + redeploy por instancia). REPL interactivo (`json on\|off`, `exit`/`quit`, comillas) y `--depotdownloader` reenviando argv al motor sidecar (sin engine, `not_ported` honesto; auth cuenta cableada en vía AS y QR en vía AV). Paridad mods GUI↔CLI: `mods search --provider` (4 proveedores), `mods install-online`, `mods manual` (nxm por stdin/env) y grupo `modpack list\|create\|apply\|default\|delete\|import\|export`, todo tras gate BLU con claves personal>env>bundled resueltas en el entry. `docs/CLI.md` reescrito contra el dispatch real. Queda: verificación en vivo (appdetails/tags/events/releases y providers con claves reales) y snapshot del REPL sin refresco entre comandos | `cli.blood`, `main.blood`, `services/catalog_online.blood`, `docs/CLI.md` | verificación |
 | 7 | ~~**Módulos puros sin caller / ratings / perfiles / loaders**~~ cerrado en vía AI: ratings de comunidad reales (`services/community_ratings`: store local + snapshot semanal mergeado como .NET, ranking con gate de 10 votos, `emulator options` con `ratingsPorted:true` y `ratingsAvailable` honesto offline, voto GUI works/doesn't-work local-first + POST best-effort con dedupe 24 h y circuit breaker persistido, base env sobre bundled `emulatorRatingsUrl` nunca logueada); perfiles/saves ReFix con raíz confirmada contra .NET (`%APPDATA%\ReFix`, Linux `~/.config/ReFix`), executor de `SuitePlan` filesystem transaccional con journal/rollback y externos Windows declarativos que bloquean si son fatales sin reporte, API por instancia y CLI `refix profiles|profile-create|profile-activate|profile-import`; loaders BepInEx/UE4SS instalables/desinstalables tras gate BLU en servicio, CLI `mods loader-releases|loader-install|loader-uninstall` y botones en tab Mods, destino por engine fiel a .NET, ZIP confinado con rollback, mods/config preservados, manifiesto propio y SHA-256 verificado cuando GitHub publica digest (sin digest se declara `digestVerified:false`). Queda: runner externo Windows (Steamless/Cecil/firewall), verificación en vivo (voto real, descarga loader real, Windows/arm64); toggle/versión de loader, progreso/logros por perfil y `sync.ini` cerrados en vía AK | `services/community_ratings.blood`, `services/refix_suite.blood`, `services/emulator_dlc.blood`, `services/host_mods.blood`, `cli.blood`, `gui/detail.blood`, `gui/main.blood` | verificación |
-| 8 | **Verificación que falta, no código**: build+run Windows/arm64, runtime WebView2/WebKitGTK real (embedding bloqueado por `ui` sin HWND), gamepad en hardware, BLU/claves/búsquedas con claves reales, auth Steam/Workshop depot/branch protegida reales (vía AS, QR sin soporte), paridad pixel/animaciones BLU | matriz de plataformas | CI de Valen + su prueba física; código 1 slice por plataforma |
+| 8 | **Verificación que falta, no código**: build+run Windows/arm64, runtime WebView2/WebKitGTK real (embedding bloqueado por `ui` sin HWND), gamepad en hardware, BLU/claves/búsquedas con claves reales, auth Steam/Workshop depot/branch protegida/QR reales (vías AS+AV), paridad pixel/animaciones BLU | matriz de plataformas | CI de Valen + su prueba física; código 1 slice por plataforma |
 
 ### Gaps chicos conocidos (<1 slice, sin cerrar acá)
 
@@ -184,14 +184,24 @@ allá del GPL-3 del motor; headers de código obsoletos en
 `platform/webview.blood`, `gui/bigpicture.blood`, `gui/main.blood` y
 `gui/settings.blood` (declaran brechas ya cerradas).
 
-### Lista final honesta (auditoría vía AL, 2027-01-01)
+### Lista final honesta (auditoría vía AL, actualizada vía AX)
 
 Lo que queda, sin maquillar, tras la integración AS+AT+AU sobre
 `52f8d4d` (entradas 61-63: auth con cuenta/Workshop depot/branch
 protegida, GUI kit con hover/pressed/Play aqua/animaciones y
 artwork completo + rename de perfil; 86 comandos CLI agrupados
 (+3 meta), 2.209 claves i18n ×2, toolchain Blood 0.0.29;
-conteo de suite en la entrada 64).
+suite 756/756, entrada 64). Vías AV/AW/AX (entradas 65-67,
+sobre `9b3d210`): login QR, delete de perfil GUI+CLI con
+campos enmascarados y notices del host por i18n, y release
+prep (notas borrador + checklist de corte, sin publicar);
+87 comandos, 2.230 claves ×2. Los «gaps chicos» de arriba
+(Play/Kill sobre la card enfocada, ToggleLanguage sin persistir,
+`engine detect` con facts vacíos, playtime sin checkpoint,
+`already_running` fijo, `--desktop` CLI `lnk_not_ported`,
+`.portable` sin mover datos, exe portable en minúscula,
+licencias de dependencias) siguen vigentes y forman parte de
+esta lista aunque no se repitan ítem por ítem.
 
 1. **Verificación real** (el bloque grande): build+run Windows x64
    y Linux arm64, WebView2/WebKitGTK real, gamepad en hardware,
@@ -223,14 +233,20 @@ conteo de suite en la entrada 64).
 3. **Motor de depots** (vía AS, entrada 61): cuenta Steam
    (`steamAccount` solo username, password/token/Guard del
    motor), Workshop depot por sidecar tras gate BLU y branch
-   protegida con password por job en ambos motores. Queda: QR
-   sin soporte en el motor (exit 4 honesto), captcha de login
-   sin respuesta posible (exit 5), FFI cuenta/Workshop ya
-   expuesto por el motor (`feat/rust-rewrite` `88471e0`;
+   protegida con password por job en ambos motores. QR
+   implementado en vía AV (entrada 65): begin/poll HTTP propio
+   del motor + `steam login --qr` streaming en BlueStar.
+   Queda: captcha de login con contraseña sin respuesta
+   posible (el protocolo no trae gid ni campo; exit 5
+   sugiriendo QR), FFI cuenta/Workshop ya
+   expuesto por el motor (`feat/rust-rewrite` `3a53a3d` con QR;
+   ojo: `steam login|logout|status` exige el programa sidecar,
+   el FFI no expone login/logout;
    motor viejo responde exit 4, nunca baja anónimo en
    silencio), campo
-   de password de branch visible al tipear (kit `ui` sin campo
-   enmascarado), manifest v4/delta y verificación real con
+   de password de branch enmascarado al tipear desde vía AW
+   (entrada 66; caret/undo degradados al insertar en el medio),
+   manifest v4/delta y verificación real con
    cuenta/branch/Workshop de Valen.
 4. **Executor SuitePlan y huérfanas** (cerrado en vía AN,
    entrada 53): el executor es alcanzable por CLI
@@ -253,7 +269,11 @@ conteo de suite en la entrada 64).
    canónica `instances/<id>/artworks/` con companions
    `instance_banner`/`instance_logo`, y un solo orquestador
    (`deploy_shortcut_artwork`) para CLI, executor GUI y
-   post-paso de instalación.
+   post-paso de instalación. Residuales AU: sin extracción de
+   icono del exe ni conversión custom→ICO, sin crop/validación
+   de dimensiones de artwork custom, borrar un slot no limpia
+   la grid (paridad .NET) y delete de perfil sigue sin
+   superficie (rename GUI+CLI sí, vía AU).
 5. **Settings sin consumidor** (cerrado en vía AN, entrada
    53): los 7 settings tienen consumidor real (pump pausa al
    jugar/power action con cuenta regresiva cancelable/cleanup
@@ -276,7 +296,10 @@ conteo de suite en la entrada 64).
    all|none|<ids>` con selección efectiva en list/status;
    `instances launch --profile <id>` activa el perfil antes del
    spawn. Perfiles ReFix con superficie GUI desde vía AQ
-   (entrada 58) y rename GUI+CLI desde vía AU (entrada 63). Queda: contents sin metadata no preselecciona
+   (entrada 58), rename GUI+CLI desde vía AU (entrada 63) y
+   delete GUI+CLI desde vía AW (entrada 66, con confirmación y
+   rechazo si profiles.ini/saves.ini aún lo referencian).
+   Queda: contents sin metadata no preselecciona
    y verificación en vivo con claves reales.
 7. ~~**Descargas directas sin segmentado ni streaming**~~ cerrado
    en vía AR, entrada 59: segmentado 4 conexiones/8 MiB con
@@ -302,8 +325,10 @@ conteo de suite en la entrada 64).
 9. **GUI**: hover/pressed + Play aqua, iconos stroke, tema
    (border/skin/effect/floating/bottom) y `animations_enabled`
    consumidos desde vía AT (entrada 62). Queda: toggles/tiles
-   visuales de Settings, fondo animado por efecto (solo wash
-   gradiente), font de estilo sin aplicar, drag-and-drop de
+   visuales de Settings, switch del kit en rojo `.Dark`, resto
+   de `v.button` secundarios sin temar, fondo animado por
+   efecto (solo wash gradiente), font de estilo sin aplicar,
+   drag-and-drop de
    archivos del SO sin API en `ui`, embedding WebView bloqueado
    sin HWND, raise de ventana sin API.
 10. **Decisiones de Valen**: activar CI, firma/MSIX/Store, BLU en
@@ -2200,3 +2225,156 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     perfil sin superficie; CI diseñada sin activar en
     `docs/ci/` y checklist en
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+65. Vía AV, login QR y captcha (2027-01-02, sobre `9b3d210`
+    en `feat/blood-track-qr`; motor sobre `88471e0` en
+    `feat/rust-rewrite`): aurelia-steam-vent 0.9.0 no expone
+    QR, así que el motor implementa begin/poll propio
+    cleanroom GPL-3 contra `IAuthenticationService`
+    (HTTP + protobuf de `aurelia-steam-vent-proto`, MIT),
+    con rotación de challenge, deadline/cancelación y
+    entrada al CM por el refresh token obtenido
+    (`login_with_refresh_token_and_logon_id` existente).
+    El evento `qr_challenge` lleva la challenge URL
+    (secreto efímero: solo canal de display, nunca
+    logs/disco/settings) y el QR renderizado en ASCII por
+    el motor (crate `qrcode` 0.14, MIT OR Apache-2.0,
+    sin stack de imagen), así BlueStar no necesita
+    encoder propio. BlueStar: `steam login --qr`
+    streaming con `spawn_io` (callback por rotación,
+    ASCII+URL en humano, evento JSON en `--json`),
+    cuenta aprendida persistida solo con login
+    confirmado y token guardado; FFI `qr:true` con
+    evento en vivo al host. Captcha: inviable
+    responderlo en este flujo — el protocolo de
+    credenciales no tiene campos captcha y el gid/imagen
+    solo existe en el login web legacy (cookies, no
+    refresh token CM); el DepotDownloader original
+    tampoco lo soporta. Queda exit 5 sin reintento,
+    sugiriendo QR. Evidencia: begin QR verificado en
+    vivo sin credenciales el 2027-01-01 (200,
+    `x-eresult: 1`, challenge `s.team`); fixture HTTP
+    loopback de begin/poll con rotación y éxito; cargo
+    test 74/74 con CM y 59/59 sin default features;
+    `blood check` ok, suite 756/756 (tests existentes
+    extendidos), `blood lint` exit 0 con 609 advices y
+    0 warnings, IR linux-arm64 281 shards y windows-x64
+    283 shards. Brechas honestas: el escaneo real y el
+    scope del refresh token para logon CM quedan para
+    la prueba física de Valen (checklist Windows);
+    la GUI todavía no tiene superficie de login Steam
+    (CLI primero); captcha sin respuesta por diseño del
+    protocolo.
+66. Vía AW delete de perfil + masked + notices i18n
+    (2027-01-02, sobre `9b3d210`): delete de perfil ReFix
+    GUI+CLI (sin equivalente .NET): servicio
+    `refix_suite.delete_profile` + wrapper `emulator_dlc`
+    borra `Profiles/<id>` entero (ini, stash de saves, Stats,
+    avatar) y la sección `[<id>]` de `sync.ini`, y rechaza
+    `_pc`, id inseguro/inexistente y cualquier puntero vivo
+    (`profiles.ini [General] LastProfile`/`[LastProfile]`,
+    `saves.ini [Owners]` → `profile_active`: activar otro
+    primero, nunca punteros colgando ni saves vivos
+    huérfanos). GUI: botón Delete solo en no-activos,
+    confirmación inline en la fila (precedente rename, sin
+    modal), guardas activo/juego corriendo en Start y
+    Confirm y en el host; CLI `refix profile-delete
+    <profileId> --yes [--dry-run]` (sin `--yes` exit 2
+    `confirmation_required`; 87 comandos). Campo enmascarado
+    propio (`library.masked_display`/`masked_apply`, diff
+    prefijo/sufijo en escalares: la escena solo ve bullets)
+    en branch password del modal, código BLU (cap 64 sobre
+    el valor real, seguro en escalares) y claves personales
+    de Settings; `ui` 0.0.29 no tiene campo password.
+    Notices del host por i18n (`host_notice` con la tabla en
+    el idioma de settings): perfiles
+    crear/activar/importar/renombrar/borrar, claves
+    personales guardar/borrar y picker; 21 claves nuevas
+    EN/ES (2.230×2, tablas regeneradas). Evidencia con
+    toolchain 0.0.29: `blood check` ok, suite completa
+    758/758 (756 base + delete de servicio + masked; test
+    GUI de perfiles extendido; una corrida murió por OOM con
+    vías hermanas en paralelo y la re-corrida dio verde),
+    `blood lint` exit 0 con 609 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 278 shards cada uno. Brechas honestas: masked degrada caret/undo al
+    insertar en el medio (el engine resetea al diferir el
+    display), un bullet literal en el secreto puede
+    atribuir mal una edición, la longitud se ve, IME sin
+    verificar; notices que nacen en servicios
+    (`error.message`, post-steps, loader/fix, surfaces)
+    siguen en inglés hasta que devuelvan código+args;
+    delete sin papelera/backup (la confirmación es la
+    guarda) y verificación Windows/arm64 real pendiente de
+    CI y prueba física (checklist actualizado).
+67. Vía AX release prep (2027-01-02, sobre `9b3d210`): sin
+    publicar nada. Nuevos `docs/RELEASE_NOTES_DRAFT.md`
+    (borrador preview opt-in, v1.9.1 sigue estable; novedades,
+    plataformas, limitaciones honestas y pendientes de
+    decisión) y `docs/CUTOVER_CHECKLIST.md` (fases 0-6 con
+    gates go/no-go: decisiones de Valen, CI menor a mayor
+    riesgo, prueba física, catálogo/community, firma/MSIX,
+    merge/publicación solo con OK explícito, post-corte y
+    rollback por capa). Auditoría de docs desfasados corregida
+    en `PACKAGING_WINDOWS.md`, `GUI_BUILD_LINUX.md`, `CLI.md`,
+    checklist Windows y lista final de este mapa (residuales
+    AU/AT, sidecar obligatorio para `steam login|logout|status`).
+    Artefacto local construido en la VM con
+    `packaging/blood/package-linux.sh` y motor precompilado de
+    la vía AS (`88471e0`): `BlueStar-v1.9.1-blood-linux-x64.tar.gz`
+    (22 MiB, sha256 `5651f4b8…d6d`, fuera de git en
+    `dist/blood/`), smoke del extraído ok (`bluestar cli
+    version` → `BlueStar 1.9.1 (cli v1)`, sidecar responde
+    `--help`, `VERSION` con toolchain 0.0.29 y
+    `engine=sidecar`). Brecha del artefacto local:
+    `wgpu_lib_packaged=0` (sin `WGPU_LIB` en la VM; la GUI
+    puede no arrancar sin wgpu-native del sistema — el job CI
+    debe instalarlo pineado, anotado en el checklist de
+    corte). Versión sigue `1.9.1` en `blood/package.blood`:
+    bumpearla es decisión de la Fase 0, no de esta vía.
+    Auditoría final del mapa contra el código con conteos
+    verificados al momento de la vía (756 tests, 86 comandos
+    +3 meta, 2.209 claves ×2; la integración los actualiza) e
+    higiene documental (residuales AT/AU/AS, `docs/CLI.md`,
+    checklist, `PACKAGING_WINDOWS.md`, `GUI_BUILD_LINUX.md`).
+    Un primer artefacto `--no-engine --strict-licenses`
+    (12,7 MB, sin sidecar) quedó superado por el de abajo; el
+    icono tampoco viajó (la ruta de asset que busca el script
+    no existe en el árbol).
+    Evidencia (toolchain 0.0.29): `blood check` ok, suite
+    completa 756/756, `blood lint` exit 0 con 609 advices y
+    0 warnings, IR linux-arm64 y windows-x64 de
+    278 shards cada uno. Sin PR, merge a `main`, issues, workflows
+    activados ni releases.
+68. Integración AV+AW+AX (2027-01-02, sobre `9b3d210`):
+    merge en orden AV (`dda9ba4`, login QR; motor
+    `feat/rust-rewrite` `3a53a3d`) → AW (`55cf7f6`, delete de
+    perfil + masked + notices i18n) → AX (`7ced5b1`, release
+    prep sin publicar), cronología renumerada AV=65, AW=66,
+    AX=67. Conflictos textuales solo documentales: mapa
+    (triple reclamo de la entrada 65, entrada AX duplicada y
+    contradictoria fusionada en una sola 67 con el artefacto
+    de 22 MiB con motor como final y el de 12,7 MB
+    `--no-engine` marcado superado) y `docs/CLI.md` (QR de AV
+    conviviendo con el REPL sin refresco de AX); el código
+    auto-mergeó, incluido `cli.blood` AV∩AW. Pegamento:
+    lista final con conteos 758 tests / 87 comandos / 2.230
+    claves ×2 y referencias a entradas 65-67, pin del motor
+    `3a53a3d` en el ítem 3, fila Settings/i18n del inventario
+    actualizada (masked desde AW) y notas de release sin las
+    brechas que AV/AW cerraron (QR sin soporte, password
+    visible; perfiles con delete). Evidencia sobre el árbol
+    final (toolchain 0.0.29): `blood check` ok, suite
+    completa 758/758 (756 base + 2 AW; AV extendió tests
+    existentes y AX es solo docs), `blood lint` exit 0 con
+    609 advices y 0 warnings, IR linux-arm64 y windows-x64
+    de 278 shards cada uno (281/283 archivos). Brechas que
+    quedan: verificación real Windows/arm64/WebView2/gamepad/
+    BLU/claves/cuenta Steam (escaneo QR real incluido),
+    Inno/DPAPI/cookies/`.lnk`/update apply y paridad pixel;
+    GUI sin superficie de login Steam (QR es CLI primero);
+    captcha sin respuesta por diseño del protocolo (exit 5
+    sugiriendo QR); masked con caret/undo degradados; notices
+    nacidos en servicios siguen en inglés; corte de release
+    entero pendiente de decisiones de Valen (versión/canal,
+    BLU en Linux, firma/MSIX/Store, activar CI) según
+    `docs/CUTOVER_CHECKLIST.md`; CI diseñada sin activar en
+    `docs/ci/` y checklist en `docs/WINDOWS_TEST_CHECKLIST.md`.
