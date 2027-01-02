@@ -1473,6 +1473,25 @@ pub fn run_engine_auth_qr(
     timeout_ms: u64,
     on_challenge: (str, str) -> () from { on_challenge },
 ) -> EngineAuthResult needs { std.sys.Process, std.sys.Clock } {
+    run_engine_auth_qr_cancellable(
+        program, remember, extra_env, timeout_ms, on_challenge,
+        { => false },
+    )
+}
+
+/// Cancellable variant (vía AY, GUI): `should_cancel` is polled
+/// on the drain loop; when it flips, the child gets the same
+/// `cancel` line + kill grace as the timeout path, so closing
+/// the window or pressing Cancel never leaves the engine
+/// polling a challenge nobody will scan.
+pub fn run_engine_auth_qr_cancellable(
+    program: str,
+    remember: bool,
+    extra_env: Vec<str>,
+    timeout_ms: u64,
+    on_challenge: (str, str) -> () from { on_challenge },
+    should_cancel: () -> bool from { should_cancel },
+) -> EngineAuthResult needs { std.sys.Process, std.sys.Clock } {
     let result = empty_engine_auth_result()
     if program.trim().len() == 0 {
         result.spawn_error = .Some("Depot engine QR login has no program to run.")
@@ -1509,8 +1528,9 @@ pub fn run_engine_auth_qr(
     let challenges: Vec<str> = []
     loop {
         let now = now_ms()
-        if timeout_ms > 0 && now >= started_ms + timeout_ms
-            && cancel_sent_ms is .None {
+        if cancel_sent_ms is .None
+            && ((timeout_ms > 0 && now >= started_ms + timeout_ms)
+                || should_cancel()) {
             match (try child.write_all(std.bytes.of_str("cancel\n"))) {
                 .Ok(_) => {}
                 .Err(_) => {}

@@ -9,7 +9,7 @@
 /// server), Content (catalog filters, Explore grid, community
 /// telemetry, requirements comparison) and Advanced (advanced
 /// builds, debug system, Big Picture, Import DLCs warning, API
-/// keys, cache cleanup).
+/// keys, Steam account sign-in by QR (vía AY), cache cleanup).
 ///
 /// The model is pure Elm like `bluestar.gui.detail`: `on` mutates
 /// the in-memory `SettingsRecord` and returns structured `Effect`s;
@@ -164,6 +164,7 @@ pub enum Control {
     CurseForgeKey
     NexusKey
     SteamKey
+    SteamAccount
     DepotBoxKey
     CacheCleanup
     BluActivation
@@ -208,6 +209,7 @@ pub fn Control.id(control: Control) -> str {
         .CurseForgeKey => "curseforge_api_key"
         .NexusKey => "nexusmods_api_key"
         .SteamKey => "steam_api_key"
+        .SteamAccount => "steam_account"
         .DepotBoxKey => "depotbox_api_key"
         .CacheCleanup => "cache_cleanup"
         .BluActivation => "blu_activation"
@@ -265,6 +267,7 @@ pub fn controls(section: Section) -> Vec<Control> {
             .ModApiKeys,
             .CurseForgeKey,
             .NexusKey,
+            .SteamAccount,
             .SteamKey,
             .DepotBoxKey,
             .CacheCleanup,
@@ -361,6 +364,19 @@ pub enum Msg {
     /// (`source`: `personal`/`env`/`bundled`/`none`, the source
     /// that would win resolution; never a value).
     SetPersonalKeyStatus { provider: str, configured: bool, source: str }
+    /// Steam account panel (vía AY): open/close the inline panel,
+    /// start QR sign-in / sign out / session check on the host,
+    /// cancel a pending QR login. The host reports back through
+    /// the SetSteam* messages; the challenge URL/ascii live only
+    /// in this state while pending, never persisted or logged.
+    ToggleSteamAccountPanel
+    SteamLoginQr
+    SteamLogout
+    SteamAuthStatus
+    SteamCancelLogin
+    SetSteamQrChallenge { ascii: str, url: str }
+    SetSteamAccountStatus { account: str, session_saved: bool, known: bool }
+    SetSteamLoginSettled { ok: bool, account: str }
     Back
 }
 
@@ -406,6 +422,18 @@ pub struct State {
     /// and is never persisted or logged.
     pub api_key_editing: str = ""
     pub api_key_draft: str = ""
+    /// Steam account panel (vía AY): open flag, pending QR login,
+    /// the live challenge (display only, cleared on settle,
+    /// cancel and section change), rotation counter so the QR
+    /// canvas repaints, and the host-reported session presence
+    /// (`steam_session_known` false until a status check lands).
+    pub steam_panel_open: bool = false
+    pub steam_login_pending: bool = false
+    pub steam_qr_ascii: str = ""
+    pub steam_qr_url: str = ""
+    pub steam_qr_seq: u64 = 0
+    pub steam_session_saved: bool = false
+    pub steam_session_known: bool = false
 }
 
 pub fn default_state() -> State {
@@ -616,6 +644,7 @@ pub fn control_msg(control: Control, reverse: bool) -> Msg {
         .CurseForgeKey => .EditPersonalKey { provider: "curseforge" }
         .NexusKey => .EditPersonalKey { provider: "nexusmods" }
         .SteamKey => .EditPersonalKey { provider: "steam" }
+        .SteamAccount => .ToggleSteamAccountPanel
         .DepotBoxKey => .EditPersonalKey { provider: "depotbox" }
         .CacheCleanup => .HostAction { action: "clear_cache" }
         .DebugReport => .HostAction { action: "debug_report" }
@@ -693,6 +722,7 @@ pub fn control_label(s: State, control: Control) -> str {
             "Steam API key (personal, Workshop)",
             "Clave API de Steam (personal, Workshop)",
         )
+        .SteamAccount => t_or(s, "String_SteamAccountTitle", "Steam account (depot downloads)")
         .DepotBoxKey => fb(
             s,
             "DepotBox API key (personal)",
@@ -772,6 +802,37 @@ pub fn personal_key_configured(s: State, provider: str) -> bool {
         "depotbox" => s.depotbox_personal_configured
         _ => false
     }
+}
+
+/// Steam account row status (vía AY): configured username from
+/// settings (never a secret) plus host-reported session
+/// presence once known; pending QR wins while it runs.
+pub fn steam_account_status_label(s: State) -> str {
+    if s.steam_login_pending {
+        return t_or(s, "String_SteamLoginQrWaiting",
+            "Waiting for the QR challenge from the depot engine…")
+    }
+    let account = bluestar.storage.settings_steam_account(s.settings)
+    if account is .None {
+        return t_or(s, "String_SteamAccountAnonymous",
+            "Anonymous (no account configured)")
+    }
+    let name = account ?? ""
+    let base = bluestar.i18n.localization.format(
+        t_or(s, "String_SteamAccountConfiguredFormat", "Configured: {0}"),
+        [name],
+    )
+    if !s.steam_session_known {
+        return base
+    }
+    let session = if s.steam_session_saved {
+        t_or(s, "String_SteamAccountSessionSaved",
+            "Saved session in the engine store")
+    } else {
+        t_or(s, "String_SteamAccountNoSession",
+            "No saved session in the engine store")
+    }
+    "${base} · ${session}"
 }
 
 priv fn bool_label(s: State, value: bool) -> str {
@@ -1037,6 +1098,7 @@ pub fn control_value(s: State, control: Control) -> str {
             s.steam_personal_configured,
             s.steam_key_source,
         )
+        .SteamAccount => steam_account_status_label(s)
         .DepotBoxKey => personal_key_status_label(
             s,
             s.depotbox_personal_configured,
@@ -1387,6 +1449,11 @@ priv fn select_section(mut s: State, section: Section) {
     // draft: a typed key must not linger in state.
     s.api_key_editing = ""
     s.api_key_draft = ""
+    // The QR challenge is display-only state: drop it when
+    // leaving the section (a pending login keeps running on
+    // the host and settles through the notice/account fold).
+    s.steam_qr_ascii = ""
+    s.steam_qr_url = ""
 }
 
 /// Opens the inline editor for one personal key. The draft starts
@@ -1443,6 +1510,34 @@ priv fn apply_delete_personal_key(mut s: State, provider: str) -> Vec<Effect> {
     [
         .DeletePersonalKey { provider: provider.clone() },
         .Notice { code: "deleting_personal_key", message: s.notice.clone() },
+    ]
+}
+
+/// Steam account actions (vía AY): pure state + HostRequired
+/// effect; Home routes them to the host auth task. Starting a
+/// second login while one is pending is refused in state.
+priv fn apply_steam_action(mut s: State, action: str) -> Vec<Effect> {
+    if action == "steam_login_qr" {
+        if s.steam_login_pending {
+            return []
+        }
+        s.steam_login_pending = true
+        s.steam_qr_ascii = ""
+        s.steam_qr_url = ""
+        s.notice = t_or(s, "String_SteamLoginQrWaiting",
+            "Waiting for the QR challenge from the depot engine…")
+    } else if action == "steam_login_cancel" {
+        if !s.steam_login_pending {
+            return []
+        }
+        s.notice = t_or(s, "String_SteamLoginCancelled",
+            "Steam QR sign-in cancelled; nothing was saved.")
+    } else {
+        s.notice = ""
+    }
+    [
+        .HostRequired { action: action.clone() },
+        .Notice { code: "host_required", message: s.notice.clone() },
     ]
 }
 
@@ -1642,9 +1737,49 @@ priv fn apply_msg(mut s: State, move msg: Msg) -> Vec<Effect> {
                 _ => {}
             }
         }
+        .ToggleSteamAccountPanel => {
+            s.steam_panel_open = !s.steam_panel_open
+            if s.steam_panel_open && !s.steam_session_known {
+                effects = apply_steam_action(mut s, "steam_auth_status")
+            }
+        }
+        .SteamLoginQr => effects = apply_steam_action(mut s, "steam_login_qr")
+        .SteamLogout => effects = apply_steam_action(mut s, "steam_logout")
+        .SteamAuthStatus =>
+            effects = apply_steam_action(mut s, "steam_auth_status")
+        .SteamCancelLogin =>
+            effects = apply_steam_action(mut s, "steam_login_cancel")
+        .SetSteamQrChallenge { ascii, url } => {
+            if s.steam_login_pending {
+                s.steam_qr_ascii = ascii.clone()
+                s.steam_qr_url = url.clone()
+                s.steam_qr_seq += 1
+                s.notice = t_or(s, "String_SteamLoginQrHint",
+                    "Scan this QR with the Steam app and approve the sign-in. The code refreshes on its own.")
+            }
+        }
+        .SetSteamAccountStatus { account, session_saved, known } => {
+            s.steam_session_saved = session_saved
+            s.steam_session_known = known
+            if account.len() > 0 {
+                s.settings.steam_account = .Some(account.clone())
+            }
+        }
+        .SetSteamLoginSettled { ok, account } => {
+            s.steam_login_pending = false
+            s.steam_qr_ascii = ""
+            s.steam_qr_url = ""
+            if ok && account.len() > 0 {
+                s.settings.steam_account = .Some(account.clone())
+                s.steam_session_saved = true
+                s.steam_session_known = true
+            }
+        }
         .Back => {
             s.api_key_editing = ""
             s.api_key_draft = ""
+            s.steam_qr_ascii = ""
+            s.steam_qr_url = ""
             effects = [.Back]
         }
     }
@@ -1825,6 +1960,105 @@ priv fn personal_key_editor(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+/// Inline Steam account panel (Advanced, vía AY): status,
+/// description, the live QR challenge painted as a canvas grid
+/// (black on white; URL text only when the motor sent no
+/// ascii), and sign-in / sign-out / session-check actions.
+/// The challenge lives only in state while pending.
+priv fn steam_account_panel(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    let configured =
+        bluestar.storage.settings_steam_account(s.settings) is .Some(_)
+    v.col(
+        "steam-account-panel",
+        ui.Box {
+            gap: 8.0,
+            style: v.style(ui.Style {
+                radius: 12.0 * s.theme.radius,
+                bg: .Some(theme.surface),
+                border_w: bluestar.gui.library.card_border_w(s.theme),
+                border: .Some(theme.accent),
+                pad: ui.Insets.all(12.0),
+            }),
+        },
+    ) { mut v =>
+        v.text(
+            "steam-account-title",
+            t_or(s, "String_SteamAccountTitle",
+                "Steam account (depot downloads)"),
+            v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
+        )
+        v.text(
+            "steam-account-status",
+            steam_account_status_label(s),
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        v.text(
+            "steam-account-desc",
+            t_or(s, "String_SteamAccountDesc",
+                "Sign in with the Steam app QR code so depot and Workshop downloads can use your account. Only the username is stored in settings; the refresh token stays in the engine session store."),
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        if s.steam_login_pending {
+            let grid = bluestar.gui.library.qr_grid_from_ascii(s.steam_qr_ascii)
+            if grid.width > 0 {
+                bluestar.gui.library.qr_canvas(
+                    mut v, "steam-qr-${s.steam_qr_seq}", grid, 232.0)
+                v.text(
+                    "steam-qr-hint",
+                    t_or(s, "String_SteamLoginQrHint",
+                        "Scan this QR with the Steam app and approve the sign-in. The code refreshes on its own."),
+                    v.style(ui.Style { color: .Some(theme.muted) }),
+                )
+            } else if s.steam_qr_url.len() > 0 {
+                v.text(
+                    "steam-qr-url",
+                    bluestar.i18n.localization.format(
+                        t_or(s, "String_SteamLoginQrUrlFallback",
+                            "If the QR does not render, open this link in the Steam app: {0}"),
+                        [s.steam_qr_url.clone()],
+                    ),
+                    v.style(ui.Style { color: .Some(theme.accent) }),
+                )
+            } else {
+                v.text(
+                    "steam-qr-waiting",
+                    t_or(s, "String_SteamLoginQrWaiting",
+                        "Waiting for the QR challenge from the depot engine…"),
+                    v.style(ui.Style { color: .Some(theme.muted) }),
+                )
+            }
+        }
+        v.row("steam-account-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            if s.steam_login_pending {
+                v.button(
+                    "steam-login-cancel",
+                    t_or(s, "String_Cancel", "Cancel"),
+                    .SteamCancelLogin,
+                )
+            } else {
+                v.button(
+                    "steam-login-qr",
+                    t_or(s, "String_SteamLoginQrBtn", "Sign in with QR"),
+                    .SteamLoginQr,
+                )
+                if configured {
+                    v.button(
+                        "steam-logout",
+                        t_or(s, "String_SteamLogoutBtn", "Sign out"),
+                        .SteamLogout,
+                    )
+                }
+                v.button(
+                    "steam-auth-status",
+                    t_or(s, "String_SteamAuthStatusBtn", "Check session"),
+                    .SteamAuthStatus,
+                )
+            }
+        }
+    }
+}
+
 priv fn section_panel(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
     v.col("section-${s.section.id()}", ui.Box { gap: 10.0 }) { mut v =>
@@ -1850,6 +2084,9 @@ priv fn section_panel(mut v: ui.View<Msg>, s: State) {
         let rows = controls(s.section)
         for i in 0..rows.len() {
             control_row(mut v, s, rows[i], i == s.focus_index)
+        }
+        if s.section is .Advanced && s.steam_panel_open {
+            steam_account_panel(mut v, s)
         }
         if s.section is .Advanced && s.api_key_editing.len() > 0 {
             personal_key_editor(mut v, s)
@@ -2426,4 +2663,86 @@ test "settings animations toggle refreshes theme live (vía AT)" {
     let back = on(mut s, .Toggle(.Animations))
     assert s.theme.animations
     assert has_kind(back, "theme_changed")
+}
+
+test "settings steam account panel QR login lifecycle (vía AY)" {
+    let s = fixture_state("es", false)
+    assert controls(.Advanced).contains(.SteamAccount)
+    assert control_msg(.SteamAccount, false) == .ToggleSteamAccountPanel
+    assert control_value(s, .SteamAccount).contains("Anónimo")
+    // Abrir el panel pide el estado de sesión al host una vez.
+    let opened_effects = on(mut s, .ToggleSteamAccountPanel)
+    assert s.steam_panel_open
+    assert has_kind(opened_effects, "host_required")
+    if opened_effects[0] is .HostRequired { action } {
+        assert action == "steam_auth_status"
+    } else {
+        assert false
+    }
+    let _ = on(mut s, .SetSteamAccountStatus {
+        account: "", session_saved: false, known: true,
+    })
+    assert s.steam_session_known && !s.steam_session_saved
+    // Reabrir con estado conocido no vuelve a pedirlo.
+    let _ = on(mut s, .ToggleSteamAccountPanel)
+    let reopened = on(mut s, .ToggleSteamAccountPanel)
+    assert !has_kind(reopened, "host_required")
+    // Login QR: pendiente, doble arranque rechazado, challenge
+    // solo mientras está pendiente y con rotación contada.
+    let login = on(mut s, .SteamLoginQr)
+    assert s.steam_login_pending
+    if login[0] is .HostRequired { action } {
+        assert action == "steam_login_qr"
+    } else {
+        assert false
+    }
+    assert on(mut s, .SteamLoginQr).len() == 0
+    let _ = on(mut s, .SetSteamQrChallenge {
+        ascii: "fixture-ascii", url: "https://fixture.invalid/qr",
+    })
+    assert s.steam_qr_ascii == "fixture-ascii"
+    assert s.steam_qr_seq == 1
+    // Cancelar emite la acción y el settle limpia todo sin
+    // guardar cuenta.
+    let cancel = on(mut s, .SteamCancelLogin)
+    if cancel[0] is .HostRequired { action } {
+        assert action == "steam_login_cancel"
+    } else {
+        assert false
+    }
+    let _ = on(mut s, .SetSteamLoginSettled { ok: false, account: "" })
+    assert !s.steam_login_pending
+    assert s.steam_qr_ascii == "" && s.steam_qr_url == ""
+    assert bluestar.storage.settings_steam_account(s.settings) is .None
+    // Challenge tardío fuera de pendiente se ignora.
+    let _ = on(mut s, .SetSteamQrChallenge {
+        ascii: "late", url: "https://fixture.invalid/late",
+    })
+    assert s.steam_qr_ascii == "" && s.steam_qr_seq == 1
+    // Settle exitoso guarda la cuenta y marca sesión guardada.
+    let _ = on(mut s, .SteamLoginQr)
+    let _ = on(mut s, .SetSteamLoginSettled {
+        ok: true, account: "fixture_account",
+    })
+    assert !s.steam_login_pending
+    assert bluestar.storage.settings_steam_account(s.settings)
+        == .Some("fixture_account")
+    assert s.steam_session_saved && s.steam_session_known
+    assert control_value(s, .SteamAccount).contains("fixture_account")
+    // Logout emite la acción; el estado cae con el fold del host.
+    let logout = on(mut s, .SteamLogout)
+    if logout[0] is .HostRequired { action } {
+        assert action == "steam_logout"
+    } else {
+        assert false
+    }
+    // El panel renderiza en Advanced con la cuenta configurada.
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    let _ = dispatch(mut w, mut s, .SelectSection(.Advanced), mut shell)
+    assert w.a11y.speak(
+        ui.key("root").child("settings").child("settings-body")
+            .child("section-scroll").child("section-advanced")
+            .child("steam-account-panel").child("steam-account-status"),
+    ).contains("fixture_account")
 }

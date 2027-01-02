@@ -3302,6 +3302,18 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                                 checked: false,
                                 selected: [],
                             })
+                        } else if action == "steam_login_qr"
+                            || action == "steam_logout"
+                            || action == "steam_auth_status"
+                            || action == "steam_login_cancel" {
+                            // Steam account panel (vía AY): the
+                            // host auth task runs the engine
+                            // sidecar off the executor loop; the
+                            // QR challenge and the settled result
+                            // fold back through host results.
+                            s.host_effects.push(host_effect(
+                                action, "", "", "", ""))
+                            s.host_polling = true
                         } else if action == "debug_report"
                             || action == "debug_log_folder" {
                             s.settings_state.notice = ""

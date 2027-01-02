@@ -195,7 +195,11 @@ suite 756/756, entrada 64). Vías AV/AW/AX (entradas 65-67,
 sobre `9b3d210`): login QR, delete de perfil GUI+CLI con
 campos enmascarados y notices del host por i18n, y release
 prep (notas borrador + checklist de corte, sin publicar);
-87 comandos, 2.230 claves ×2. Los «gaps chicos» de arriba
+87 comandos, 2.230 claves ×2. Vía AY (entrada 69, sobre la
+integración AV+AW+AX `d8683c3`): superficie GUI de login Steam
+(panel en Settings → Advanced con QR en canvas, logout y estado
+de sesión; tarea auth propia fuera del executor, cancelación al
+cerrar); 2.248 claves ×2. Los «gaps chicos» de arriba
 (Play/Kill sobre la card enfocada, ToggleLanguage sin persistir,
 `engine detect` con facts vacíos, playtime sin checkpoint,
 `already_running` fijo, `--desktop` CLI `lnk_not_ported`,
@@ -235,7 +239,15 @@ esta lista aunque no se repitan ítem por ítem.
    motor), Workshop depot por sidecar tras gate BLU y branch
    protegida con password por job en ambos motores. QR
    implementado en vía AV (entrada 65): begin/poll HTTP propio
-   del motor + `steam login --qr` streaming en BlueStar.
+   del motor + `steam login --qr` streaming en BlueStar, y
+   superficie GUI en vía AY (entrada 69): panel Steam account
+   en Settings → Advanced (estado anónimo/configurada + sesión
+   guardada, login QR pintado desde el `qr_ascii` del motor en
+   canvas blanco/negro con rotación y fallback URL, cancelar,
+   logout y check de sesión; tarea auth fork propia para no
+   frenar descargas/launches, cuenta persistida solo tras
+   confirmación del motor con token guardado y propagada al
+   pump sin reiniciar).
    Queda: captcha de login con contraseña sin respuesta
    posible (el protocolo no trae gid ni campo; exit 5
    sugiriendo QR), FFI cuenta/Workshop ya
@@ -330,7 +342,8 @@ esta lista aunque no se repitan ítem por ítem.
    efecto (solo wash gradiente), font de estilo sin aplicar,
    drag-and-drop de
    archivos del SO sin API en `ui`, embedding WebView bloqueado
-   sin HWND, raise de ventana sin API.
+   sin HWND, raise de ventana sin API. Login Steam GUI cerrado
+   en vía AY (entrada 69); queda su escaneo real en hardware.
 10. **Decisiones de Valen**: activar CI, firma/MSIX/Store, BLU en
     Linux, clave bundleada embebida, corte de catálogo/community
     a los workflows Blood. (Blood v0.0.29 adoptado en vía AJ.)
@@ -2378,3 +2391,60 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     BLU en Linux, firma/MSIX/Store, activar CI) según
     `docs/CUTOVER_CHECKLIST.md`; CI diseñada sin activar en
     `docs/ci/` y checklist en `docs/WINDOWS_TEST_CHECKLIST.md`.
+69. Vía AY — login Steam GUI QR en Settings (2027-01-02, sobre
+    `d8683c3`): panel «Steam account» en Advanced (control
+    `steam_account` antes de la clave API de Steam) con estado
+    anónimo/configurada + presencia de sesión guardada (check
+    `-auth-status` al abrir, presencia local no validada),
+    «Sign in with QR» que pinta el challenge del motor en
+    canvas (grilla decodificada del `qr_ascii` half-blocks con
+    quiet zone, runs horizontales negros sobre blanco para
+    escaneo en tema oscuro, clave con contador de rotación;
+    fallback a la URL del challenge como texto si el ascii no
+    parsea), Cancel, «Sign out» y «Check session». Host: las
+    acciones `steam_login_qr|steam_logout|steam_auth_status|
+    steam_login_cancel` viajan Home → `host_effects` → cola
+    auth del `ExecutorBox` y corren en tarea fork propia
+    (`auth_pump`), nunca en el executor secuencial, para que
+    el polling QR de minutos no frene descargas ni launches;
+    el challenge intermedio y el resultado se pliegan por
+    `host_results` y el tick host se mantiene vivo mientras el
+    login está pendiente. Cancelación real: variante
+    `run_engine_auth_qr_cancellable` en `depot_sidecar` (la
+    original delega con `false`, CLI intacto) que manda
+    `cancel` + kill con gracia al apretar Cancel o al cerrar
+    la ventana (`executor_request_stop`), sin dejar el motor
+    polleando un challenge que nadie va a escanear. Semántica
+    espejo del CLI AS/AV: la cuenta se persiste en
+    `settings.json` solo si exit 0 + evento login + username
+    válido (misma validación que el CLI) + `token_saved`,
+    sobre el snapshot de settings más fresco (un login de
+    minutos no pisa cambios hechos mientras tanto), y se
+    propaga en vivo a `pump_host` y al pump de descargas
+    (`pump_set_steam_account`) sin reiniciar; logout borra la
+    sesión del motor y la config local declarando parciales;
+    sin programa motor o en modo fixture, notice honesto y
+    nada se reclama. La challenge URL/ascii vive solo en
+    memoria de display (se descarta al salir de la sección,
+    al settle y al cancelar; nunca a disco ni logs). i18n:
+    18 claves `String_SteamAccount*|SteamLogin*|SteamLogout*|
+    SteamAuth*` EN/ES, tablas regeneradas (2.248 ×2). Tests
+    nuevos: ciclo de vida del panel en Settings (abrir/status/
+    login pendiente/doble arranque rechazado/challenge solo
+    pendiente/cancel/settle éxito y fallo/logout/render) y
+    decodificación de grilla QR (half-blocks, recorte cuadrado,
+    formas inválidas). Residuales documentales QR corregidos
+    (`docs/CLI.md`, checklist K2 con ítem GUI, notas de release
+    y headers de `cli.blood`/`gui/main.blood`/`runner.blood`/
+    `download_pump.blood`/`main.blood` que aún decían QR sin
+    soporte). Evidencia (toolchain 0.0.29): `blood check` ok,
+    suite completa 760/760 (758 base + 2 nuevos; el conteo i18n
+    del test de tablas actualizado a 2.248), `blood lint` exit 0
+    con 609 advices y 0 warnings (mismo conteo que la base),
+    IR linux-arm64 y windows-x64 de 278 shards cada uno
+    (281/283 archivos). Sin PR, merge a `main`, issues,
+    workflows activados ni releases. Brechas: escaneo real con la app
+    de Steam y runtime Windows sin verificar (checklist K2);
+    captcha sigue exit 5 por diseño del protocolo; el QR en
+    canvas no tiene paridad pixel verificada contra la app
+    WPF actual (superficie nueva, sin equivalente .NET).

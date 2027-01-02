@@ -46,8 +46,8 @@
 /// Shutdown cancels the active download before joining the
 /// executor. Account/branch facts resolve like the CLI (vía AS:
 /// username from settings/env, per-job branch password from the
-/// install dialog, both engines carry them; QR login stays
-/// unimplemented in the engine). Honest gaps: the active queue
+/// install dialog, both engines carry them; QR login runs on
+/// the Settings Steam account panel, vía AY). Honest gaps: the active queue
 /// is memory-only and prerequisites have no real system scan yet.
 ///
 /// The Detail WebView panel is hosted here too: Detail records
@@ -744,6 +744,18 @@ pub struct ExecutorBox {
     /// se instalan en la tarea ejecutora y avisan por
     /// `screen_notices`.
     pub protocol_queue: Vec<(bool, u64)> = []
+    /// Steam auth task (vía AY): actions queued by the Elm loop
+    /// (`steam_login_qr`/`steam_logout`/`steam_auth_status`),
+    /// executed on their own forked task so a QR login polling
+    /// for minutes never stalls downloads or launches on the
+    /// executor. `steam_auth_cancel` is the Cancel button /
+    /// shutdown flag the QR drain polls.
+    pub steam_auth_queue: Vec<str> = []
+    pub steam_auth_cancel: bool = false
+    /// Cancel pressed before the auth task picked the login up:
+    /// the pump must not reset it away when the login starts.
+    pub steam_auth_cancel_next: bool = false
+    pub steam_auth_running: bool = false
 }
 
 /// One finished session awaiting its community-telemetry
@@ -961,6 +973,14 @@ pub struct HostResult {
     pub online_fix_label: str = ""
     pub online_fix_detail: str = ""
     pub fixes_code: str = ""
+    /// Steam auth outcomes (vía AY): challenge intermediate
+    /// (`steam_qr_challenge`, ascii+url display only) and settled
+    /// login/logout/status with the account + session presence.
+    pub steam_qr_ascii: str = ""
+    pub steam_qr_url: str = ""
+    pub steam_account: str = ""
+    pub steam_session_saved: bool = false
+    pub steam_session_known: bool = false
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -1117,6 +1137,10 @@ priv fn executor_should_stop(box_id: u64) -> bool {
 priv fn executor_request_stop(box_id: u64) {
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         box.stop = true
+        // A pending QR login must not keep the process alive
+        // polling a challenge after the window closed (vía AY).
+        box.steam_auth_cancel = true
+        box.steam_auth_cancel_next = true
         true
     })
 }
@@ -1836,6 +1860,7 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
         .None => return
     }
     let jobs: Vec<HostJob> = []
+    let auth_actions: Vec<str> = []
     let i = counts.0
     while i < state.host_effects.len() {
         let effect = state.host_effects[i].clone()
@@ -1847,6 +1872,14 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
         }
         if state.detail.present && state.detail.record.id == effect.target {
             record = state.detail.record.clone()
+        }
+        if effect.kind == "steam_login_qr"
+            || effect.kind == "steam_logout"
+            || effect.kind == "steam_auth_status"
+            || effect.kind == "steam_login_cancel" {
+            auth_actions.push(effect.kind.clone())
+            i += 1
+            continue
         }
         jobs.push(HostJob { effect: effect, record: record })
         if state.host_effects[i].kind == "blu_activation"
@@ -1870,6 +1903,19 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
         k += 1
     }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        for action in auth_actions {
+            if action == "steam_login_cancel" {
+                if box.steam_auth_running {
+                    box.steam_auth_cancel = true
+                } else {
+                    // Login still queued: cancel it as it starts
+                    // instead of losing the press in the reset.
+                    box.steam_auth_cancel_next = true
+                }
+            } else {
+                box.steam_auth_queue.push(action.clone())
+            }
+        }
         for job in jobs { box.host_queue.push(job.clone()) }
     for mutation in mutations { box.mutation_queue.push(mutation.clone()) }
         box.host_drained = state.host_effects.len()
@@ -2233,6 +2279,322 @@ priv fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
         }
     }
     false
+}
+
+/// Same username gate as the CLI `steam` surface: the account
+/// the engine reports is persisted only if it is a plausible
+/// Steam username (1..64 bytes, no leading dash, no controls).
+priv fn valid_steam_account_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 || name.starts_with("-") {
+        return false
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if byte <= 32 || byte == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Freshest settings snapshot from the box: a QR login runs for
+/// minutes, so persisting the snapshot taken when it started
+/// would roll back any setting changed meanwhile.
+priv fn auth_fresh_settings(
+    box_id: u64,
+    fallback: bluestar.storage.SettingsRecord,
+) -> bluestar.storage.SettingsRecord {
+    match std.hot.try_with_box_mut<ExecutorBox, bluestar.storage.SettingsRecord>(
+        box_id, { mut box => box.current_settings.clone() }) {
+        .Some(settings) => settings
+        .None => fallback
+    }
+}
+
+/// Steam auth task pump (vía AY): runs ONE queued auth action
+/// (`steam_login_qr` / `steam_logout` / `steam_auth_status`)
+/// against the depot engine sidecar and folds the outcome back
+/// through `host_results`, exactly like the CLI `steam` surface
+/// (vía AS/AV): the account persists only after the engine
+/// confirms a login with a saved token, logout clears local
+/// config and declares partial states, status is local presence
+/// only. Runs on its own forked task (see `run`): a QR login
+/// polls for minutes and must not stall the executor loop.
+/// The challenge URL/ascii travel only in the intermediate
+/// `steam_qr_challenge` result for display, never to disk/logs.
+pub fn auth_pump(
+    box_id: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if box_id == 0 {
+        return 0
+    }
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (str, bluestar.services.download_pump.PumpHost, str, str, bluestar.storage.SettingsRecord, bool)>(box_id, { mut box =>
+        if box.steam_auth_queue.len() == 0 || box.steam_auth_running {
+            ("", box.pump_host.clone(), "", "/", box.current_settings.clone(), box.use_fixtures)
+        } else {
+            let action = box.steam_auth_queue[0].clone()
+            let rest: Vec<str> = []
+            for i in 1..box.steam_auth_queue.len() {
+                rest.push(box.steam_auth_queue[i].clone())
+            }
+            box.steam_auth_queue = rest
+            box.steam_auth_running = true
+            box.steam_auth_cancel = box.steam_auth_cancel_next
+                && action == "steam_login_qr"
+            box.steam_auth_cancel_next = false
+            (action, box.pump_host.clone(), box.app_data.clone(),
+                box.separator.clone(), box.current_settings.clone(),
+                box.use_fixtures)
+        }
+    }) {
+        .Some(values) => values
+        .None => return 0
+    }
+    let (action, pump_host, app_data, separator, settings, fixtures) = job
+    if action.len() == 0 {
+        return 0
+    }
+    let spanish = box_spanish(settings)
+    let result = HostResult { kind: action.clone() }
+    let program = match pump_host.engine_program {
+        .Some(path) => if path.trim().len() > 0 {
+            path.trim().clone()
+        } else {
+            ""
+        }
+        .None => ""
+    }
+    if fixtures {
+        result.notice = if spanish {
+            "Modo fixture: el inicio de sesión de Steam no se ejecuta."
+        } else {
+            "Fixture mode: Steam sign-in is not executed."
+        }
+    } else if program.len() == 0 {
+        result.notice = host_notice(settings,
+            "String_SteamAuthEngineUnavailable",
+            "No depot engine program is configured (BLUESTAR_DEPOT_ENGINE or the DepotDownloaderMod sidecar beside the executable), so Steam sign-in cannot run.",
+            [])
+    } else if action == "steam_login_qr" {
+        let engine = bluestar.downloads.depot_sidecar
+            .run_engine_auth_qr_cancellable(
+                program, true, pump_host.extra_env, pump_host.timeout_ms,
+                { url, ascii =>
+                    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id, { mut box =>
+                            box.host_results.push(HostResult {
+                                kind: "steam_qr_challenge",
+                                steam_qr_ascii: ascii.clone(),
+                                steam_qr_url: url.clone(),
+                            })
+                            true
+                        })
+                },
+                { =>
+                    match std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id, { mut box => box.steam_auth_cancel }) {
+                        .Some(flag) => flag
+                        .None => true
+                    }
+                },
+            )
+        let cancelled = match std.hot.try_with_box_mut<ExecutorBox, bool>(
+            box_id, { mut box => box.steam_auth_cancel }) {
+            .Some(flag) => flag
+            .None => false
+        }
+        let account = engine.account ?? ""
+        if cancelled {
+            result.notice = host_notice(settings,
+                "String_SteamLoginCancelled",
+                "Steam QR sign-in cancelled; nothing was saved.", [])
+        } else if engine.spawn_error is .Some(message) {
+            result.notice = host_notice(settings,
+                "String_SteamLoginFailedFormat",
+                "Steam QR sign-in failed: {0}", [message.clone()])
+        } else if engine.exit_code == .Some(0) && engine.event == "login"
+            && valid_steam_account_name(account) && engine.token_saved {
+            let updated = auth_fresh_settings(box_id, settings).clone()
+            updated.steam_account = .Some(account.clone())
+            updated.steam_remember_password = true
+            let persisted = app_data.len() > 0 && match (try bluestar.storage
+                .persist_settings(
+                    "${app_data}${separator}settings.json", updated, .None)) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            result.ok = persisted
+            result.steam_account = account.clone()
+            result.steam_session_saved = true
+            result.steam_session_known = true
+            if persisted {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id, { mut box =>
+                        box.current_settings = updated.clone()
+                        box.pump_host.steam_account = .Some(account.clone())
+                        box.pump_host.steam_remember = true
+                        true
+                    })
+                let _ = bluestar.services.download_pump
+                    .pump_set_steam_account(
+                        match std.hot.try_with_box_mut<ExecutorBox, u64>(
+                            box_id, { mut box => box.download_box }) {
+                            .Some(id) => id
+                            .None => 0
+                        },
+                        .Some(account.clone()), true)
+                result.notice = host_notice(settings,
+                    "String_SteamLoginSuccessFormat",
+                    "Steam account '{0}' signed in by QR; depot and Workshop downloads will use it.",
+                    [account.clone()])
+            } else {
+                result.notice = host_notice(settings,
+                    "String_SteamLoginFailedFormat",
+                    "Steam QR sign-in failed: {0}",
+                    [if spanish {
+                        "el motor confirmó la cuenta y guardó su token, pero la cuenta no se pudo guardar en los ajustes locales"
+                    } else {
+                        "the engine confirmed the account and saved its token, but the account could not be persisted locally"
+                    }])
+            }
+        } else {
+            let reason = if engine.exit_code == .Some(5) {
+                if spanish {
+                    "desafío vencido, denegado en la app o límite de intentos (exit 5)"
+                } else {
+                    "challenge expired, denied in the app, or rate limit (exit 5)"
+                }
+            } else if engine.exit_code == .Some(4) {
+                if spanish {
+                    "esta build del motor no puede login QR (exit 4, sin CM)"
+                } else {
+                    "this engine build cannot run QR login (exit 4, without CM)"
+                }
+            } else if engine.exit_code == .Some(2) {
+                if spanish {
+                    "el motor rechazó '-login-only -qr' (exit 2; motor viejo, actualizalo)"
+                } else {
+                    "the engine rejected '-login-only -qr' (exit 2; old engine, update it)"
+                }
+            } else if engine.exit_code == .Some(0) && !engine.token_saved {
+                if spanish {
+                    "el motor autenticó pero no guardó el token de refresco"
+                } else {
+                    "the engine authenticated but did not save its refresh token"
+                }
+            } else if spanish {
+                "el motor no confirmó el inicio de sesión"
+            } else {
+                "the engine did not confirm the sign-in"
+            }
+            result.notice = host_notice(settings,
+                "String_SteamLoginFailedFormat",
+                "Steam QR sign-in failed: {0}", [reason])
+        }
+    } else if action == "steam_logout" {
+        let previous = bluestar.storage.settings_steam_account(settings)
+        if previous is .None {
+            result.ok = true
+            result.steam_session_known = true
+            result.notice = if spanish {
+                "No había cuenta de Steam configurada; las descargas siguen anónimas."
+            } else {
+                "No Steam account was configured; downloads stay anonymous."
+            }
+        } else {
+            let account = previous ?? ""
+            let engine = bluestar.downloads.depot_sidecar.run_engine_auth(
+                program, "logout", .Some(account.clone()), false,
+                pump_host.extra_env, pump_host.timeout_ms)
+            let engine_confirmed = engine.exit_code == .Some(0)
+                && engine.event == "logout" && engine.spawn_error is .None
+            let updated = auth_fresh_settings(box_id, settings).clone()
+            updated.steam_account = .None
+            updated.steam_remember_password = false
+            let persisted = app_data.len() > 0 && match (try bluestar.storage
+                .persist_settings(
+                    "${app_data}${separator}settings.json", updated, .None)) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            if persisted {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id, { mut box =>
+                        box.current_settings = updated.clone()
+                        box.pump_host.steam_account = .None
+                        box.pump_host.steam_remember = false
+                        true
+                    })
+                let _ = bluestar.services.download_pump
+                    .pump_set_steam_account(
+                        match std.hot.try_with_box_mut<ExecutorBox, u64>(
+                            box_id, { mut box => box.download_box }) {
+                            .Some(id) => id
+                            .None => 0
+                        },
+                        .None, false)
+            } else {
+                // Local config still names the account: say so
+                // through the fold instead of clearing the UI.
+                result.steam_account = account.clone()
+            }
+            result.ok = engine_confirmed && persisted
+            result.steam_session_known = true
+            result.steam_session_saved = !engine_confirmed
+            result.notice = if engine_confirmed && persisted {
+                host_notice(settings, "String_SteamLogoutSuccessFormat",
+                    "Steam account '{0}' signed out; its saved session was deleted.",
+                    [account.clone()])
+            } else {
+                host_notice(settings, "String_SteamLogoutFailedFormat",
+                    "Steam sign-out failed: {0}",
+                    [if !persisted {
+                        if spanish {
+                            "la cuenta local no se pudo borrar de los ajustes"
+                        } else {
+                            "the local account could not be cleared from settings"
+                        }
+                    } else if spanish {
+                        "la cuenta local se borró, pero el motor no confirmó el borrado de la sesión guardada"
+                    } else {
+                        "the local account was cleared, but the engine did not confirm deleting the saved session"
+                    }])
+            }
+        }
+    } else {
+        // steam_auth_status: local presence only, no network.
+        let account = bluestar.storage.settings_steam_account(settings)
+        let engine = bluestar.downloads.depot_sidecar.run_engine_auth(
+            program, "status", account, false,
+            pump_host.extra_env, pump_host.timeout_ms)
+        if engine.exit_code == .Some(0) && engine.event == "auth_status"
+            && engine.spawn_error is .None {
+            result.ok = true
+            result.steam_session_known = true
+            result.steam_account = account ?? ""
+            for row in engine.accounts {
+                if result.steam_account.len() > 0
+                    && std.text.ascii_lower_str(row.account)
+                        == std.text.ascii_lower_str(result.steam_account) {
+                    result.steam_session_saved = row.has_refresh_token
+                }
+            }
+        } else {
+            result.notice = if spanish {
+                "Estado de sesión de Steam no disponible: el motor no respondió '-auth-status' (motor viejo o error de configuración)."
+            } else {
+                "Steam session status unavailable: the engine did not answer '-auth-status' (old engine or configuration error)."
+            }
+        }
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.steam_auth_running = false
+        box.steam_auth_cancel = false
+        box.steam_auth_cancel_next = false
+        box.host_results.push(result.clone())
+        true
+    })
+    1
 }
 
 /// Executor-side host jobs (vía O): delete/uninstall/cache/wipe,
@@ -3663,6 +4025,56 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
             if state.focus_index >= state.cards.len() && state.cards.len() > 0 {
                 state.focus_index = state.cards.len() - 1
             }
+        }
+        if result.kind == "steam_qr_challenge" {
+            // Live QR rotation for the Settings panel; the
+            // challenge is display-only state there.
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamQrChallenge {
+                    ascii: result.steam_qr_ascii.clone(),
+                    url: result.steam_qr_url.clone(),
+                },
+            )
+            state.host_polling = true
+        }
+        if result.kind == "steam_login_qr" {
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamLoginSettled {
+                    ok: result.ok,
+                    account: result.steam_account.clone(),
+                },
+            )
+        }
+        if result.kind == "steam_logout" {
+            if result.steam_account.len() == 0 {
+                state.settings_state.settings.steam_account = .None
+                state.settings_state.settings.steam_remember_password =
+                    false
+            }
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamAccountStatus {
+                    account: result.steam_account.clone(),
+                    session_saved: result.steam_session_saved,
+                    known: result.steam_session_known,
+                },
+            )
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamLoginSettled { ok: false, account: "" },
+            )
+        }
+        if result.kind == "steam_auth_status" && result.ok {
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetSteamAccountStatus {
+                    account: result.steam_account.clone(),
+                    session_saved: result.steam_session_saved,
+                    known: result.steam_session_known,
+                },
+            )
         }
         if result.ok
             && (result.kind == "personal_api_key_save"
@@ -5677,6 +6089,10 @@ pub fn apply_screen_results(
     state.host_polling = still_pending > 0
         || state.explore_state.loading
         || state.detail.screenshots_loading
+        // A pending QR login (vía AY) folds its challenge and
+        // settled result through host results for minutes; the
+        // tick chain must outlive the executor queues.
+        || state.settings_state.steam_login_pending
 }
 
 priv fn webview_surface_of(id: str) -> bluestar.platform.webview.Surface {
@@ -7024,6 +7440,27 @@ pub fn run(
                 webview_shutdown(box_id)
                 true
             }
+            // Steam auth task (vía AY): QR login polls the engine
+            // for minutes; it gets its own task so downloads and
+            // launches on the executor never stall behind it.
+            let auth_task = fork {
+                loop {
+                    let stopping = match std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id,
+                        { mut box => box.stop },
+                    ) {
+                        .Some(value) => value
+                        .None => true
+                    }
+                    if stopping {
+                        break
+                    }
+                    if auth_pump(box_id) == 0 {
+                        std.sys.Clock.sleep(std.time.nanos(100000000))
+                    }
+                }
+                true
+            }
             // Gamepad task (vía AC): evdev/XInput polling into the
             // mailbox; Elm drains it around GamepadTick.
             let gamepad = fork {
@@ -7040,6 +7477,7 @@ pub fn run(
             )
             executor_request_stop(box_id)
             cancel_downloads_on_shutdown(box_id)
+            let _ = std.tasks.Task.join_ok(move auth_task)
             let _ = std.tasks.Task.join_ok(move gamepad)
             let _ = std.tasks.Task.join_ok(move webview_task)
             let _ = std.tasks.Task.join_ok(move executor_task)
