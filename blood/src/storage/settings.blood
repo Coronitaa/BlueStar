@@ -71,6 +71,14 @@ pub struct SettingsRecord {
     pub modio_key_configured: bool
     pub thunderstore_key_configured: bool
     pub modio_api_url_configured: bool
+    /// Steam account username for depot/Workshop downloads (vía
+    /// AS, `steamAccount`); `None`/blank = anonymous CM, the
+    /// default. Username only: the password is never stored here
+    /// (engine token/environment/prompt contract).
+    pub steam_account: Option<str> = .None
+    /// Persist the engine refresh token after account login
+    /// (`steamRememberPassword`, `steam login --remember`).
+    pub steam_remember_password: bool = false
 }
 
 /// The `AppSettings` initializer defaults: what a missing file, a missing
@@ -120,6 +128,21 @@ pub fn default_settings() -> SettingsRecord {
         modio_key_configured: false,
         thunderstore_key_configured: false,
         modio_api_url_configured: false,
+        steam_account: .None,
+        steam_remember_password: false,
+    }
+}
+
+/// Effective Steam account username: trimmed stored value, or
+/// `None` (anonymous) when unset/blank.
+pub fn settings_steam_account(settings: SettingsRecord) -> Option<str> {
+    match settings.steam_account {
+        .Some(account) => if account.trim().len() > 0 {
+            .Some(account.trim().clone())
+        } else {
+            .None
+        }
+        .None => .None
     }
 }
 
@@ -309,6 +332,8 @@ pub fn parse_settings(text: str) -> SettingsRecord fails { StorageError } {
                 "instancesColumnCount" => settings.instances_column_count = as_i32(role, key, pair.value)?
                 "downloadServerCellId" => settings.download_server_cell_id = as_i32(role, key, pair.value)?
                 "modApiKeys" => parse_mod_api_keys(role, mut settings, pair.value)?
+                "steamAccount" => settings.steam_account = as_opt_str(role, key, pair.value)?
+                "steamRememberPassword" => settings.steam_remember_password = as_bool(role, key, pair.value)?
                 _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
             }
         }
@@ -575,7 +600,9 @@ pub fn serialize_settings(settings: SettingsRecord) -> str {
         "  \"hideForceDlcWarning\": ${settings_bool_json(settings.hide_force_dlc_warning)},",
         "  \"instancesColumnCount\": ${settings.instances_column_count},",
         "  \"downloadServerCellId\": ${settings.download_server_cell_id},",
-        "  \"modApiKeys\": ${mod_api_keys}",
+        "  \"modApiKeys\": ${mod_api_keys},",
+        "  \"steamAccount\": ${settings_opt_json(settings.steam_account)},",
+        "  \"steamRememberPassword\": ${settings_bool_json(settings.steam_remember_password)}",
         "}",
     ]
     std.text.join(lines, "\n")
@@ -860,6 +887,12 @@ pub fn patch_settings_json(
     push_settings_change(mut changes, "downloadServerCellId",
         "${settings.download_server_cell_id}",
         old.download_server_cell_id != settings.download_server_cell_id)
+    push_settings_change(mut changes, "steamAccount",
+        settings_opt_json(settings.steam_account),
+        !opt_str_eq(old.steam_account, settings.steam_account))
+    push_settings_change(mut changes, "steamRememberPassword",
+        settings_bool_json(settings.steam_remember_password),
+        old.steam_remember_password != settings.steam_remember_password)
 
     let edits: Vec<TextEdit> = []
     let missing: Vec<SettingsFieldChange> = []
@@ -1373,7 +1406,9 @@ priv fn parse_settings_bool(value: str) -> bool fails { SettingsSetError } {
 /// spaces). Whitelist only — language, download-dir (sets both the
 /// default download and last install directory, like
 /// `SetDefaultDownloadDirectoryAsync`), delete-depots-after-install,
-/// show-nsfw, show-drm, explore-grid-view. API keys are deliberately
+/// show-nsfw, show-drm, explore-grid-view, and steam-account (vía
+/// AS: username only, blank/`none` clears back to anonymous; the
+/// password is never accepted here). API keys are deliberately
 /// absent: .NET sets them in the GUI, never via argv.
 pub fn apply_settings_set(
     settings: SettingsRecord,
@@ -1393,9 +1428,18 @@ pub fn apply_settings_set(
         "show-nsfw" => updated.show_nsfw_content = parse_settings_bool(value)?
         "show-drm" => updated.show_drm_content = parse_settings_bool(value)?
         "explore-grid-view" => updated.explore_grid_view = parse_settings_bool(value)?
+        "steam-account" => {
+            let account = value.trim()
+            updated.steam_account = if account.len() == 0
+                || std.text.ascii_lower_str(account) == "none" {
+                .None
+            } else {
+                .Some(account.clone())
+            }
+        }
         _ => fail SettingsSetError {
             code: "unknown_setting",
-            message: "Unknown setting '${normalized}'. Valid: language, download-dir, delete-depots-after-install, show-nsfw, show-drm, explore-grid-view.",
+            message: "Unknown setting '${normalized}'. Valid: language, download-dir, delete-depots-after-install, show-nsfw, show-drm, explore-grid-view, steam-account.",
         }
     }
     SettingsSetResult { settings: updated, key: normalized, value: value.clone() }
@@ -1538,7 +1582,9 @@ test "settings writer serializes defaults in dotnet shape" {
   "hideForceDlcWarning": false,
   "instancesColumnCount": 0,
   "downloadServerCellId": 0,
-  "modApiKeys": null
+  "modApiKeys": null,
+  "steamAccount": null,
+  "steamRememberPassword": false
 }
 """
     assert serialize_settings(default_settings()) == expected
@@ -1730,6 +1776,18 @@ test "settings set validation matches the dotnet cli" {
         .settings.delete_depots_after_install == false
     assert apply_settings_set(settings, "explore-grid-view", "off")?
         .settings.explore_grid_view == false
+    // Vía AS: steam-account stores the username only; none clears.
+    let account = apply_settings_set(settings, "steam-account", " someuser ")?
+    assert account.settings.steam_account == .Some("someuser")
+    assert settings_steam_account(account.settings) == .Some("someuser")
+    let cleared = apply_settings_set(account.settings, "steam-account", "none")?
+    assert cleared.settings.steam_account is .None
+    assert settings_steam_account(cleared.settings) is .None
+    let parsed = parse_settings("{\"steamAccount\": \"someuser\"}")?
+    assert settings_steam_account(parsed) == .Some("someuser")
+    assert serialize_settings(parsed).contains("\"steamAccount\": \"someuser\"")
+    let patched = patch_settings_json("{\"language\": \"es\"}", parsed)?
+    assert parse_settings(patched)?.steam_account == .Some("someuser")
     // Boolean error echoes the value, exactly like .NET.
     match (try apply_settings_set(settings, "show-nsfw", "maybe")) {
         .Ok(_) => assert false

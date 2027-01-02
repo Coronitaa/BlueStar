@@ -3678,9 +3678,26 @@ pub fn workshop_search(
     parse_workshop_search(body)
 }
 
+/// Depot engine facts for the Workshop pubfile route (vía AS),
+/// resolved by the caller like the depot download path: engine
+/// program, whitelisted child environment, Steam account username
+/// (`None` = anonymous, the default). The account password never
+/// travels here: the engine reads `DDM_PASSWORD` /
+/// `DDM_PASSWORD_FILE` / `DDM_GUARD_CODE` from the whitelisted
+/// environment or uses its saved refresh token.
+pub struct WorkshopEngine {
+    pub program: Option<str> = .None
+    pub env: Vec<str> = []
+    pub steam_account: Option<str> = .None
+    pub remember_password: bool = false
+    pub timeout_ms: u64 = 0
+}
+
 /// Classifies DepotDownloader/SteamCMD stdout for the pubfile route:
-/// `requires_owned_account` when Steam demands a licence, `not_ported`
-/// when the sidecar cannot do pubfile at all, `download_failed`
+/// `requires_owned_account` when Steam demands a licence,
+/// `steam_auth_required` when account authentication is the
+/// blocker (credentials/Guard/captcha), `not_ported` when the
+/// engine build cannot do pubfile at all, `download_failed`
 /// otherwise. Pure, so the classification is testable without Steam.
 pub fn classify_workshop_downloader_output(
     output: str,
@@ -3694,14 +3711,22 @@ pub fn classify_workshop_downloader_output(
         || text.contains("download item") && text.contains("failed (failure)") {
         return err(
             "requires_owned_account",
-            "Steam requires an account that owns this game to download the workshop item.",
+            "Steam requires an account that owns this game to download the workshop item. Configure that account with 'steam login <username>' (or settings steam-account) and retry.",
+        )
+    }
+    if text.contains("captcha") || text.contains("steam guard")
+        || text.contains("guard code") || text.contains("authentication failed")
+        || text.contains("exit 5") {
+        return err(
+            "steam_auth_required",
+            "Steam account authentication failed (credentials, Steam Guard, rate limit, or a captcha this path cannot answer). In sidecar mode the engine needs a saved refresh token or DDM_PASSWORD/DDM_PASSWORD_FILE, plus DDM_GUARD_CODE when Steam asks.",
         )
     }
     if text.contains("not_ported") || text.contains("unsupported")
-        && text.contains("pubfile") {
+        && text.contains("pubfile") || text.contains("exit 4") {
         return err(
             "not_ported",
-            "Workshop depot downloads are not ported to Blood yet; only direct CDN files can be fetched.",
+            "The depot engine build cannot download Workshop items (no CM/pubfile support; QR login is not supported either). Use a current DepotDownloaderMod engine beside the executable.",
         )
     }
     err(
@@ -3710,22 +3735,109 @@ pub fn classify_workshop_downloader_output(
     )
 }
 
-/// Depot pubfile route: the sidecar does not support Workshop pubfile
-/// downloads yet, so after the gate this is a structured `not_ported`
-/// — never a third-party mirror and never a fake success.
+/// Depot pubfile route (vía AS): runs the Rust depot engine as a
+/// bounded sidecar (`-pubfile`, anonymous or with the configured
+/// Steam account) into `dir`, through the same supervisor as depot
+/// downloads. BLU gate first, before any process or disk work.
+/// Without an engine program this is a structured `not_ported` —
+/// never a third-party mirror and never a fake success. Returns
+/// `dir` on completion with files present.
 pub fn workshop_download_pubfile(
     membership: bluestar.core.blu.BluMembership,
+    engine: WorkshopEngine,
     app_id: u64,
     published_file_id: u64,
-) -> ModPackage
+    dir: str,
+) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(membership, .Workshop)?
-    let _ = app_id
-    let _ = published_file_id
-    fail err(
-        "not_ported",
-        "Workshop depot downloads are not ported to Blood yet; only direct CDN files can be fetched.",
+    let program = match engine.program {
+        .Some(path) => path.trim().clone()
+        .None => ""
+    }
+    if program.len() == 0 {
+        fail err(
+            "not_ported",
+            "Workshop depot downloads need the Rust depot engine (DepotDownloaderMod beside the executable or BLUESTAR_DEPOT_ENGINE); only direct CDN files can be fetched without it.",
+        )
+    }
+    make_dirs(dir)?
+    let account: Option<str> = match engine.steam_account {
+        .Some(name) => if name.trim().len() > 0 {
+            .Some(name.trim().clone())
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let args = bluestar.core.depotdownloader.pubfile_args(
+        app_id, published_file_id, dir, .None, account)
+    if account is .Some(_) && engine.remember_password {
+        args.push("-remember-password")
+    }
+    args.push("-max-downloads")
+    args.push("8")
+    args.push("--json-progress")
+    let env: Vec<str> = []
+    for entry in engine.env {
+        if entry.starts_with("DDM_DEPOT_KEY=")
+            || entry.starts_with("DDM_BRANCH_PASSWORD=")
+            || entry.starts_with("DDM_SIDECAR=") {
+            continue
+        }
+        if account is .None && (entry.starts_with("DDM_PASSWORD=")
+            || entry.starts_with("DDM_PASSWORD_FILE=")
+            || entry.starts_with("DDM_GUARD_CODE=")) {
+            continue
+        }
+        env.push(entry.clone())
+    }
+    env.push("DDM_SIDECAR=1")
+    let result = bluestar.downloads.depot_sidecar.run_sidecar(
+        bluestar.downloads.depot_sidecar.SidecarSpec {
+            program: program,
+            args: args,
+            env: env,
+            secret_file: .None,
+            secret_arg_flag: "",
+            timeout_ms: engine.timeout_ms,
+            cancel_after_ms: 0,
+            cancel_grace_ms: 2000,
+        },
+        { _event => bluestar.downloads.depot_sidecar.SidecarControl.Continue },
     )
+    match result.outcome {
+        .Completed => {
+            if !dir_has_files(dir) {
+                fail err(
+                    "download_failed",
+                    "The depot engine reported success but produced no workshop files.",
+                )
+            }
+            dir.clone()
+        }
+        .Cancelled => fail err(
+            "download_failed",
+            "The workshop download was cancelled.",
+        )
+        _ => {
+            let detail = "${result.error ?? ""}\n${result.stderr_tail}"
+            if result.exit_code == .Some(5) {
+                fail err(
+                    "steam_auth_required",
+                    "Steam account authentication failed (exit 5: credentials, Steam Guard, rate limit, or a captcha this path cannot answer). In sidecar mode the engine needs a saved refresh token or DDM_PASSWORD/DDM_PASSWORD_FILE, plus DDM_GUARD_CODE when Steam asks.",
+                )
+            }
+            if result.exit_code == .Some(4) {
+                fail err(
+                    "not_ported",
+                    "The depot engine build cannot download Workshop items (exit 4, no CM/pubfile support; QR login is not supported either). Use a current DepotDownloaderMod engine beside the executable.",
+                )
+            }
+            fail classify_workshop_downloader_output(detail)
+        }
+    }
 }
 
 priv fn workshop_marker_json(item: WorkshopItem) -> str {
@@ -3769,20 +3881,23 @@ priv fn looks_like_html(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Downloads a Workshop item's direct CDN file into
+/// Downloads a Workshop item into
 /// `workshop_cache/<appId>/<id>/content` with an `item.json` marker;
 /// the cache is reused only while the marker's `time_updated` matches
-/// and content exists. Items without a direct file URL need the depot
-/// route (`not_ported` today) or an owning account — classified, never
-/// mirrored from third parties, never faked.
+/// and content exists. Items with a direct CDN file fetch it over
+/// HTTPS; items without one take the depot pubfile route through
+/// the engine sidecar (vía AS, anonymous or with the configured
+/// Steam account) — classified on failure, never mirrored from
+/// third parties, never faked.
 pub fn workshop_download(
     membership: bluestar.core.blu.BluMembership,
     separator: str,
     cache_root: str,
     expected_app_id: u64,
     published_file_id: u64,
+    engine: WorkshopEngine,
 ) -> ModPackage
-    needs { http.Client, std.sys.Fs, std.sys.Process }
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(membership, .Workshop)?
     let item = workshop_item(published_file_id)?
@@ -3826,13 +3941,23 @@ pub fn workshop_download(
     let file_url = match item.file_url {
         .Some(url) => url.clone()
         .None => {
-            // No direct CDN file: the depot pubfile route is the only
-            // honest path, and it is not ported yet.
-            return workshop_download_pubfile(
+            // No direct CDN file: the depot pubfile route through
+            // the engine sidecar (vía AS).
+            let _ = workshop_download_pubfile(
                 membership,
+                engine,
                 item.app_id,
                 published_file_id,
+                content_dir.clone(),
             )?
+            match (try std.sys.Fs.write(marker, std.bytes.of_str(workshop_marker_json(item)))) {
+                .Ok(_) => {}
+                .Err(_) => fail err(
+                    "download_failed",
+                    "Cannot write the workshop cache marker.",
+                )
+            }
+            return move package
         }
     }
     make_dirs(content_dir)?
@@ -3890,7 +4015,7 @@ pub fn workshop_download_and_install(
     published_file_id: u64,
     allow_low_confidence: bool,
 ) -> bluestar.services.mods.InstallOutcome
-    needs { http.Client, std.sys.Fs, std.sys.Process }
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { bluestar.services.mods.ModsError } {
     bluestar.services.mods.authorize_operation(context.membership, .Workshop)?
     let downloaded = workshop_download(
@@ -3899,6 +4024,12 @@ pub fn workshop_download_and_install(
         cache_root,
         expected_app_id,
         published_file_id,
+        WorkshopEngine {
+            program: context.depot_engine_path.clone(),
+            env: context.depot_env.clone(),
+            steam_account: context.steam_account.clone(),
+            remember_password: context.steam_remember,
+        },
     )?
     install_downloaded(context, downloaded, allow_low_confidence)?
 }
@@ -5395,16 +5526,29 @@ test "workshop support detail summaries and id parsing" {
         "Encountered 401 (Unauthorized). No manifest request code",
     )
     assert denied.code == "requires_owned_account"
-    let gated = try workshop_download_pubfile(free_member(), 294100, 111)
-    assert gated.is_err()
-    if gated is .Err(error) {
-        assert error.code == "blu_required"
+    // Vía AS: gate first; without an engine program the pubfile
+    // route is an honest not_ported naming the missing engine.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, bluestar.downloads.depot_sidecar.NoProcess } {
+        let gated = try workshop_download_pubfile(
+            free_member(), WorkshopEngine {}, 294100, 111, "/data/ws")
+        assert gated.is_err()
+        if gated is .Err(error) {
+            assert error.code == "blu_required"
+        }
+        let not_ported = try workshop_download_pubfile(
+            active_member(), WorkshopEngine {}, 294100, 111, "/data/ws")
+        assert not_ported.is_err()
+        if not_ported is .Err(error) {
+            assert error.code == "not_ported"
+            assert error.message.contains("BLUESTAR_DEPOT_ENGINE")
+        }
     }
-    let not_ported = try workshop_download_pubfile(active_member(), 294100, 111)
-    assert not_ported.is_err()
-    if not_ported is .Err(error) {
-        assert error.code == "not_ported"
-    }
+    let auth = classify_workshop_downloader_output(
+        "Steam exige captcha (NeedCaptcha)")
+    assert auth.code == "steam_auth_required"
+    let no_cm = classify_workshop_downloader_output(
+        "error: no implementado (exit 4): Workshop necesita CM")
+    assert no_cm.code == "not_ported"
 }
 
 test "workshop text search builder parser gate and stub" {
@@ -5735,8 +5879,72 @@ test "download and install thunderstore zip through stub, gate first" {
     }
 }
 
+test "workshop pubfile runs the engine sidecar, exit 5 is auth (via AS)" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host } {
+        let dir = "/tmp/bluestar-workshop-test-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let argv_file = "${dir}/argv.txt"
+        // Fake engine: records argv, drops a file into -dir, done.
+        let ok_script = "${dir}/engine-ok.sh"
+        std.sys.write_text(ok_script,
+            "#!/bin/sh\necho \"$$@\" > \"$$DDM_TEST_ARGV\"\nwhile [ $$# -gt 0 ]; do if [ \"$$1\" = \"-dir\" ]; then mkdir -p \"$$2\"; echo mod-bytes > \"$$2/mod.bin\"; fi; shift; done\nprintf '%s\\n' '{\"event\":\"done\",\"downloaded_bytes\":9,\"total_bytes\":9,\"files_completed\":1}'\nexit 0\n")?
+        let auth_script = "${dir}/engine-auth.sh"
+        std.sys.write_text(auth_script,
+            "#!/bin/sh\necho 'Steam exige captcha' >&2\nexit 5\n")?
+        for script in [ok_script.clone(), auth_script.clone()] {
+            let chmod = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", script.clone()],
+                cwd: "",
+                env: .None,
+                stdout: std.sys.Stream.Null,
+                stderr: std.sys.Stream.Null,
+                timeout_ns: 0,
+            })?
+            assert chmod.status is .Code { code: 0 }
+        }
+        let content = "${dir}/content"
+        let done = workshop_download_pubfile(
+            active_member(),
+            WorkshopEngine {
+                program: .Some(ok_script.clone()),
+                env: ["PATH=/usr/bin:/bin", "DDM_TEST_ARGV=${argv_file}"],
+                steam_account: .Some("someuser"),
+            },
+            294100,
+            111222333,
+            content,
+        )?
+        assert done == content
+        assert std.sys.Fs.read_text("${content}/mod.bin")?.contains("mod-bytes")
+        let argv = std.sys.Fs.read_text(argv_file)?
+        assert argv.contains("-app 294100 -pubfile 111222333")
+        assert argv.contains("-username someuser")
+        assert argv.contains("--json-progress")
+        // Exit 5 settles as steam_auth_required, never success.
+        let refused = try workshop_download_pubfile(
+            active_member(),
+            WorkshopEngine {
+                program: .Some(auth_script.clone()),
+                env: ["PATH=/usr/bin:/bin"],
+                steam_account: .Some("someuser"),
+            },
+            294100,
+            111222333,
+            "${dir}/content2",
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "steam_auth_required"
+        }
+    }
+}
+
 test "workshop cdn download caches with marker and reuses" {
-    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, bluestar.downloads.depot_sidecar.NoProcess } {
         let headers = http.ClientHeaders.new()
         http.ClientStubCtrl.add_route(http.StubRoute.ok(
             http.Method.Post,
@@ -5756,6 +5964,7 @@ test "workshop cdn download caches with marker and reuses" {
             "/data/cache",
             294100,
             111222333,
+            WorkshopEngine {},
         )?
         assert downloaded.layout is .SteamWorkshop
         assert downloaded.source.provider == "workshop"
@@ -5774,6 +5983,7 @@ test "workshop cdn download caches with marker and reuses" {
             "/data/cache",
             294100,
             111222333,
+            WorkshopEngine {},
         )?
         assert reused.path == downloaded.path
         let wrong_game = try workshop_download(
@@ -5782,6 +5992,7 @@ test "workshop cdn download caches with marker and reuses" {
             "/data/cache",
             550,
             111222333,
+            WorkshopEngine {},
         )
         assert wrong_game.is_err()
         if wrong_game is .Err(error) {
@@ -5793,6 +6004,7 @@ test "workshop cdn download caches with marker and reuses" {
             "/data/cache",
             294100,
             111222333,
+            WorkshopEngine {},
         )
         assert gated.is_err()
         if gated is .Err(error) {

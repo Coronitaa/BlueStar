@@ -33,9 +33,10 @@
 /// Contract with the engine (fixed by `include/depotdownloader_mod.h`
 /// in the engine repo):
 /// - request JSON: `app_id` + `output_dir` always; without
-///   `manifest_file` the engine resolves the depot over an
-///   anonymous Steam CM session (`depot_id`, `branch`,
-///   `manifest_id`, `branch_password` optional); with
+///   `manifest_file` the engine resolves the depot over a Steam
+///   CM session (`depot_id`, `branch`, `manifest_id`,
+///   `branch_password` optional; anonymous unless `username`
+///   names an account, vía AS); with
 ///   `manifest_file` + `cdn_base` it runs the local fixture /
 ///   LanCache form. `max_concurrent`, `validate` and `delta` ride
 ///   along either way. Secrets (`depot_key_hex`,
@@ -44,13 +45,17 @@
 ///   returns is redacted against them.
 /// - callback events (JSON, valid only during the call):
 ///   `resolved`, `started`, `progress`, `delta_reuse`,
-///   `file_completed`, `done`. They are normalized into the
+///   `file_completed`, `done`, plus auth shapes (`auth`,
+///   `auth_required`, `guard_required`, `captcha_required`,
+///   `authenticated`). They are normalized into the
 ///   sidecar's `ProgressEvent` so the runner, queue and history
 ///   cannot tell the two paths apart; `bytes_per_sec` is derived
 ///   here from progress deltas because the FFI events do not
 ///   carry it.
 /// - return codes: 0 done, 1 engine error, 2 config, 3 cancelled,
-///   4 not implemented, 5 auth required. `ddm_last_error` carries
+///   4 not implemented (QR login; account/Workshop fields on an
+///   engine build that does not expose them yet), 5 account
+///   authentication failed (credentials/Guard/captcha). `ddm_last_error` carries
 ///   the detail (thread-local: read on the thread that ran the
 ///   download, before any other FFI call there). Exit 0 without a
 ///   `done` event is a protocol failure, never a success — the
@@ -117,6 +122,19 @@ pub struct DepotFfiConfig {
     pub max_concurrent: u64
     pub validate: bool
     pub delta: bool
+    /// Steam account username (vía AS); `None`/blank = anonymous
+    /// CM, the default. Emitted as `username` on the CM form
+    /// only. The password never travels from BlueStar: the engine
+    /// uses its saved refresh token / environment contract.
+    pub username: Option<str> = .None
+    /// Persist the engine refresh token after login
+    /// (`remember_password`); only with a username.
+    pub remember_password: bool = false
+    /// Workshop published-file id (`pubfile`); 0 = depot download.
+    pub pubfile: u64 = 0
+    /// Workshop UGC id (`ugc`); 0 = none. `pubfile` wins in the
+    /// engine when both are set.
+    pub ugc: u64 = 0
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -204,6 +222,23 @@ pub fn request_json(config: DepotFfiConfig) -> str {
             fields.push("\"branch_password\":${json_escape(password)}")
         }
     }
+    // Vía AS optional account/Workshop fields, CM form only: an
+    // engine build without them answers exit 4 honestly instead
+    // of silently downloading anonymously.
+    if present(config.manifest_file) is .None {
+        if present(config.username) is .Some(account) {
+            fields.push("\"username\":${json_escape(account)}")
+            if config.remember_password {
+                fields.push("\"remember_password\":true")
+            }
+        }
+        if config.pubfile > 0 {
+            fields.push("\"pubfile\":${config.pubfile}")
+        }
+        if config.ugc > 0 {
+            fields.push("\"ugc\":${config.ugc}")
+        }
+    }
     let max_concurrent = if config.max_concurrent == 0 { 8 } else { config.max_concurrent }
     fields.push("\"max_concurrent\":${max_concurrent}")
     fields.push("\"validate\":${config.validate}")
@@ -265,6 +300,15 @@ pub fn parse_ffi_event(line: str) -> Option<bluestar.downloads.depot_sidecar.Pro
                     "files_completed" => {
                         event.files_completed = bluestar.storage.as_u64(role, key, pair.value)?
                     }
+                    "message" | "detail" => {
+                        event.detail = bluestar.storage.as_str(role, key, pair.value)?
+                    }
+                    "account" | "username" | "branch" => {
+                        let named = bluestar.storage.as_str(role, key, pair.value)?
+                        if event.detail.len() == 0 {
+                            event.detail = named
+                        }
+                    }
                     _ => { let skipped = pair.value; bluestar.storage.skip_value(role, mut skipped)? }
                 }
             }
@@ -276,10 +320,12 @@ pub fn parse_ffi_event(line: str) -> Option<bluestar.downloads.depot_sidecar.Pro
     }
     match parsed {
         .Some(value) => {
-            match value.kind {
-                "resolved" | "started" | "progress" | "delta_reuse"
-                | "file_completed" | "done" => .Some(value)
-                _ => .None
+            if bluestar.downloads.depot_sidecar.is_known_event(value.kind) {
+                value.detail = bluestar.downloads.depot_sidecar
+                    .bounded_tail(value.detail.trim(), 256)
+                .Some(value)
+            } else {
+                .None
             }
         }
         .None => .None
@@ -296,8 +342,8 @@ pub fn map_ffi_error(code: i32, detail: str) -> str {
         0 => ""
         2 => "Depot engine rejected its configuration (FFI exit 2)${suffix}"
         3 => "Depot download cancelled${suffix}"
-        4 => "Depot engine cannot run this download yet (FFI exit 4, not implemented in the engine; anonymous CM covers public depots, account auth/QR/Workshop are not ported)${suffix}"
-        5 => "Depot engine needs account authentication for this download (FFI exit 5; anonymous CM covers public depots only)${suffix}"
+        4 => "Depot engine cannot run this download yet (FFI exit 4, not implemented in the engine: QR login is not supported, use account login with a username; account/Workshop fields need an engine build that exposes them)${suffix}"
+        5 => "Steam account authentication failed (FFI exit 5: credentials, Steam Guard, rate limit, or a captcha this path cannot answer; the engine needs a saved refresh token or its password environment)${suffix}"
         _ => "Depot engine failed (FFI exit ${code})${suffix}"
     }
 }
@@ -737,6 +783,24 @@ test "request JSON: fixture form and in-process secrets" {
     assert cm.contains("\"branch_password\":\"s3cret-branch\"")
     config.branch_password = .Some("")
     assert !request_json(config).contains("branch_password")
+    // Vía AS: account/Workshop optional fields on the CM form.
+    config.username = .Some("someuser")
+    config.remember_password = true
+    config.pubfile = 123456789
+    let account = request_json(config)
+    assert account.contains("\"username\":\"someuser\"")
+    assert account.contains("\"remember_password\":true")
+    assert account.contains("\"pubfile\":123456789")
+    assert !account.contains("\"ugc\"")
+    config.pubfile = 0
+    config.ugc = 987654321
+    assert request_json(config).contains("\"ugc\":987654321")
+    // Fixture form drops them (no CM session to spend them on).
+    config.manifest_file = .Some("/data/481_999.manifest")
+    let fixture = request_json(config)
+    assert !fixture.contains("username")
+    assert !fixture.contains("pubfile")
+    assert !fixture.contains("\"ugc\"")
 }
 
 test "ffi events parse all six kinds, stray events are ignored" {
@@ -772,6 +836,12 @@ test "ffi events parse all six kinds, stray events are ignored" {
     assert parse_ffi_event("{\"event\":\"mystery\",\"done_bytes\":1}") is .None
     assert parse_ffi_event("{\"event\":\"progress\",\"done_bytes\":\"x\"}") is .None
     assert parse_ffi_event("") is .None
+    // Vía AS: auth callback events surface with detail.
+    let guard = parse_ffi_event(
+        "{\"event\":\"guard_required\",\"message\":\"Steam Guard code needed\"}",
+    )
+    assert guard is .Some(event) && event.kind == "guard_required"
+    assert guard is .Some(event) && event.detail == "Steam Guard code needed"
 }
 
 test "ffi error and outcome mapping per return code" {
@@ -781,7 +851,9 @@ test "ffi error and outcome mapping per return code" {
     assert map_ffi_error(2, "request sin output_dir").contains("FFI exit 2")
     assert map_ffi_error(3, "cancelado").contains("cancelled")
     assert map_ffi_error(4, "").contains("not implemented in the engine")
-    assert map_ffi_error(5, "").contains("account authentication")
+    assert map_ffi_error(5, "").contains("authentication failed")
+    assert map_ffi_error(5, "").contains("captcha")
+    assert map_ffi_error(4, "").contains("QR login is not supported")
     assert map_ffi_error(9, "").contains("FFI exit 9")
     let none: Option<bluestar.downloads.depot_sidecar.SidecarControl> = .None
     assert outcome_for(0, true, false, none) is .Completed

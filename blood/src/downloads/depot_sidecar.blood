@@ -11,11 +11,17 @@
 /// Contract with the engine (the same one an FFI embedding would
 /// have to honour, minus process boundaries):
 /// - argv: `-app -depot -dir -max-downloads --json-progress` for a
-///   public depot, which the engine resolves over an anonymous Steam
-///   CM session (PICS, depot key, manifest request code, CDN
-///   discovery). A local manifest override inserts
-///   `-manifestfile <file>` after `-depot` (fixture/LanCache runs),
-///   and `-depotkeys <file>` is added when a depot key is supplied. The key itself only ever lives in that file, created
+///   public depot, which the engine resolves over a Steam CM
+///   session (PICS, depot key, manifest request code, CDN
+///   discovery): anonymous by default, or the configured account
+///   (`-username <account>`, vía AS) when the caller supplies one.
+///   A non-public branch rides as `-branch <name>`; its password
+///   never does (environment, below). A local manifest override
+///   inserts `-manifestfile <file>` after `-depot`
+///   (fixture/LanCache runs; no CM session then, so account and
+///   branch are omitted rather than silently ignored by the
+///   engine), and `-depotkeys <file>` is added when a depot key is
+///   supplied. The key itself only ever lives in that file, created
 ///   mode 0600 under a caller-chosen directory and deleted when the
 ///   run settles, whatever the outcome. It never appears in argv,
 ///   the child environment, progress lines, errors or history.
@@ -24,20 +30,35 @@
 ///   chunk CDN base and `DDM_SIDECAR=1` marks sidecar mode, in which
 ///   stdin EOF also cancels (a dead parent cannot orphan the child).
 ///   A `DDM_DEPOT_KEY` entry in `extra_env` is dropped on purpose:
-///   the key travels by file, not by environment.
+///   the key travels by file, not by environment. The per-job
+///   branch password is injected as `DDM_BRANCH_PASSWORD` (any
+///   inherited entry is dropped first, so one job's password can
+///   never leak into the next); the account password/guard code
+///   reach the child only through the caller's whitelisted
+///   `DDM_PASSWORD` / `DDM_PASSWORD_FILE` / `DDM_GUARD_CODE`
+///   entries and only when an account is configured — BlueStar
+///   itself never holds the account password. In sidecar mode the
+///   engine cannot prompt, so account login needs a saved refresh
+///   token or those environment entries.
 /// - stdout: one JSON object per line (`started`, `progress`,
-///   `done`); anything else is ignored, so a stray human line from
-///   the engine cannot break progress accounting. stderr is drained
+///   `done`, plus the auth/resolved shapes `auth`,
+///   `auth_required`, `guard_required`, `captcha_required`,
+///   `authenticated`, `resolved`, `delta_reuse`,
+///   `file_completed`); anything else is ignored, so a stray human
+///   line from the engine cannot break progress accounting. Auth
+///   events carry no byte counters and never overwrite them. stderr is drained
 ///   continuously (a chatty child cannot deadlock on a full pipe)
 ///   and kept as a bounded tail for error reporting.
 /// - stdin: the single line `cancel` asks for cooperative
 ///   cancellation; the engine checks it between chunks and exits 3
 ///   with its resume state persisted.
 /// - exit codes: 0 done, 1 engine error, 2 usage/config, 3
-///   cancelled, 4 not implemented yet (e.g. a download that needs
-///   account auth: the engine answers honestly instead of
-///   pretending). Exit 0 without a
-///   `done` event is a protocol failure, never a success.
+///   cancelled, 4 not implemented in the engine (QR login, a
+///   protected branch without its password, a build without CM),
+///   5 account authentication failed (credentials, Steam Guard,
+///   rate limit, or a captcha this path cannot answer). Exit 0
+///   without a `done` event is a protocol failure, never a
+///   success.
 /// - timeout: a hard wall-clock budget (`timeout_ms`, 0 = none).
 ///   On expiry the supervisor asks `cancel`, waits
 ///   `cancel_grace_ms`, then kills the process group and reaps it.
@@ -45,12 +66,19 @@
 ///   pause request (pause is cancel+resume, as in .NET: the engine
 ///   state file makes the next run reuse verified chunks).
 ///
-/// What this does not do: account auth (login/QR), Workshop and
-/// anything needing an owned license are not in the engine yet —
-/// anonymous CM covers public depots only. A local manifest file,
-/// a CDN base and a depot key remain optional caller overrides
-/// (fixture/LanCache); without them the engine resolves everything
-/// itself over anonymous CM. The CLI only takes this path when an
+/// Account auth and Workshop depot downloads run through the
+/// engine (vía AS): the account is only a username here,
+/// Workshop pubfile jobs build their spec in `mods_online`, and
+/// QR login stays honestly unimplemented in the engine (exit 4).
+/// Standalone auth delegates to the engine's own modes
+/// (`-login-only`/`-logout`/`-auth-status`, see `run_engine_auth`
+/// below): login verifies the session and saves the refresh
+/// token, logout deletes refresh+guard from the session store,
+/// status reads that store locally without network.
+/// A local manifest file, a CDN base and a depot key remain
+/// optional caller overrides (fixture/LanCache); without them the
+/// engine resolves everything itself over CM, anonymous unless an
+/// account is configured. The CLI only takes this path when an
 /// engine program is configured; otherwise it keeps answering
 /// `not_ported`. Sourcing the depot key from
 /// `instance.json` is also pending: the storage reader drops key
@@ -162,6 +190,10 @@ pub struct ProgressEvent {
     pub chunks_downloaded: u64
     pub chunks_skipped: u64
     pub files_completed: u64
+    /// Human detail for auth/resolved events (bounded, secret-free
+    /// by contract: account/branch/message, never a password or
+    /// token). Empty for byte-bearing events.
+    pub detail: str = ""
 }
 
 pub fn empty_event(kind: str) -> ProgressEvent {
@@ -176,6 +208,7 @@ pub fn empty_event(kind: str) -> ProgressEvent {
         chunks_downloaded: 0,
         chunks_skipped: 0,
         files_completed: 0,
+        detail: "",
     }
 }
 
@@ -203,6 +236,9 @@ pub struct SidecarSpec {
     pub cancel_after_ms: u64
     /// Grace between the stdin `cancel` line and the group kill.
     pub cancel_grace_ms: u64
+    /// Extra secret values to redact from errors/stderr (the
+    /// per-job branch password). Never logged or persisted.
+    pub redact: Vec<str> = []
 }
 
 /// How one run settled, with the last progress counters seen.
@@ -252,16 +288,49 @@ pub struct DepotSidecarConfig {
     pub cancel_after_ms: u64
     pub cancel_grace_ms: u64
     pub max_downloads: u64
+    /// Steam account username (vía AS); `None`/blank = anonymous
+    /// CM, the default. Only the username: the password reaches
+    /// the engine by its own environment/token/prompt contract.
+    pub steam_account: Option<str> = .None
+    /// Persist the engine refresh token after login
+    /// (`-remember-password`); only with an account.
+    pub remember_password: bool = false
+    /// Branch name; `None`/blank/`public` = engine default.
+    pub branch: Option<str> = .None
+    /// Per-job branch password (secret): injected as
+    /// `DDM_BRANCH_PASSWORD` environment for this child only,
+    /// redacted from every error, never argv/logs/history.
+    pub branch_password: Option<str> = .None
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000
 }
 
+/// Event kinds the engine may emit on `--json-progress` (and the
+/// FFI callback): the byte-bearing three plus auth/resolved
+/// shapes. Auth kinds are surfaced, never discarded (vía AS), but
+/// they carry no counters.
+pub fn is_auth_event(kind: str) -> bool {
+    match kind {
+        "auth" | "auth_required" | "guard_required"
+        | "captcha_required" | "authenticated" | "login_required" => true
+        _ => false
+    }
+}
+
+pub fn is_known_event(kind: str) -> bool {
+    match kind {
+        "started" | "progress" | "done" | "resolved"
+        | "delta_reuse" | "file_completed" => true
+        _ => is_auth_event(kind)
+    }
+}
+
 /// Parses one stdout line as a progress event. Non-JSON lines,
 /// malformed JSON and unknown event kinds answer `None`: progress
-/// accounting must survive a stray human line, and only the three
-/// contract events move the queue.
+/// accounting must survive a stray human line, and only contract
+/// events move the queue.
 pub fn parse_progress_line(line: str) -> Option<ProgressEvent> {
     let text = line.trim()
     if !text.starts_with("{") {
@@ -308,6 +377,15 @@ pub fn parse_progress_line(line: str) -> Option<ProgressEvent> {
                     "files_completed" => {
                         event.files_completed = bluestar.storage.as_u64(role, key, pair.value)?
                     }
+                    "message" | "detail" => {
+                        event.detail = bluestar.storage.as_str(role, key, pair.value)?
+                    }
+                    "account" | "username" | "branch" => {
+                        let named = bluestar.storage.as_str(role, key, pair.value)?
+                        if event.detail.len() == 0 {
+                            event.detail = named
+                        }
+                    }
                     _ => { let skipped = pair.value; bluestar.storage.skip_value(role, mut skipped)? }
                 }
             }
@@ -319,7 +397,8 @@ pub fn parse_progress_line(line: str) -> Option<ProgressEvent> {
     }
     match parsed {
         .Some(value) => {
-            if value.kind == "started" || value.kind == "progress" || value.kind == "done" {
+            if is_known_event(value.kind) {
+                value.detail = bounded_tail(value.detail.trim(), 256)
                 return .Some(value)
             }
             .None
@@ -352,7 +431,9 @@ pub fn redact_secrets(text: str, secret_content: str) -> str {
     for line in secret_content.lines() {
         for part in line.split(";") {
             let token = part.trim()
-            if token.len() >= 16 {
+            // Whole secret lines (branch password) redact from 4
+            // chars; the depot id fragment before `;` stays.
+            if token.len() >= 4 {
                 out = std.text.join(out.split(token), "<redacted>")
             }
         }
@@ -382,7 +463,10 @@ pub fn map_error(result: SidecarResult) -> str {
             }
             let code = result.exit_code ?? 1
             if code == 4 {
-                return "Depot engine cannot run this download yet (exit 4, not implemented in the engine; anonymous CM covers public depots, account auth/QR/Workshop are not ported)${detail}"
+                return "Depot engine cannot run this download yet (exit 4, not implemented in the engine: QR login is not supported, use account login with a username; a protected branch also needs its branch password)${detail}"
+            }
+            if code == 5 {
+                return "Steam account authentication failed (exit 5: credentials, Steam Guard, rate limit, or a captcha this path cannot answer; in sidecar mode the engine needs a saved refresh token or DDM_PASSWORD/DDM_PASSWORD_FILE, plus DDM_GUARD_CODE when Steam asks)${detail}"
             }
             if code == 2 {
                 return "Depot engine rejected its configuration (exit 2)${detail}"
@@ -392,12 +476,35 @@ pub fn map_error(result: SidecarResult) -> str {
     }
 }
 
+/// True when the run resolves over CM (no local manifest
+/// override): only then do account/branch reach the engine.
+priv fn cm_form(config: DepotSidecarConfig) -> bool {
+    match config.manifest_file {
+        .Some(manifest) => manifest.trim().len() == 0
+        .None => true
+    }
+}
+
+priv fn present_text(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.trim().len() > 0 {
+            .Some(text.trim().clone())
+        } else {
+            .None
+        }
+        .None => .None
+    }
+}
+
 /// Engine argv for a depot run. Without a manifest override this is
-/// the anonymous-CM form (`-app -depot -dir -max-downloads
-/// --json-progress`, no secrets); a non-blank `manifest_file` adds
-/// `-manifestfile <file>` after `-depot`. No secret ever appears
-/// here: the depot key travels in the `-depotkeys` file whose path
-/// is the only thing argv carries.
+/// the CM form (`-app -depot [-branch <name>] [-username
+/// <account>] -dir -max-downloads --json-progress`, anonymous
+/// unless an account is configured); a non-blank `manifest_file`
+/// adds `-manifestfile <file>` after `-depot` and drops
+/// account/branch (no CM session to spend them on). No secret ever
+/// appears here: the depot key travels in the `-depotkeys` file
+/// whose path is the only thing argv carries, and the branch
+/// password travels by environment (see `depot_spec`).
 pub fn depot_args(config: DepotSidecarConfig, keys_path: Option<str>) -> Vec<str> {
     let args: Vec<str> = [
         "-app", "${config.app_id}",
@@ -407,6 +514,20 @@ pub fn depot_args(config: DepotSidecarConfig, keys_path: Option<str>) -> Vec<str
         if manifest.trim().len() > 0 {
             args.push("-manifestfile")
             args.push(manifest.clone())
+        }
+    }
+    if cm_form(config) {
+        if present_text(config.branch) is .Some(branch)
+            && branch != "public" {
+            args.push("-branch")
+            args.push(branch)
+        }
+        if present_text(config.steam_account) is .Some(account) {
+            args.push("-username")
+            args.push(account)
+            if config.remember_password {
+                args.push("-remember-password")
+            }
         }
     }
     args.push("-dir")
@@ -426,14 +547,32 @@ pub fn depot_args(config: DepotSidecarConfig, keys_path: Option<str>) -> Vec<str
 /// never a depot key), secret file when a key is configured.
 pub fn depot_spec(config: DepotSidecarConfig) -> SidecarSpec {
     let env: Vec<str> = []
+    let account: Option<str> = if cm_form(config) {
+        present_text(config.steam_account)
+    } else {
+        .None
+    }
     for entry in config.extra_env {
         if entry.starts_with("DDM_DEPOT_KEY=") || entry.starts_with("DDM_CDN_BASE=")
-            || entry.starts_with("DDM_SIDECAR=") {
+            || entry.starts_with("DDM_SIDECAR=")
+            || entry.starts_with("DDM_BRANCH_PASSWORD=") {
+            continue
+        }
+        // Account secrets only travel when an account is actually
+        // configured for this job; anonymous runs never see them.
+        if account is .None && (entry.starts_with("DDM_PASSWORD=")
+            || entry.starts_with("DDM_PASSWORD_FILE=")
+            || entry.starts_with("DDM_GUARD_CODE=")) {
             continue
         }
         env.push(entry.clone())
     }
     env.push("DDM_SIDECAR=1")
+    if cm_form(config) {
+        if present_text(config.branch_password) is .Some(password) {
+            env.push("DDM_BRANCH_PASSWORD=${password}")
+        }
+    }
     if config.cdn_base is .Some(base) {
         if base.trim().len() > 0 {
             env.push("DDM_CDN_BASE=${base.trim()}")
@@ -458,6 +597,10 @@ pub fn depot_spec(config: DepotSidecarConfig) -> SidecarSpec {
         env: env,
         secret_file: secret_file,
         secret_arg_flag: "-depotkeys",
+        redact: match present_text(config.branch_password) {
+            .Some(password) => [password]
+            .None => []
+        },
         timeout_ms: config.timeout_ms,
         cancel_after_ms: config.cancel_after_ms,
         cancel_grace_ms: config.cancel_grace_ms,
@@ -639,7 +782,13 @@ needs { std.sys.Process, std.sys.Clock } {
                     state.pending = state.pending[cut + 1..state.pending.len()].clone()
                     if parse_progress_line(line) is .Some(event) {
                         state.events_seen += 1
-                        state.last = event.clone()
+                        // Auth/resolved events carry no counters
+                        // and must not zero the settled totals.
+                        if event.kind == "started"
+                            || event.kind == "progress"
+                            || event.kind == "done" {
+                            state.last = event.clone()
+                        }
                         if event.kind == "done" {
                             state.done_seen = true
                         }
@@ -712,6 +861,11 @@ pub fn run_sidecar(
     let secret_content = match spec.secret_file {
         .Some(secret) => secret.content.clone()
         .None => ""
+    }
+    for extra in spec.redact {
+        if extra.trim().len() > 0 {
+            secret_content = "${secret_content}\n${extra.trim()}"
+        }
     }
     let secret_path: Option<str> = .None
     if spec.secret_file is .Some(secret) {
@@ -829,7 +983,11 @@ pub fn run_sidecar(
                 for line in rest.lines() {
                     if parse_progress_line(line) is .Some(event) {
                         events_seen += 1
-                        last = event.clone()
+                        if event.kind == "started"
+                            || event.kind == "progress"
+                            || event.kind == "done" {
+                            last = event.clone()
+                        }
                         if event.kind == "done" {
                             done_seen = true
                         }
@@ -914,6 +1072,363 @@ pub fn run_sidecar(
     move result
 }
 
+/// One saved-session row from the engine's `-auth-status` JSON:
+/// presence flags and the SteamID only, never token/guard values
+/// (the engine does not emit them).
+pub struct EngineAuthAccount {
+    pub account: str
+    pub has_refresh_token: bool
+    pub has_guard_data: bool
+    pub steam_id: Option<u64>
+}
+
+/// How one engine auth-mode run settled (`-login-only`, `-logout`
+/// or `-auth-status`, all with `--json-progress`). `event` is the
+/// parsed JSON event kind (`login`, `logout`, `auth_status`) or
+/// empty when the engine emitted none we could parse — an old
+/// engine rejecting the flag, a spawn failure, or a protocol
+/// break; callers must not claim authentication/deletion then.
+/// `stderr_tail` and `spawn_error` are bounded and have the
+/// account password/guard values redacted out.
+pub struct EngineAuthResult {
+    pub exit_code: Option<u64>
+    pub signal: Option<u64>
+    pub spawn_error: Option<str>
+    pub event: str
+    pub account: Option<str>
+    pub steam_id: Option<u64>
+    /// Login path the engine took (`refresh_token`, `password`,
+    /// ...); empty outside a login event.
+    pub via: str
+    pub token_saved: bool
+    pub existed: bool
+    pub had_refresh_token: bool
+    pub had_guard_data: bool
+    pub accounts_removed: u64
+    pub file_removed: bool
+    pub session_file: str
+    pub accounts: Vec<EngineAuthAccount>
+    pub stderr_tail: str
+}
+
+pub fn empty_engine_auth_result() -> EngineAuthResult {
+    EngineAuthResult {
+        exit_code: .None,
+        signal: .None,
+        spawn_error: .None,
+        event: "",
+        account: .None,
+        steam_id: .None,
+        via: "",
+        token_saved: false,
+        existed: false,
+        had_refresh_token: false,
+        had_guard_data: false,
+        accounts_removed: 0,
+        file_removed: false,
+        session_file: "",
+        accounts: [],
+        stderr_tail: "",
+    }
+}
+
+/// Engine argv for one auth mode. Only the username ever rides in
+/// argv; the password reaches the engine through its environment
+/// contract (`DDM_PASSWORD`/`DDM_PASSWORD_FILE`, Guard through
+/// `DDM_GUARD_CODE`) or its saved refresh token. `-login-only`
+/// already implies remembering the session in the engine;
+/// `-remember-password` is still passed when the user chose it,
+/// so the choice is explicit on the wire. Unknown modes answer
+/// no argv and the runner refuses to spawn.
+pub fn engine_auth_args(
+    mode: str,
+    account: Option<str>,
+    remember: bool,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    match mode {
+        "login" => {
+            args.push("-login-only")
+            if account is .Some(name) {
+                args.push("-username")
+                args.push(name.clone())
+            }
+            if remember {
+                args.push("-remember-password")
+            }
+        }
+        "logout" => {
+            args.push("-logout")
+            if account is .Some(name) {
+                args.push("-username")
+                args.push(name.clone())
+            }
+        }
+        "status" => {
+            args.push("-auth-status")
+            if account is .Some(name) {
+                args.push("-username")
+                args.push(name.clone())
+            }
+        }
+        _ => return []
+    }
+    args.push("--json-progress")
+    move args
+}
+
+/// Explicit child environment for an auth run, filtered from the
+/// caller's whitelist: depot/branch secrets never travel to an
+/// auth run, and the account password/guard entries travel only
+/// for `login` (logout/status are local and need no secret).
+/// `DDM_SIDECAR=1` marks the non-interactive contract: no tty
+/// prompt, login by saved token or `DDM_PASSWORD`/
+/// `DDM_PASSWORD_FILE` (+ `DDM_GUARD_CODE` when Steam asks).
+pub fn engine_auth_env(
+    extra_env: Vec<str>,
+    include_account_secrets: bool,
+) -> Vec<str> {
+    let env: Vec<str> = []
+    for entry in extra_env {
+        if entry.starts_with("DDM_DEPOT_KEY=")
+            || entry.starts_with("DDM_CDN_BASE=")
+            || entry.starts_with("DDM_BRANCH_PASSWORD=")
+            || entry.starts_with("DDM_BRANCH_PASSWORD_FILE=")
+            || entry.starts_with("DDM_SIDECAR=") {
+            continue
+        }
+        if !include_account_secrets
+            && (entry.starts_with("DDM_PASSWORD=")
+                || entry.starts_with("DDM_PASSWORD_FILE=")
+                || entry.starts_with("DDM_GUARD_CODE=")) {
+            continue
+        }
+        env.push(entry.clone())
+    }
+    env.push("DDM_SIDECAR=1")
+    move env
+}
+
+/// Values of the account secret entries in `env`, for redacting
+/// them out of anything the engine prints. Never logged.
+priv fn env_secret_values(env: Vec<str>) -> Vec<str> {
+    let values: Vec<str> = []
+    for entry in env {
+        for prefix in ["DDM_PASSWORD=", "DDM_GUARD_CODE="] {
+            if entry.starts_with(prefix) {
+                let value = entry[prefix.len()..entry.len()].clone()
+                if value.len() > 0 {
+                    values.push(value)
+                }
+            }
+        }
+    }
+    move values
+}
+
+priv fn redact_values(text: str, values: Vec<str>) -> str {
+    let out = text.clone()
+    for value in values {
+        if value.len() > 0 {
+            out = std.text.join(out.split(value), "<redacted>")
+        }
+    }
+    move out
+}
+
+priv fn parse_engine_auth_accounts(
+    role: str,
+    value: std.json.Cursor,
+) -> Vec<EngineAuthAccount>
+fails { bluestar.storage.StorageError } {
+    let accounts: Vec<EngineAuthAccount> = []
+    if bluestar.storage.value_kind(role, value)? is .Null {
+        return move accounts
+    }
+    let array = value
+    loop {
+        let elem = bluestar.storage.next_elem(role, mut array)?
+        if elem is .None {
+            break
+        }
+        if elem is .Some(item) {
+            let cursor = item
+            bluestar.storage.expect_object(role, cursor)?
+            let row = EngineAuthAccount {
+                account: "",
+                has_refresh_token: false,
+                has_guard_data: false,
+                steam_id: .None,
+            }
+            loop {
+                let entry = bluestar.storage.next_field(role, mut cursor)?
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = bluestar.storage.field_key(role, pair)?
+                    match key {
+                        "account" => row.account =
+                            bluestar.storage.as_str(role, key, pair.value)?
+                        "has_refresh_token" => row.has_refresh_token =
+                            bluestar.storage.as_bool(role, key, pair.value)?
+                        "has_guard_data" => row.has_guard_data =
+                            bluestar.storage.as_bool(role, key, pair.value)?
+                        "steam_id" => row.steam_id =
+                            bluestar.storage.as_opt_u64(role, key, pair.value)?
+                        _ => {
+                            let skipped = pair.value
+                            bluestar.storage.skip_value(role, mut skipped)?
+                        }
+                    }
+                }
+            }
+            accounts.push(row)
+        }
+    }
+    move accounts
+}
+
+/// Parses one stdout line as an engine auth event. Non-JSON
+/// lines, malformed JSON and other event kinds answer `None`, so
+/// a stray human line cannot fake a login/logout/status result.
+pub fn parse_engine_auth_line(line: str) -> Option<EngineAuthResult> {
+    let text = line.trim()
+    if !text.starts_with("{") {
+        return .None
+    }
+    let role = "depot engine auth"
+    let object = std.json.Cursor.new(std.bytes.of_str(text))
+    let result = empty_engine_auth_result()
+    let parsed: Option<EngineAuthResult> = try {
+        bluestar.storage.expect_object(role, object)?
+        loop {
+            let entry = bluestar.storage.next_field(role, mut object)?
+            if entry is .None {
+                break
+            }
+            if entry is .Some(pair) {
+                let key = bluestar.storage.field_key(role, pair)?
+                match key {
+                    "event" => result.event =
+                        bluestar.storage.as_str(role, key, pair.value)?
+                    "account" => result.account =
+                        bluestar.storage.as_opt_str(role, key, pair.value)?
+                    "steam_id" => result.steam_id =
+                        bluestar.storage.as_opt_u64(role, key, pair.value)?
+                    "via" => result.via =
+                        bluestar.storage.as_str(role, key, pair.value)?
+                    "token_saved" => result.token_saved =
+                        bluestar.storage.as_bool(role, key, pair.value)?
+                    "existed" => result.existed =
+                        bluestar.storage.as_bool(role, key, pair.value)?
+                    "had_refresh_token" => result.had_refresh_token =
+                        bluestar.storage.as_bool(role, key, pair.value)?
+                    "had_guard_data" => result.had_guard_data =
+                        bluestar.storage.as_bool(role, key, pair.value)?
+                    "accounts_removed" => result.accounts_removed =
+                        bluestar.storage.as_u64(role, key, pair.value)?
+                    "file_removed" => result.file_removed =
+                        bluestar.storage.as_bool(role, key, pair.value)?
+                    "session_file" => result.session_file =
+                        bluestar.storage.as_str(role, key, pair.value)?
+                    "accounts" => result.accounts =
+                        parse_engine_auth_accounts(role, pair.value)?
+                    _ => {
+                        let skipped = pair.value
+                        bluestar.storage.skip_value(role, mut skipped)?
+                    }
+                }
+            }
+        }
+        bluestar.storage.close_object(role, object)?
+        .Some(result)
+    } catch {
+        bluestar.storage.StorageError { .. } => .None
+    }
+    match parsed {
+        .Some(value) => match value.event {
+            "login" | "logout" | "auth_status" => .Some(value)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Runs one bounded engine auth mode to settlement through
+/// `std.sys.Process.run_status` (layer-interceptable, unlike the
+/// download supervisor's native spawn, so CLI tests drive it
+/// with a fake engine). `timeout_ms` 0 leaves the engine's own
+/// login deadline in charge. Exit codes keep the engine
+/// contract: 0 done, 2 usage/config (an old engine rejecting
+/// the mode flag lands here), 4 not implemented in this build,
+/// 5 account authentication failed.
+pub fn run_engine_auth(
+    program: str,
+    mode: str,
+    account: Option<str>,
+    remember: bool,
+    extra_env: Vec<str>,
+    timeout_ms: u64,
+) -> EngineAuthResult needs { std.sys.Process } {
+    let result = empty_engine_auth_result()
+    let args = engine_auth_args(mode, account, remember)
+    if args.len() == 0 || program.trim().len() == 0 {
+        result.spawn_error = .Some(
+            "Depot engine auth mode '${mode}' has no program or argv to run.")
+        return move result
+    }
+    let secrets = env_secret_values(extra_env)
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: args,
+        cwd: "",
+        env: .Some(engine_auth_env(extra_env, mode == "login")),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: if timeout_ms > 0 && timeout_ms < 86400000 {
+            timeout_ms * 1000000
+        } else {
+            0
+        },
+    }
+    match (try std.sys.Process.run_status(command)) {
+        .Err(error) => {
+            result.spawn_error = .Some(redact_values(
+                "cannot start depot engine '${program}': ${error}", secrets))
+            move result
+        }
+        .Ok(output) => {
+            match output.status {
+                .Code { code } => result.exit_code = .Some(code.to_u64())
+                .Signal { number } => result.signal = .Some(number.to_u64())
+                .Unknown => {}
+            }
+            result.stderr_tail = bounded_tail(
+                redact_values(output.stderr.trim(), secrets), 512)
+            // The auth event is the last parseable one; warnings
+            // and stray lines around it carry no authority.
+            for line in output.stdout.lines() {
+                if parse_engine_auth_line(line) is .Some(event) {
+                    result.event = event.event.clone()
+                    result.account = event.account.clone()
+                    result.steam_id = event.steam_id
+                    result.via = event.via.clone()
+                    result.token_saved = event.token_saved
+                    result.existed = event.existed
+                    result.had_refresh_token = event.had_refresh_token
+                    result.had_guard_data = event.had_guard_data
+                    result.accounts_removed = event.accounts_removed
+                    result.file_removed = event.file_removed
+                    result.session_file = event.session_file.clone()
+                    result.accounts = event.accounts.clone()
+                }
+            }
+            move result
+        }
+    }
+}
+
 /// A `std.sys.Process` that spawns nothing: for tests and hosts
 /// where the sidecar must never run. `spawn_io` is denied by the
 /// missing native-spawn token, so a depot run under this layer
@@ -990,6 +1505,25 @@ test "progress lines parse, stray lines are ignored" {
     assert parse_progress_line("{\"event\":\"mystery\",\"done_bytes\":1}") is .None
     assert parse_progress_line("{\"event\":\"progress\",\"done_bytes\":\"x\"}") is .None
     assert parse_progress_line("") is .None
+    // Vía AS: auth events are surfaced with bounded detail, not
+    // discarded; resolved/delta shapes parse too.
+    let guard = parse_progress_line(
+        "{\"event\":\"guard_required\",\"message\":\"Steam Guard code needed\"}",
+    )
+    assert guard is .Some(event) && event.kind == "guard_required"
+    assert guard is .Some(event) && event.detail == "Steam Guard code needed"
+    assert guard is .Some(event) && is_auth_event(event.kind)
+    let authed = parse_progress_line(
+        "{\"event\":\"authenticated\",\"account\":\"someuser\"}",
+    )
+    assert authed is .Some(event) && event.detail == "someuser"
+    let captcha = parse_progress_line("{\"event\":\"captcha_required\"}")
+    assert captcha is .Some(event) && is_auth_event(event.kind)
+    let resolved = parse_progress_line(
+        "{\"event\":\"resolved\",\"branch\":\"beta\"}",
+    )
+    assert resolved is .Some(event) && event.detail == "beta"
+    assert !is_auth_event("progress")
 }
 
 test "argv and env never carry the depot key" {
@@ -1067,6 +1601,55 @@ test "argv without manifest is the anonymous CM form, no secrets" {
     // A blank override is no override: still the anonymous form.
     config.manifest_file = .Some("  ")
     assert !depot_args(config, .None).contains("-manifestfile")
+    // Vía AS: account + protected branch ride argv (username and
+    // branch name only); the branch password rides the child
+    // environment for this job only, never argv, and an inherited
+    // DDM_BRANCH_PASSWORD / account secret is dropped when the
+    // job does not configure it.
+    config.manifest_file = .None
+    config.steam_account = .Some("someuser")
+    config.remember_password = true
+    config.branch = .Some("beta")
+    config.branch_password = .Some("branch-secret-1")
+    config.extra_env = [
+        "PATH=/usr/bin",
+        "DDM_BRANCH_PASSWORD=inherited-secret",
+        "DDM_PASSWORD=account-secret",
+    ]
+    let account_args = depot_args(config, .None)
+    assert std.text.join(account_args, " ")
+        == "-app 480 -depot 481 -branch beta -username someuser -remember-password -dir /games/fixture -max-downloads 8 --json-progress"
+    for arg in account_args {
+        assert !arg.contains("branch-secret-1")
+        assert !arg.contains("account-secret")
+    }
+    let account_spec = depot_spec(config)
+    assert account_spec.env.contains("DDM_BRANCH_PASSWORD=branch-secret-1")
+    assert !account_spec.env.contains("DDM_BRANCH_PASSWORD=inherited-secret")
+    assert account_spec.env.contains("DDM_PASSWORD=account-secret")
+    assert account_spec.redact == ["branch-secret-1"]
+    let clean = redact_secrets(
+        "error: branch-secret-1 rejected", "branch-secret-1")
+    assert !clean.contains("branch-secret-1")
+    // Anonymous again: no account secrets reach the child.
+    config.steam_account = .None
+    config.branch_password = .None
+    let anon_spec = depot_spec(config)
+    for entry in anon_spec.env {
+        assert !entry.starts_with("DDM_PASSWORD=")
+        assert !entry.starts_with("DDM_BRANCH_PASSWORD=")
+    }
+    // Manifest override: no CM, account/branch/password omitted.
+    config.steam_account = .Some("someuser")
+    config.branch_password = .Some("branch-secret-1")
+    config.manifest_file = .Some("/data/481_999.manifest")
+    let fixture_args = depot_args(config, .None)
+    assert !fixture_args.contains("-username")
+    assert !fixture_args.contains("-branch")
+    for entry in depot_spec(config).env {
+        assert !entry.starts_with("DDM_BRANCH_PASSWORD=")
+        assert !entry.starts_with("DDM_PASSWORD=")
+    }
 }
 
 test "error mapping is structured per exit code" {
@@ -1096,6 +1679,13 @@ test "error mapping is structured per exit code" {
     base.exit_code = .Some(4)
     assert map_error(base).contains("exit 4")
     assert map_error(base).contains("not implemented in the engine")
+    base.exit_code = .Some(5)
+    assert map_error(base).contains("exit 5")
+    assert map_error(base).contains("authentication failed")
+    assert map_error(base).contains("captcha")
+    assert map_error(base).contains("DDM_PASSWORD")
+    base.exit_code = .Some(4)
+    assert map_error(base).contains("QR login is not supported")
     base.exit_code = .Some(2)
     assert map_error(base).contains("exit 2")
     base.exit_code = .None
@@ -1213,4 +1803,80 @@ test "fake engine: progress, cancel by stdin, timeout kill, error" {
         assert protocol.outcome == .Failed
         assert (protocol.error ?? "").contains("without a done event")
     }
+}
+
+test "engine auth args/env/parse: username only, secrets scoped" {
+    // Argv carries the mode and username, never a password.
+    assert engine_auth_args("login", .Some("someuser"), true) == [
+        "-login-only", "-username", "someuser",
+        "-remember-password", "--json-progress",
+    ]
+    assert engine_auth_args("login", .Some("someuser"), false) == [
+        "-login-only", "-username", "someuser", "--json-progress",
+    ]
+    assert engine_auth_args("logout", .Some("someuser"), false) == [
+        "-logout", "-username", "someuser", "--json-progress",
+    ]
+    assert engine_auth_args("status", .None, false) == [
+        "-auth-status", "--json-progress",
+    ]
+    assert engine_auth_args("bogus", .None, false).len() == 0
+    // Env: account secrets only for login; depot/branch secrets
+    // never; sidecar marker always, inherited one replaced.
+    let extra: Vec<str> = [
+        "PATH=/usr/bin",
+        "DDM_PASSWORD=hunter2-test",
+        "DDM_PASSWORD_FILE=/run/secrets/pw",
+        "DDM_GUARD_CODE=ABCDE",
+        "DDM_SESSION_FILE=/data/session.json",
+        "DDM_DEPOT_KEY=deadbeef",
+        "DDM_BRANCH_PASSWORD=branchpw",
+        "DDM_CDN_BASE=http://cdn.invalid",
+        "DDM_SIDECAR=0",
+    ]
+    let login_env = engine_auth_env(extra, true)
+    assert login_env.contains("DDM_PASSWORD=hunter2-test")
+    assert login_env.contains("DDM_GUARD_CODE=ABCDE")
+    assert login_env.contains("DDM_SESSION_FILE=/data/session.json")
+    assert login_env.contains("DDM_SIDECAR=1")
+    assert !login_env.contains("DDM_SIDECAR=0")
+    assert !login_env.contains("DDM_DEPOT_KEY=deadbeef")
+    assert !login_env.contains("DDM_BRANCH_PASSWORD=branchpw")
+    let logout_env = engine_auth_env(extra, false)
+    assert !logout_env.contains("DDM_PASSWORD=hunter2-test")
+    assert !logout_env.contains("DDM_PASSWORD_FILE=/run/secrets/pw")
+    assert !logout_env.contains("DDM_GUARD_CODE=ABCDE")
+    assert logout_env.contains("DDM_SESSION_FILE=/data/session.json")
+    // Parse: the three engine events, presence only.
+    let login = parse_engine_auth_line(
+        "{\"event\":\"login\",\"account\":\"someuser\",\"steam_id\":76561198000000000,\"via\":\"password\",\"token_saved\":true,\"session_file\":\"/data/session.json\"}")
+    assert login is .Some(_)
+    if login is .Some(event) {
+        assert event.event == "login"
+        assert event.account == .Some("someuser")
+        assert event.token_saved
+        assert event.via == "password"
+    }
+    let status = parse_engine_auth_line(
+        "{\"event\":\"auth_status\",\"session_file\":\"/data/session.json\",\"accounts\":[{\"account\":\"someuser\",\"has_refresh_token\":true,\"has_guard_data\":false,\"steam_id\":12345}]}")
+    if status is .Some(event) {
+        assert event.accounts.len() == 1
+        assert event.accounts[0].has_refresh_token
+        assert !event.accounts[0].has_guard_data
+        assert event.accounts[0].steam_id == .Some(12345)
+    } else {
+        assert false
+    }
+    let logout = parse_engine_auth_line(
+        "{\"event\":\"logout\",\"account\":\"someuser\",\"existed\":true,\"had_refresh_token\":true,\"had_guard_data\":true,\"accounts_removed\":1,\"file_removed\":true}")
+    if logout is .Some(event) {
+        assert event.existed && event.file_removed
+        assert event.accounts_removed == 1
+    } else {
+        assert false
+    }
+    // Stray/human/other-event lines never parse as auth results.
+    assert parse_engine_auth_line("Sesion iniciada para someuser") is .None
+    assert parse_engine_auth_line("{\"event\":\"done\"}") is .None
+    assert parse_engine_auth_line("{broken") is .None
 }

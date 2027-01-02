@@ -44,11 +44,11 @@
 /// engine/FFI/branch facts resolve like the CLI; FFI only runs
 /// with the explicit opt-in (Live layer), otherwise NoFfi.
 /// Shutdown cancels the active download before joining the
-/// executor. Honest gaps: manifest providers are not
-/// orchestrated on this path, a manifest pin or non-public
-/// branch requires FFI (sidecar fails asking for it), the active
-/// queue is memory-only, fresh payloads are vía AB, and
-/// prerequisites have no real system scan yet.
+/// executor. Account/branch facts resolve like the CLI (vía AS:
+/// username from settings/env, per-job branch password from the
+/// install dialog, both engines carry them; QR login stays
+/// unimplemented in the engine). Honest gaps: the active queue
+/// is memory-only and prerequisites have no real system scan yet.
 ///
 /// The Detail WebView panel is hosted here too: Detail records
 /// open/command requests in its state, this host drains them
@@ -132,6 +132,10 @@ pub struct HostFacts {
     pub depot_ffi: bool = false
     pub depot_branch: Option<str> = .None
     pub depot_branch_password: Option<str> = .None
+    /// Steam account username override (`BLUESTAR_STEAM_ACCOUNT`);
+    /// settings `steamAccount` fills the pump host otherwise.
+    pub steam_account: Option<str> = .None
+    pub steam_remember: bool = false
     pub depot_cdn_base: Option<str> = .None
     pub depot_manifest_file: Option<str> = .None
     pub depot_key_hex: Option<str> = .None
@@ -219,6 +223,12 @@ priv fn depot_child_env() -> Vec<str> needs { std.sys.Env } {
         "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "no_proxy",
+        // Engine account contract (vía AS): password/guard only
+        // reach the child when an account is configured (the
+        // supervisor drops them otherwise); session store path
+        // and its default locations travel always.
+        "DDM_PASSWORD", "DDM_PASSWORD_FILE", "DDM_GUARD_CODE",
+        "DDM_SESSION_FILE", "XDG_DATA_HOME", "APPDATA",
     ] {
         if env_value(name) is .Some(value) {
             env.push("${name}=${value}")
@@ -1259,6 +1269,11 @@ priv fn job_request_for_prepared(
         } else {
             .None
         },
+        branch_password: if prepared.download.branch_password.trim().len() > 0 {
+            .Some(prepared.download.branch_password.clone())
+        } else {
+            .None
+        },
     }
 }
 
@@ -1351,7 +1366,7 @@ priv fn execute_install_job(
         warnings.push(warning.code.clone())
     }
     let ffi_note = if prepared.download.requires_ffi && !pump_host.use_ffi {
-        " This plan pins a manifest/branch and needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the download will fail honestly instead of fetching public/latest."
+        " This plan pins a manifest; the sidecar acquires it through the manifest providers before downloading."
     } else {
         ""
     }
@@ -4373,6 +4388,7 @@ priv fn execute_surface_job(
     secret_store: bluestar.services.secrets.SecretStore,
     bundled_curseforge_key: Option<str>,
     bundled_nexus_key: Option<str>,
+    pump_host: bluestar.services.download_pump.PumpHost,
 ) -> SurfaceResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, bluestar.services.secrets.Dpapi } {
     let effect = job.effect
     let record = job.record
@@ -4390,6 +4406,10 @@ priv fn execute_surface_job(
         extractor_override:
             env_from(env_snapshot, "BLUESTAR_ARCHIVE_EXTRACTOR"),
         staging_root: cache_dir.clone(),
+        depot_engine_path: pump_host.engine_program.clone(),
+        depot_env: pump_host.extra_env.clone(),
+        steam_account: pump_host.steam_account.clone(),
+        steam_remember: pump_host.steam_remember,
     }
     match kind {
         "modpack_save" => {
@@ -4926,7 +4946,7 @@ pub fn screen_pump(
     box_id: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, bluestar.services.secrets.Dpapi } {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bool, Option<bluestar.services.host_desktop.UpdateBannerInfo>, str, Option<str>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bool, Option<bluestar.services.host_desktop.UpdateBannerInfo>, str, Option<str>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>, bluestar.services.download_pump.PumpHost)>(box_id, { mut box =>
         let records = std.mem.take(mut box.settings_queue)
         let adds = std.mem.take(mut box.add_queue)
         let loads = std.mem.take(mut box.load_queue)
@@ -4953,7 +4973,7 @@ pub fn screen_pump(
             update_install, box.update_retained.clone(),
             box.self_path.clone(), box.appimage_path.clone(),
             box.secret_store.clone(), box.bundled_curseforge_key.clone(),
-            box.bundled_nexus_key.clone())
+            box.bundled_nexus_key.clone(), box.pump_host.clone())
     }) {
         .Some(values) => values
         .None => return 0
@@ -4962,7 +4982,7 @@ pub fn screen_pump(
         separator, fixtures, cooldown_until, surface_jobs, update_queued,
         membership, steam_root, env_snapshot, update_install,
         update_retained, self_path, appimage_path, secret_store,
-        bundled_curseforge_key, bundled_nexus_key) = job
+        bundled_curseforge_key, bundled_nexus_key, pump_host) = job
     let done = records.len() + adds.len()
         + (if loads.len() > 0 { 1 } else { 0 })
         + (if details.len() > 0 { 1 } else { 0 }) + covers.len()
@@ -5101,7 +5121,7 @@ pub fn screen_pump(
         surface_results.push(execute_surface_job(
             surface_job, app_data, cache_dir, separator, membership,
             steam_root, env_snapshot, secret_store,
-            bundled_curseforge_key, bundled_nexus_key,
+            bundled_curseforge_key, bundled_nexus_key, pump_host,
         ))
     }
     // Vía U: real install-channel detection drives the check
@@ -6437,7 +6457,7 @@ priv fn ipc_install_nxm(
     link: str,
     now_unix: i64,
 ) -> str needs {
-    std.sys.Fs, std.sys.Process, http.Client,
+    std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock,
     bluestar.services.secrets.Dpapi,
 } {
     let instances_root = "${app_data}${separator}instances"
@@ -6615,6 +6635,8 @@ pub fn run(
     let host_depot_env = host.depot_env.clone()
     let host_depot_timeout = host.depot_timeout_ms
     let host_depot_grace = host.depot_cancel_grace_ms
+    let host_steam_account = host.steam_account.clone()
+    let host_steam_remember = host.steam_remember
     let host_launcher_path = host.launcher_path.clone()
     let state = initial_state_host(host)
     // IPC de protocolos (vía AP): el entry ya adquirió la
@@ -6704,6 +6726,8 @@ pub fn run(
             extra_env: host_depot_env,
             timeout_ms: host_depot_timeout,
             cancel_grace_ms: host_depot_grace,
+            steam_account: host_steam_account,
+            steam_remember: host_steam_remember,
             depotbox_api_key: depotbox_key.clone(),
             hubcap_api_key: env_value("BLUESTAR_HUBCAP_API_KEY"),
         },
@@ -7138,6 +7162,8 @@ pub fn main() -> u8 needs {
         depot_env: depot_child_env(),
         depot_timeout_ms: env_u64("BLUESTAR_DEPOT_TIMEOUT_MS", 0),
         depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
+        steam_account: env_value("BLUESTAR_STEAM_ACCOUNT"),
+        steam_remember: env_flag("BLUESTAR_STEAM_REMEMBER_PASSWORD"),
         launcher_path: bluestar.services.shortcuts.resolve_launcher_path(
             bluestar.services.shortcuts.LauncherPathFacts {
                 appimage: appimage.clone(),

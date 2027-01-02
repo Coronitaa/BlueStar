@@ -145,14 +145,14 @@ conflicten; la cronología conserva la historia.
 
 | # | Brecha | Evidencia | Esfuerzo |
 |---|---|---|---|
-| 1 | **Descargas GUI cableadas (vía AA), brechas de alcance**: instalar desde la GUI prepara/persiste el plan y encola en el pump global FIFO (1 a la vez) que corre el runner/sidecar o FFI opt-in con progreso/pause/cancel reales; pantalla Downloads con cola/historial, snapshot refresca cards/records/Detail a Ready sin reinicio y al completar corren los post-pasos del plan (emulador→Import DLCs→fixes→shortcuts→prereqs→finalize, fallo parcial honesto). Queda: proveedores de manifests orquestados en el camino GUI (vía AE, `services/manifest_acquire`: caché validada → ManifestHub → DepotBox → Hubcap con circuit breaker; pin de manifest con sidecar adquiere el `.manifest` y sigue, rama no pública sigue exigiendo FFI; claves DepotBox/Hubcap por entorno `BLUESTAR_DEPOTBOX_API_KEY`/`BLUESTAR_HUBCAP_API_KEY`, base DepotBox desde `defaultApiUrl`), cola activa solo en memoria (no sobrevive reinicio; el historial sí persiste), payloads ReFix/Smoke/Cream provisionados lazy vía AB en los post-pasos (root por método `tools/dlc/smoke|cream`, legacy plano como fallback; sin red/digest el paso falla honesto), prereqs con scan real e instaladores ejecutados y online fix/fixes extra desplegados por el servicio real de fixes (vía AF-1: catálogo DepotBox/OnlineFix, descarga, deploy con backup/rollback y capa `installedFixLayers` persistida; vía AG: RAR/7z por extractor del sistema (Windows `tar.exe`/libarchive, bsdtar, 7z; nada bundleado por licencias UnRAR/7-Zip, `BLUESTAR_ARCHIVE_EXTRACTOR` fija programa) a staging revalidado, ZIP/tar/tar.gz en Blood, mismo extractor para mods; catálogo de fixes cargado al modal de instalación (online principal + extras, preselección pending redeploy, estado loading/empty/offline honesto); clave DepotBox personal de settings —storage solo expone el flag— queda pendiente), auth Steam con cuenta/QR y Workshop depot sin portar en el motor, executor bloqueado durante la descarga (otros pumps esperan) y runtime Windows/arm64 sin verificar | `services/download_pump.blood`, `services/install_plan_apply.blood`, `gui/downloads.blood`, `gui/home.blood`, `gui/main.blood`, `gui/detail.blood` | cola persistente 1; verificación Windows/arm64 con Valen |
+| 1 | **Descargas GUI cableadas (vía AA), brechas de alcance**: instalar desde la GUI prepara/persiste el plan y encola en el pump global FIFO (1 a la vez) que corre el runner/sidecar o FFI opt-in con progreso/pause/cancel reales; pantalla Downloads con cola/historial, snapshot refresca cards/records/Detail a Ready sin reinicio y al completar corren los post-pasos del plan (emulador→Import DLCs→fixes→shortcuts→prereqs→finalize, fallo parcial honesto). Queda: proveedores de manifests orquestados en el camino GUI (vía AE, `services/manifest_acquire`: caché validada → ManifestHub → DepotBox → Hubcap con circuit breaker; pin de manifest con sidecar adquiere el `.manifest` y sigue, rama no pública sigue exigiendo FFI; claves DepotBox/Hubcap por entorno `BLUESTAR_DEPOTBOX_API_KEY`/`BLUESTAR_HUBCAP_API_KEY`, base DepotBox desde `defaultApiUrl`), cola activa solo en memoria (no sobrevive reinicio; el historial sí persiste), payloads ReFix/Smoke/Cream provisionados lazy vía AB en los post-pasos (root por método `tools/dlc/smoke|cream`, legacy plano como fallback; sin red/digest el paso falla honesto), prereqs con scan real e instaladores ejecutados y online fix/fixes extra desplegados por el servicio real de fixes (vía AF-1: catálogo DepotBox/OnlineFix, descarga, deploy con backup/rollback y capa `installedFixLayers` persistida; vía AG: RAR/7z por extractor del sistema (Windows `tar.exe`/libarchive, bsdtar, 7z; nada bundleado por licencias UnRAR/7-Zip, `BLUESTAR_ARCHIVE_EXTRACTOR` fija programa) a staging revalidado, ZIP/tar/tar.gz en Blood, mismo extractor para mods; catálogo de fixes cargado al modal de instalación (online principal + extras, preselección pending redeploy, estado loading/empty/offline honesto); clave DepotBox personal de settings —storage solo expone el flag— queda pendiente), auth Steam/Workshop/branch cableados en vía AS (QR sigue sin soporte en el motor), executor bloqueado durante la descarga (otros pumps esperan) y runtime Windows/arm64 sin verificar | `services/download_pump.blood`, `services/install_plan_apply.blood`, `gui/downloads.blood`, `gui/home.blood`, `gui/main.blood`, `gui/detail.blood` | cola persistente 1; verificación Windows/arm64 con Valen |
 | 2 | ~~**Instalación fresca sin catálogo ni payloads**~~ cerrado en vía AB: sync semanal del snapshot al arrancar la GUI (due con catálogo vacío), import atómico verificado, community-stats, y provisión lazy digest-verificada de ReFix/Smoke + Cream por commit en `emulator deploy`/`dlc install` y en la GUI (post-pasos AA + acciones AC vía `ensured_*_payload_root`); queda verificación en vivo (red real, Windows) | `services/fresh_install.blood`, `gui/main.blood`, `cli.blood` | verificación |
 | 3 | **BigPicture alcanzable (vía AC)**: `Screen.BigPicture` full-screen, entrada en nav + palette (gate por setting), datos reales de biblioteca/catálogo (`set_items`, vacío real no muestra fixtures), efectos ruteados (launch/stop/install→Detail/search→Explore/settings/exit, drawer/sheet) y coordinador gamepad evdev/XInput con mailbox + tick de hold; hold Back/Guide fuera abre BigPicture. Artwork real desde AF-3 (portadas de la caché/decoder de Home y meta de Explore en tiles+hero, hue/iniciales solo fallback). Queda: shutdown no ejecutado (notice honesto del host), filtros→Explore por término, gamepad en hardware y paridad pixel sin verificar | `gui/home.blood`, `gui/bigpicture.blood`, `gui/main.blood` | hardware |
 | 4 | **Importar importa (vía AC)**: servicio `services/import_instance.blood` — scan Steam (libraryfolders+appmanifest, excluidos fuera), Epic (`%ProgramData%` manifests `.item`), Microsoft/XboxGames (sin caminar `WindowsApps` por ACL, notice honesto), carpeta (metadata `instance.json` si parsea, sin moverla) y ZIP (validación zip-slip/duplicados antes de inflar, wrapper, límites 1 GiB/20k entradas/4 GiB inflado por dep in-memory, destino `imports/<slug>-<hash>` sin pisar); id determinístico GUID, duplicado por ruta/source-archive/origen+platform, persistencia atómica `instance.json`, host pliega records/cards/covers. Queda: drag-and-drop sin API en `ui`, Epic/Microsoft reales en Windows sin verificar | `services/import_instance.blood`, `gui/home.blood`, `gui/main.blood` | drag-and-drop (toolchain) |
 | 5 | **Acciones Detail/Settings ruteadas (vía AC)**: Import DLCs (selección+método en el efecto, payload provisionado lazy vía AB o legacy tools/cache, `payload_unavailable` honesto si la provisión falla, persistencia de flags), deploy/uninstall emulador (option id, switch preservando DLC como CLI), scan prerequisites (walk acotado + lista en tab), OpenFolder (explorer/xdg-open/open), FindSimilar→Explore, CopyLogs→clipboard por stdin (texto scrubbeado del log de Home), LaunchAdditional→segundo intent supervisado; Settings `clear_cache`/download-dir (picker→`SetDownloadDirectory`+persist)/api-keys (editor personal Advanced)/download-server (notice localizado) sin ids crudos. Queda: clipboard/opener reales por plataforma y provisión de payloads en vivo sin verificar | `gui/detail.blood`, `gui/home.blood`, `gui/main.blood`, `services/emulator_dlc.blood` | verificación plataforma |
-| 6 | ~~**CLI: 14 comandos `not_ported`**~~ cerrado en vía AD: `instances clone\|delete\|import\|create\|update` (clone parchea el JSON almacenado con id/nombre nuevos y playtime reseteado; delete con `--yes`/`--delete-files` y guardas home/raíz; import carpeta/ZIP vía `import_instance` con overrides; create NotInstalled con dedupe por appId; update byte-preserving), `catalog suggest` local, `metadata`/`dlc` appdetails en vivo + local, `events` secciones featured de la tienda, `tags` conteos locales + diccionario Steam (`services/catalog_online.blood`), `refix show` (INI con SteamId redactado), `check-update`/`releases`/`update-outdated` (refresh de suite + redeploy por instancia). REPL interactivo (`json on\|off`, `exit`/`quit`, comillas) y `--depotdownloader` reenviando argv al motor sidecar (sin engine, `not_ported` honesto; auth cuenta/QR sigue sin portar en el motor). Paridad mods GUI↔CLI: `mods search --provider` (4 proveedores), `mods install-online`, `mods manual` (nxm por stdin/env) y grupo `modpack list\|create\|apply\|default\|delete\|import\|export`, todo tras gate BLU con claves personal>env>bundled resueltas en el entry. `docs/CLI.md` reescrito contra el dispatch real. Queda: verificación en vivo (appdetails/tags/events/releases y providers con claves reales) y snapshot del REPL sin refresco entre comandos | `cli.blood`, `main.blood`, `services/catalog_online.blood`, `docs/CLI.md` | verificación |
+| 6 | ~~**CLI: 14 comandos `not_ported`**~~ cerrado en vía AD: `instances clone\|delete\|import\|create\|update` (clone parchea el JSON almacenado con id/nombre nuevos y playtime reseteado; delete con `--yes`/`--delete-files` y guardas home/raíz; import carpeta/ZIP vía `import_instance` con overrides; create NotInstalled con dedupe por appId; update byte-preserving), `catalog suggest` local, `metadata`/`dlc` appdetails en vivo + local, `events` secciones featured de la tienda, `tags` conteos locales + diccionario Steam (`services/catalog_online.blood`), `refix show` (INI con SteamId redactado), `check-update`/`releases`/`update-outdated` (refresh de suite + redeploy por instancia). REPL interactivo (`json on\|off`, `exit`/`quit`, comillas) y `--depotdownloader` reenviando argv al motor sidecar (sin engine, `not_ported` honesto; auth cuenta cableada en vía AS, QR sin soporte en el motor). Paridad mods GUI↔CLI: `mods search --provider` (4 proveedores), `mods install-online`, `mods manual` (nxm por stdin/env) y grupo `modpack list\|create\|apply\|default\|delete\|import\|export`, todo tras gate BLU con claves personal>env>bundled resueltas en el entry. `docs/CLI.md` reescrito contra el dispatch real. Queda: verificación en vivo (appdetails/tags/events/releases y providers con claves reales) y snapshot del REPL sin refresco entre comandos | `cli.blood`, `main.blood`, `services/catalog_online.blood`, `docs/CLI.md` | verificación |
 | 7 | ~~**Módulos puros sin caller / ratings / perfiles / loaders**~~ cerrado en vía AI: ratings de comunidad reales (`services/community_ratings`: store local + snapshot semanal mergeado como .NET, ranking con gate de 10 votos, `emulator options` con `ratingsPorted:true` y `ratingsAvailable` honesto offline, voto GUI works/doesn't-work local-first + POST best-effort con dedupe 24 h y circuit breaker persistido, base env sobre bundled `emulatorRatingsUrl` nunca logueada); perfiles/saves ReFix con raíz confirmada contra .NET (`%APPDATA%\ReFix`, Linux `~/.config/ReFix`), executor de `SuitePlan` filesystem transaccional con journal/rollback y externos Windows declarativos que bloquean si son fatales sin reporte, API por instancia y CLI `refix profiles|profile-create|profile-activate|profile-import`; loaders BepInEx/UE4SS instalables/desinstalables tras gate BLU en servicio, CLI `mods loader-releases|loader-install|loader-uninstall` y botones en tab Mods, destino por engine fiel a .NET, ZIP confinado con rollback, mods/config preservados, manifiesto propio y SHA-256 verificado cuando GitHub publica digest (sin digest se declara `digestVerified:false`). Queda: runner externo Windows (Steamless/Cecil/firewall), verificación en vivo (voto real, descarga loader real, Windows/arm64); toggle/versión de loader, progreso/logros por perfil y `sync.ini` cerrados en vía AK | `services/community_ratings.blood`, `services/refix_suite.blood`, `services/emulator_dlc.blood`, `services/host_mods.blood`, `cli.blood`, `gui/detail.blood`, `gui/main.blood` | verificación |
-| 8 | **Verificación que falta, no código**: build+run Windows/arm64, runtime WebView2/WebKitGTK real (embedding bloqueado por `ui` sin HWND), gamepad en hardware, BLU/claves/búsquedas con claves reales, auth Steam con cuenta/QR y Workshop depot en el motor, paridad pixel/animaciones BLU | matriz de plataformas | CI de Valen + su prueba física; código 1 slice por plataforma |
+| 8 | **Verificación que falta, no código**: build+run Windows/arm64, runtime WebView2/WebKitGTK real (embedding bloqueado por `ui` sin HWND), gamepad en hardware, BLU/claves/búsquedas con claves reales, auth Steam/Workshop depot/branch protegida reales (vía AS, QR sin soporte), paridad pixel/animaciones BLU | matriz de plataformas | CI de Valen + su prueba física; código 1 slice por plataforma |
 
 ### Gaps chicos conocidos (<1 slice, sin cerrar acá)
 
@@ -186,10 +186,10 @@ allá del GPL-3 del motor; headers de código obsoletos en
 
 ### Lista final honesta (auditoría vía AL, 2027-01-01)
 
-Lo que queda, sin maquillar, tras integrar AP+AQ+AR sobre
-`22cc25f` (conteos del árbol integrado, entrada 60: 747 tests,
-82 comandos CLI agrupados (+3 meta), 2.207 claves i18n ×2,
-toolchain Blood 0.0.29).
+Lo que queda, sin maquillar, tras la vía AS sobre `52f8d4d`
+(entrada 61: auth con cuenta, Workshop depot y branch protegida
+en ambos motores; 85 comandos CLI agrupados (+3 meta),
+toolchain Blood 0.0.29; conteo de suite en la entrada 61).
 
 1. **Verificación real** (el bloque grande): build+run Windows x64
    y Linux arm64, WebView2/WebKitGTK real, gamepad en hardware,
@@ -218,8 +218,18 @@ toolchain Blood 0.0.29).
    Residuales: `InstanceChangedMessage` del launch headless .NET
    sin equivalente, MSIX solo declara `bluestar`. La captura
    `nxm` dentro del panel Nexus ya funcionaba.
-3. **Motor de depots**: auth con cuenta/QR/2FA, Workshop depot,
-   branch protegida solo vía FFI, manifest v4/delta.
+3. **Motor de depots** (vía AS, entrada 61): cuenta Steam
+   (`steamAccount` solo username, password/token/Guard del
+   motor), Workshop depot por sidecar tras gate BLU y branch
+   protegida con password por job en ambos motores. Queda: QR
+   sin soporte en el motor (exit 4 honesto), captcha de login
+   sin respuesta posible (exit 5), FFI cuenta/Workshop a la
+   espera del motor que exponga `username`/`pubfile`/`ugc`
+   (Blood ya los emite; motor viejo responde exit 4, nunca baja
+   anónimo en silencio), campo
+   de password de branch visible al tipear (kit `ui` sin campo
+   enmascarado), manifest v4/delta y verificación real con
+   cuenta/branch/Workshop de Valen.
 4. **Executor SuitePlan y huérfanas** (cerrado en vía AN,
    entrada 53): el executor es alcanzable por CLI
    `refix suite-deploy`/`suite-uninstall` con journal AK e
@@ -1986,3 +1996,66 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     artwork CDN sin verificar en vivo, motor y GUI del kit),
     pendientes de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+61. Vía AS auth/Workshop/branch (2027-01-01, sobre `52f8d4d`):
+    `steam_account` (solo username) en settings
+    (`steamAccount`/`steamRememberPassword`), Context y PumpHost
+    (env `BLUESTAR_STEAM_ACCOUNT` gana, anónimo default); sidecar
+    pasa `-username [-remember-password]`, FFI emite
+    `username`/`remember_password` opcionales; password solo por
+    contrato del motor (`DDM_PASSWORD`/`DDM_PASSWORD_FILE`/
+    prompt/token guardado, Guard por `DDM_GUARD_CODE`), nunca en
+    argv/logs/settings, y los secretos de cuenta solo llegan al
+    hijo cuando hay cuenta configurada. Workshop depot real:
+    `workshop_download_pubfile` deja de ser stub, corre el
+    sidecar con `pubfile_args` tras el gate BLU existente y el
+    clasificador mapea licencia/401, auth (exit 5) y no-portado
+    (exit 4). Branch en ambos motores: sidecar `-branch` +
+    password por job en entorno del hijo (`DDM_BRANCH_PASSWORD`,
+    heredado descartado, redactado de stderr), FFI JSON en
+    proceso; flag CLI `--branch`, campo password en el diálogo
+    GUI de instalación (memoria del plan/job, nunca persistido;
+    visible al tipear por falta de campo enmascarado en `ui`) y
+    `requires_ffi` ya no se dispara por rama. Eventos auth en
+    `parse_progress_line`/FFI y fase `Authenticating` en el
+    runner; exit 5 con mensaje propio (credenciales/Guard/
+    captcha/rate limit), QR exit 4 honesto. Superficie CLI
+    `steam login|logout|status` (85 comandos agrupados).
+    Pegamento final con el motor ya pusheado
+    (`feat/rust-rewrite` `88471e0`): login delega a
+    `-login-only -username <cuenta>` (verifica sesión y guarda
+    refresh; password solo por env/file/token del motor, nunca
+    argv/logs/settings, sin prompt en modo sidecar) y recién
+    con la confirmación del motor persiste username/remember;
+    logout delega a `-logout -username <cuenta>` (borra
+    refresh+guard del session store) y vuelve a anónimo, con
+    parcial honesto declarado si el motor falta/rechaza/falla;
+    status combina config local con `-auth-status` (local, sin
+    red, presencia sin valores). Sin engine o con engine viejo
+    que rechaza el modo (exit 2): error honesto sin afirmar
+    autenticación ni borrado, login no persiste; `--dry-run`
+    no ejecuta ni escribe; `--qr` sigue `not_ported`. El FFI
+    opt-in no expone estos modos: auth standalone exige el
+    programa sidecar. Evidencia del pegamento (toolchain
+    0.0.29, `BLOOD_JOBS=1`, `BLOOD_TOOLCHAIN=local`): `blood
+    check` ok, `blood lint` exit 0 con 598 advices y 0
+    warnings (baseline AS), tests focalizados con fake engine
+    3/3 (delegación login/logout/status, sin-engine/engine
+    viejo/auth-fail/silencioso honestos, args/env/parse con
+    secretos acotados y redactados) y suite completa
+    752/752 (750 AS + 2 netos: el test AS se partió en dos y
+    se sumó el de args/env/parse). Sin credenciales reales:
+    verificación con cuenta real sigue pendiente de Valen.
+    Evidencia AS original con toolchain 0.0.29: `blood check` ok, suite
+    completa 749/750 con un assert de texto viejo
+    (`anonymous Steam CM`) corregido y re-corrido verde
+    (750/750 efectivo; 747 base + 3 nuevos), `blood lint`
+    exit 0 con 598 advices y 0 warnings, IR linux-arm64 y
+    windows-x64 de 278 shards cada uno (el primer IR Windows
+    murió por `/tmp` lleno, re-corrido verde; la suite sufrió
+    un OOM y dos corridas starved por las vías hermanas en
+    paralelo antes de la corrida completa). Brechas: QR sin
+    soporte en el motor (exit 4), captcha exit 5 sin respuesta,
+    FFI cuenta/Workshop esperando el motor que exponga los
+    campos, password GUI visible al tipear, y
+    verificación real con cuenta/branch/Workshop/Windows/arm64
+    pendiente de Valen.

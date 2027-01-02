@@ -173,6 +173,15 @@ pub struct ModsContext {
     /// `instances_root` when `staging_root` is empty.
     pub extractor_override: Option<str> = .None
     pub staging_root: str = ""
+    /// Depot engine facts for the Workshop pubfile route (vía
+    /// AS): program (sidecar beside the exe / BLUESTAR_DEPOT_ENGINE),
+    /// whitelisted child environment, and the Steam account
+    /// username (`None` = anonymous). No password ever travels
+    /// here; the engine reads it from its own contract.
+    pub depot_engine_path: Option<str> = .None
+    pub depot_env: Vec<str> = []
+    pub steam_account: Option<str> = .None
+    pub steam_remember: bool = false
 }
 
 /// One row of `list_mods`: a ledger mod (`managed`) or a legacy file or

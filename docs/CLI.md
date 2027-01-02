@@ -89,19 +89,38 @@ fails with the list of candidates.
 |---|---|
 | `downloads list` | Active and queued jobs, with phase, percentage, and bytes. |
 | `downloads history` | Finished jobs. |
-| `downloads start <ref> [--depots <id,id>] [--wait] [--progress] [--dry-run]` | Start a download. `--depots` downloads only the listed depots instead of all of them. `--progress` prints one line per second to stderr: `[Phase] pct% label downloaded/total`. `--wait` blocks until the job ends and fails if the job failed. Installed-manifest pins are acquired through the providers for the sidecar, a non-public branch needs the FFI engine, and a pending GUI install plan runs its post-steps (emulator, Import DLCs, fixes, shortcuts, prerequisites) on completion, reported in `postSteps`. |
+| `downloads start <ref> [--depots <id,id>] [--branch <name>] [--wait] [--progress] [--dry-run]` | Start a download. `--depots` downloads only the listed depots instead of all of them. `--branch` pins the branch for this job (default: `BLUESTAR_DEPOT_BRANCH`, then the instance branch, then `public`); both engines carry it, and a protected branch reads its password from `BLUESTAR_DEPOT_BRANCH_PASSWORD` (never an argument, never stored). `--progress` prints one line per second to stderr: `[Phase] pct% label downloaded/total`. `--wait` blocks until the job ends and fails if the job failed. Installed-manifest pins are acquired through the providers for the sidecar, and a pending GUI install plan runs its post-steps (emulator, Import DLCs, fixes, shortcuts, prerequisites) on completion, reported in `postSteps`. |
 | `downloads pause\|resume\|retry\|cancel <ref> [--dry-run]` | Control a job. |
 | `downloads clear-completed [--dry-run]` | Drop finished jobs from the list. |
 | `downloads clear-history [--dry-run]` | Clear the persisted download history. |
 | `depots list <ref>` | Depots of the instance: id, manifest id, installed size, download size, and whether the GUI preselects it (`preselected`). |
 
 Download progress is reported per operation phase: `Preparing`,
-`Manifests`, `Downloading`, `Validating`, `Installing`. The percentage
+`Manifests`, `Downloading`, `Validating`, `Installing` (plus
+`Authenticating` when the engine logs in). The percentage
 always belongs to the current phase, the same value the GUI bars show.
 Sizes come from the depot manifests themselves, so the total does not
 change mid-download. Pinned manifests (the installed-manifest map, or a single-depot
 override) are fetched through the providers before the download
 starts; latest/public downloads resolve over Steam CM in the engine.
+
+Depot and Workshop downloads are anonymous by default. Configure a
+Steam account with `steam login <username>` (or the `steam-account`
+setting, or `BLUESTAR_STEAM_ACCOUNT`) and the engine logs in as that
+account; BlueStar stores only the username, never a password. The
+engine owns authentication: `steam login` delegates to its
+`-login-only` mode, which verifies the session (saved refresh
+token, or the password from `DDM_PASSWORD`/`DDM_PASSWORD_FILE`
+plus `DDM_GUARD_CODE` when Steam asks; no tty prompt in sidecar
+mode) and saves the refresh token before BlueStar persists the
+account. `steam logout` delegates to `-logout`, deleting the
+saved refresh token and guard data, and `steam status` combines
+the local config with `-auth-status` (local session-store read,
+no network). Without an engine program, or with an old engine
+rejecting those modes, login/logout answer honest errors and
+never claim authentication or token deletion. Authentication
+failure is exit 5 in the engine with its own message here; QR
+login is not supported by the engine (exit 4).
 
 ### Catalog
 
@@ -199,6 +218,14 @@ second window or installing headless in parallel.
 | `mods loader-toggle <ref> --loader bepinex\|ue4ss --on\|--off [--dry-run]` | Enable/disable without uninstalling: renames only the entrypoint proxy (`winhttp.dll` / `dwmapi.dll`) to/from `<entrypoint>.disabled`; mods and config stay untouched. Idempotent; refuses when both names exist. |
 | `workshop info <publishedFileId>` | Workshop item details. No BLU required. |
 | `workshop support <appId>` | Whether the app has workshop support. No BLU required. |
+| `steam login <username> [--remember] [--dry-run]` | Authenticate through the depot engine (`-login-only -username <username>`): the engine verifies the session (saved refresh token, or `DDM_PASSWORD`/`DDM_PASSWORD_FILE` plus `DDM_GUARD_CODE`; password never in argv/logs/settings) and saves its refresh token; only then BlueStar persists the username/remember choice. Without an engine program or with an old engine rejecting the mode, an honest error and nothing is persisted. `--qr` answers `not_ported`: the engine has no QR login. `--dry-run` executes and writes nothing. |
+| `steam logout [--dry-run]` | Clear the configured account and ask the engine (`-logout -username <account>`) to delete its saved refresh token and guard data; downloads go back to anonymous. If the engine is missing or rejects/fails, the local account still clears but the answer is a declared partial logout (exit 1, token not deleted). Nothing is revoked on Steam's side. |
+| `steam status` | Configured account (or anonymous), remember choice, engine presence, and the engine session store state (`-auth-status`, local, no network: saved-token/guard presence and SteamID, never values). Token presence is local only, not validated against Steam; without a usable engine the local config still answers with the reason. |
+
+Workshop installs without a direct file URL download through the
+depot engine (`-pubfile`, BLU membership required, same account
+rules as depots); without an engine program they answer
+`not_ported` instead of pretending.
 
 ### BLU membership
 
@@ -219,7 +246,7 @@ echo "YOUR-CODE" | BlueStar cli blu activate --json
 | `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut, and already-local artwork (custom grid banner, banner and icon) is deployed into each Steam profile's grid folder, and slots it does not cover (capsule, hero, logo, header) download from the Steam CDN into the app-data cache and deploy too; the icon has no public CDN asset and stays local-only. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
 | `settings show` | Current settings, secrets redacted. |
 | `settings get <key>` | One setting, secrets redacted. |
-| `settings set <key> <value> [--dry-run]` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`. Booleans accept `true/on/yes/1` and `false/off/no/0`. |
+| `settings set <key> <value> [--dry-run]` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`, `steam-account` (username only; blank/`none` clears to anonymous). Booleans accept `true/on/yes/1` and `false/off/no/0`. |
 | `updates check` | Check for a BlueStar update. |
 | `updates install --yes [--dry-run]` | Download the update, verify its SHA-256, and apply it for the detected channel (Setup, portable, AppImage; packaged installs are refused). |
 | `engine detect <ref>` | Detect the game engine and primary executable. |
@@ -269,6 +296,9 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
   (offline); `metadata`/`dlc`/`events`/`tags` query Steam live.
 - Depot downloads need the Rust engine sidecar beside the executable
   (or `BLUESTAR_DEPOT_ENGINE`, or `BLUESTAR_DEPOT_FFI=1`); without it
-  they answer `not_ported`. Account auth (login/QR) is not ported.
+  they answer `not_ported`. Account auth delegates to the engine
+  program's `-login-only`/`-logout`/`-auth-status` modes (the FFI
+  opt-in exposes none of them); QR login is not supported by the
+  engine.
 - Aliases: `instance`/`games` for `instances list|show|launch`,
   `instances remove` for `delete`, `shortcut add`, `--help`, `--version`.
