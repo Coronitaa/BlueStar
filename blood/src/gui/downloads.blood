@@ -169,6 +169,9 @@ pub struct JobSnapshot {
     pub eta_seconds: Option<u64> = .None
     pub status_message: str = ""
     pub error: Option<str> = .None
+    pub error_code: Option<str> = .None
+    pub error_args: Vec<str> = []
+    pub error_detail_key: str = ""
     pub is_canceling: bool = false
 }
 
@@ -1289,7 +1292,9 @@ priv fn job_meta(s: State, row: Row, job: JobSnapshot) -> str {
         parts.push(t_or(s, "String_Canceling", "Canceling..."))
     }
     if job.error is .Some(error) && error.len() > 0 {
-        parts.push(error.clone())
+        parts.push(bluestar.gui.library.notice_text(
+            s.language, job.error_code.clone() ?? "",
+            job.error_detail_key, job.error_args, error))
     } else if job.status_message.len() > 0 {
         parts.push(job.status_message.clone())
     }

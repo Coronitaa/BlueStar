@@ -54,6 +54,8 @@ pub struct FreshOutcome {
     pub updated: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub count: i64 = 0
     pub version: i64 = 0
     pub root: str = ""

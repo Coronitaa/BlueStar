@@ -59,10 +59,25 @@ pub const PLAYTIME_CHECKPOINT_MS: u64 = 60000
 pub struct LaunchError {
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 pub fn launch_error(code: str, message: str) -> LaunchError {
     LaunchError { code: code.clone(), message: message.clone() }
+}
+
+/// Launch refusal with structured args (vía BC): `args` carries
+/// the language-neutral data (paths, names) the GUI slots into
+/// the localized sentence for `code`; `message` stays English.
+pub fn launch_error_args(
+    code: str,
+    args: Vec<str>,
+    message: str,
+) -> LaunchError {
+    let error = launch_error(code, message)
+    error.args = args.clone()
+    move error
 }
 
 /// Target architecture as data, so plans for every shipped target can
@@ -149,6 +164,9 @@ pub struct LaunchRequest {
     pub umu_run: str
     pub umu_usable: bool
     pub umu_fallback_reason: str
+    /// Stable code for the fallback reason (vía BC), empty when
+    /// unknown/usable; GUI localizes by code, CLI keeps the text.
+    pub umu_fallback_reason_code: str = ""
     /// Located Proton script (`<proton>/proton`), empty when none.
     pub proton_script: str
     pub wineserver: Option<str>
@@ -190,6 +208,8 @@ pub struct LaunchPlan {
     pub env_set: Vec<EnvPair>
     pub env_remove: Vec<str>
     pub notice: Option<str>
+    pub notice_code: Option<str> = .None
+    pub notice_args: Vec<str> = []
     pub steam_url: Option<str>
     pub tracked: bool
     pub wineserver: Option<str>
@@ -281,6 +301,16 @@ pub fn umu_usable_reason(
     (usable, reason)
 }
 
+/// `umu_usable_reason` plus the stable reason code (vía BC).
+pub fn umu_usable_reason_code(
+    health: bluestar.launcher.compat.Health,
+) -> (bool, str, str) {
+    let (usable, reason) = umu_usable_reason(health.clone())
+    let code = bluestar.launcher.compat.fallback_reason_code(health)
+        ?? ""
+    (usable, reason, code)
+}
+
 /// Stamp a request with real umu health: `umu_usable` and
 /// `umu_fallback_reason` come from `compat` health, so a blocked
 /// user namespace or a missing python3 falls back to ProtonDirect
@@ -289,10 +319,11 @@ pub fn apply_umu_health(
     request: LaunchRequest,
     health: bluestar.launcher.compat.Health,
 ) -> LaunchRequest {
-    let (usable, reason) = umu_usable_reason(health)
+    let (usable, reason, code) = umu_usable_reason_code(health)
     let stamped = request.clone()
     stamped.umu_usable = usable
     stamped.umu_fallback_reason = reason
+    stamped.umu_fallback_reason_code = code
     move stamped
 }
 
@@ -517,8 +548,8 @@ pub fn plan_launch(request: LaunchRequest) -> LaunchPlan fails { LaunchError } {
         if is_steam_origin && request.app_id > 0 {
             return steam_protocol_plan(request, request.app_id)
         }
-        fail launch_error(
-            "install_not_found",
+        fail launch_error_args(
+            "install_not_found", [request.install_path.clone()],
             "Install directory does not exist: '${request.install_path}'.",
         )
     }
@@ -526,8 +557,8 @@ pub fn plan_launch(request: LaunchRequest) -> LaunchPlan fails { LaunchError } {
         if is_steam_origin && request.app_id > 0 {
             return steam_protocol_plan(request, request.app_id)
         }
-        fail launch_error(
-            "executable_not_found",
+        fail launch_error_args(
+            "executable_not_found", [request.instance_name.clone()],
             "No executable (.exe) found for '${request.instance_name}'.",
         )
     }
@@ -629,6 +660,18 @@ priv fn plan_linux_compat(request: LaunchRequest) -> LaunchPlan fails { LaunchEr
             "Started from the Steam shortcut, so BlueStar runs the game under Proton itself.",
         )
         .ProtonDirect => .None
+    }
+    // Structured notice (vía BC): code + args for GUI i18n; the
+    // English `notice` above stays for CLI/JSON. The umu arg is
+    // the reason *code*, localized by the host before slotting.
+    plan.notice_code = match strategy {
+        .Umu => .Some("proton_direct_umu_fallback")
+        .ThroughSteam => .Some("proton_direct_steam_shortcut")
+        .ProtonDirect => .None
+    }
+    plan.notice_args = match strategy {
+        .Umu => [request.umu_fallback_reason_code.clone()]
+        _ => []
     }
     // Environment decided by `compat.env_for_proton` (compat data
     // path, Steam client path, WINEPREFIX, SteamAppId/GameId, DLL

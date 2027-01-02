@@ -60,6 +60,8 @@ namespace bluestar.services.emulator_dlc
 pub struct EmulatorDlcError {
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn fail_with(code: str, message: str) -> EmulatorDlcError {

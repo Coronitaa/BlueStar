@@ -733,7 +733,7 @@ priv fn launch(mut s: State) {
                     "launch",
                     false,
                     "plan_refused",
-                    recorded.error.clone() ?? "launch plan refused",
+                    bluestar.gui.library.notice_text(s.language, recorded.error_code.clone() ?? "launch_plan_refused", "", recorded.error_args, recorded.error.clone() ?? "launch plan refused"),
                 )
             }
         } else {
@@ -2190,7 +2190,9 @@ priv fn download_card(mut v: ui.View<Msg>, s: State) {
                 found.status.name()
             }
             let line_detail = if found.error is .Some(error) {
-                error.clone()
+                bluestar.gui.library.notice_text(
+                    s.language, found.error_code.clone() ?? "",
+                    found.error_detail_key, found.error_args, error)
             } else if found.status_message.trim().len() > 0 {
                 found.status_message.clone()
             } else {

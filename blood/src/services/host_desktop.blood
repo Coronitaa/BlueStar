@@ -55,6 +55,8 @@ pub struct HostShortcutResult {
     pub executable_bit_set: bool
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn shortcut_failure(path: str, code: str, message: str) -> HostShortcutResult {

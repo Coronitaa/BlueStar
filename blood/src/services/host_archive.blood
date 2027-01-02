@@ -94,10 +94,26 @@ priv const ZIP64_THRESHOLD: u64 = 4294967295
 pub struct ArchiveError {
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn err(code: str, message: str) -> ArchiveError {
     ArchiveError { code: code.clone(), message: message.clone() }
+}
+
+/// Archive error with a localizable detail template (vía BC);
+/// `message` stays the exact English text for CLI/JSON.
+priv fn err_detail(
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+) -> ArchiveError {
+    let error = err(code, message)
+    error.detail_key = detail_key.clone()
+    error.args = args.clone()
+    move error
 }
 
 priv fn lower(text: str) -> str {
@@ -244,7 +260,7 @@ priv fn remove_quiet(path: str) needs { std.sys.Fs } {
 priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ArchiveError } {
     match (try std.sys.Fs.read(path)) {
         .Ok(bytes) => bytes
-        .Err(error) => fail err("io_error", "Cannot read '${path}': ${error}")
+        .Err(error) => fail err_detail("io_error", "cannot_read_path", [path.clone(), "${error}"], "Cannot read '${path}': ${error}")
     }
 }
 
@@ -259,7 +275,7 @@ priv fn rename_final(
 ) -> () needs { std.sys.Fs } fails { ArchiveError } {
     if !overwrite && path_exists(dest) {
         remove_quiet(tmp)
-        fail err("dest_exists", "Destination already exists: '${dest}'.")
+        fail err_detail("dest_exists", "destination_exists", [dest.clone()], "Destination already exists: '${dest}'.")
     }
     match (try std.sys.Fs.rename(tmp, dest)) {
         .Ok(_) => return
@@ -278,7 +294,7 @@ priv fn rename_final(
         .Ok(_) => {}
         .Err(error) => {
             remove_quiet(tmp)
-            fail err("io_error", "Cannot move '${tmp}' to '${dest}': ${error}")
+            fail err_detail("io_error", "cannot_move_path", [tmp.clone(), dest.clone(), "${error}"], "Cannot move '${tmp}' to '${dest}': ${error}")
         }
     }
 }
@@ -300,7 +316,7 @@ priv fn write_atomic_bytes(
         fail err("invalid_argument", "Destination is a folder: '${dest}'.")
     }
     if exists && !overwrite {
-        fail err("dest_exists", "Destination already exists: '${dest}'.")
+        fail err_detail("dest_exists", "destination_exists", [dest.clone()], "Destination already exists: '${dest}'.")
     }
     make_dirs(parent_of(dest))?
     let tmp = "${dest}.tmp"
@@ -615,8 +631,9 @@ priv fn load_modpack_zip(
         let entry = entries[i].clone()
         if entry.path.ends_with("/") || entry.path.ends_with("\\") {
             if !bluestar.downloads.runner.entry_path_is_safe(entry.path) {
-                fail err(
-                    "unsafe_path",
+                fail err_detail(
+                    "unsafe_path", "unsafe_zip_slip_entry",
+                    [entry.path.clone()],
                     "Blocked unsafe Zip-Slip entry path: ${entry.path}",
                 )
             }
@@ -627,15 +644,17 @@ priv fn load_modpack_zip(
         ) {
             .Some(path) => path
             .None => {
-                fail err(
-                    "unsafe_path",
+                fail err_detail(
+                    "unsafe_path", "unsafe_zip_slip_entry",
+                    [entry.path.clone()],
                     "Blocked unsafe Zip-Slip entry path: ${entry.path}",
                 )
             }
         }
         if index_of.lookup(lower(normalized)) is .Some(_) {
-            fail err(
-                "duplicate_entry",
+            fail err_detail(
+                "duplicate_entry", "modpack_duplicate_entry",
+                [normalized.clone()],
                 "Modpack ZIP contains '${normalized}' twice.",
             )
         }
@@ -981,8 +1000,8 @@ priv fn walk_tree(
     mut walk: Walk,
 ) -> () needs { std.sys.Fs } fails { ArchiveError } {
     if depth > MAX_DEPTH {
-        fail err(
-            "unsafe_path",
+        fail err_detail(
+            "unsafe_path", "install_folder_too_deep", [root.clone()],
             "Install folder is nested too deep: '${root}'.",
         )
     }
@@ -994,7 +1013,7 @@ priv fn walk_tree(
     let entries = match (try std.sys.Fs.list(directory)) {
         .Ok(value) => value
         .Err(error) => {
-            fail err("io_error", "Cannot list '${directory}': ${error}")
+            fail err_detail("io_error", "cannot_list_path", [directory.clone(), "${error}"], "Cannot list '${directory}': ${error}")
         }
     }
     for entry in entries {
@@ -1328,7 +1347,7 @@ priv fn crc_file(
     let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
         .Ok(value) => value
         .Err(error) => {
-            fail err("io_error", "Cannot open '${path}': ${error}")
+            fail err_detail("io_error", "cannot_open_path", [path.clone(), "${error}"], "Cannot open '${path}': ${error}")
         }
     }
     defer std.sys.Fs.close_quiet(move fd)
@@ -1341,7 +1360,7 @@ priv fn crc_file(
         let count = match (try std.sys.Fs.read_some(fd, mut buffer)) {
             .Ok(value) => value
             .Err(error) => {
-                fail err("io_error", "Cannot read '${path}': ${error}")
+                fail err_detail("io_error", "cannot_read_path", [path.clone(), "${error}"], "Cannot read '${path}': ${error}")
             }
         }
         if count == 0 {
@@ -1351,8 +1370,8 @@ priv fn crc_file(
         total += buffer.len()
     }
     if total != expected_size {
-        fail err(
-            "source_changed",
+        fail err_detail(
+            "source_changed", "file_changed_size_export", [path.clone()],
             "File changed size during export: '${path}'.",
         )
     }
@@ -1376,7 +1395,7 @@ priv fn copy_file_into(
     let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
         .Ok(value) => value
         .Err(error) => {
-            fail err("io_error", "Cannot open '${path}': ${error}")
+            fail err_detail("io_error", "cannot_open_path", [path.clone(), "${error}"], "Cannot open '${path}': ${error}")
         }
     }
     defer std.sys.Fs.close_quiet(move fd)
@@ -1389,7 +1408,7 @@ priv fn copy_file_into(
         let count = match (try std.sys.Fs.read_some(fd, mut buffer)) {
             .Ok(value) => value
             .Err(error) => {
-                fail err("io_error", "Cannot read '${path}': ${error}")
+                fail err_detail("io_error", "cannot_read_path", [path.clone(), "${error}"], "Cannot read '${path}': ${error}")
             }
         }
         if count == 0 {
@@ -1403,8 +1422,8 @@ priv fn copy_file_into(
     }
     if total != expected_size
         || (crc_state ^ 4294967295) != expected_crc {
-        fail err(
-            "source_changed",
+        fail err_detail(
+            "source_changed", "file_changed_export", [path.clone()],
             "File changed during export: '${path}'.",
         )
     }
@@ -1524,8 +1543,9 @@ pub fn export_instance_streaming(
         )
     }
     if dest_exists && !request.overwrite {
-        fail err(
-            "dest_exists",
+        fail err_detail(
+            "dest_exists", "destination_exists",
+            [request.dest_zip_path.clone()],
             "Destination already exists: '${request.dest_zip_path}'.",
         )
     }
@@ -1587,8 +1607,9 @@ pub fn export_instance_streaming(
             extra.name,
         )
         if normalized is .None || (normalized ?? "") != extra.name {
-            fail err(
-                "unsafe_path",
+            fail err_detail(
+                "unsafe_path", "extra_entry_not_normalized",
+                [extra.name.clone()],
                 "Extra entry name is not a normalized relative path: '${extra.name}'.",
             )
         }
@@ -1599,8 +1620,9 @@ pub fn export_instance_streaming(
             )
         }
         if seen.lookup(lower(extra.name)) is .Some(_) {
-            fail err(
-                "duplicate_entry",
+            fail err_detail(
+                "duplicate_entry", "extra_entry_duplicates",
+                [extra.name.clone()],
                 "Extra entry '${extra.name}' duplicates another entry.",
             )
         }
@@ -1628,8 +1650,9 @@ pub fn export_instance_streaming(
             // reserved Windows stem, trailing dot/space) would
             // deploy wrong or be refused by the importer on
             // Windows: refuse the export instead of shipping it.
-            fail err(
-                "unsafe_path",
+            fail err_detail(
+                "unsafe_path", "install_name_not_windows_deployable",
+                [entry.relative.clone()],
                 "Install folder contains a name that cannot deploy on Windows: '${entry.relative}'.",
             )
         }
@@ -1643,8 +1666,9 @@ pub fn export_instance_streaming(
                 }
                 continue
             }
-            fail err(
-                "duplicate_entry",
+            fail err_detail(
+                "duplicate_entry", "install_folder_duplicate_entry",
+                [entry.relative.clone()],
                 "Install folder contains '${entry.relative}' twice (case-insensitive), or it collides with instance.json/an extra entry.",
             )
         }

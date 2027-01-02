@@ -264,6 +264,22 @@ pub fn can_use_umu(health: Health) -> bool {
 
 /// Why BlueStar fell back to ProtonDirect; `None` when umu works.
 /// Strings are the exact .NET user-facing reasons.
+/// Stable code for `fallback_reason` (vía BC): the GUI localizes
+/// the reason by code instead of showing the English sentence
+/// inside the ProtonDirect notice. `None` when umu works.
+pub fn fallback_reason_code(health: Health) -> Option<str> {
+    if !health.umu_found {
+        return .Some("umu_not_installed")
+    }
+    if !health.python3_found {
+        return .Some("umu_python3_missing")
+    }
+    if health.userns_blocked {
+        return .Some("umu_userns_blocked")
+    }
+    .None
+}
+
 pub fn fallback_reason(health: Health) -> Option<str> {
     if !health.umu_found {
         return .Some("umu-launcher is not installed")

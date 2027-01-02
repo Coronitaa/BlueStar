@@ -123,6 +123,8 @@ pub struct LoaderReleasesOutcome {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub backend: str = ""
     pub releases: Vec<bluestar.services.mods_online.LoaderRelease> = []
 }
@@ -197,6 +199,8 @@ pub struct LoaderInstallOutcome {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub backend: str = ""
     pub version: str = ""
     pub target_directory: str = ""
@@ -1772,6 +1776,8 @@ pub struct LoaderStatusOutcome {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub backend: str = ""
     pub installed: bool = false
     pub enabled: bool = false
@@ -2110,6 +2116,8 @@ pub struct BrowserSearchOutcome {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub results: Vec<BrowserResult> = []
     pub has_more: bool = false
     pub total: i64 = 0
@@ -2142,6 +2150,8 @@ pub struct BrowserInstallOutcome {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub provider: str = ""
     pub install_ref: str = ""
     pub mod_id: str = ""

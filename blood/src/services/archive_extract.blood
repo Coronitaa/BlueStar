@@ -61,6 +61,8 @@ pub struct ExtractOutcome {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub format: str = ""
     pub entries: Vec<ExtractedEntry> = []
 }
@@ -78,6 +80,23 @@ priv fn outcome(
         format: format.clone(),
         entries: [],
     }
+}
+
+/// Outcome with a localizable detail template (vía BC): the host
+/// renders `detail_key` with `args`; `message` stays English for
+/// CLI/JSON, byte-identical to the plain `outcome` text.
+priv fn outcome_detail(
+    ok: bool,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+    format: str,
+) -> ExtractOutcome {
+    let result = outcome(ok, code, message, format)
+    result.detail_key = detail_key.clone()
+    result.args = args.clone()
+    move result
 }
 
 priv fn lower(text: str) -> str {
@@ -198,7 +217,8 @@ priv fn validate_entries(
     format: str,
 ) -> ExtractOutcome {
     if raw_entries.len() > limits.max_entries {
-        return outcome(false, "too_large",
+        return outcome_detail(false, "too_large", "archive_too_many_entries",
+            ["${raw_entries.len()}", "${limits.max_entries}"],
             "Archive has ${raw_entries.len()} entries, over the ${limits.max_entries} limit.",
             format)
     }
@@ -208,11 +228,13 @@ priv fn validate_entries(
     for raw in raw_entries {
         let normalized = match confined_path(raw.path) {
             .Some(path) => path
-            .None => return outcome(false, "unsafe_path",
+            .None => return outcome_detail(false, "unsafe_path",
+                "unsafe_archive_entry", [raw.path.clone()],
                 "Blocked unsafe archive entry path: ${raw.path}", format)
         }
         if seen.lookup(lower(normalized)) is .Some(_) {
-            return outcome(false, "invalid_archive",
+            return outcome_detail(false, "invalid_archive",
+                "archive_duplicate_entry", [normalized.clone()],
                 "Archive contains '${normalized}' twice.", format)
         }
         seen.insert_str_view(lower(normalized), true)
@@ -222,13 +244,16 @@ priv fn validate_entries(
             raw.bytes.len()
         }
         if entry_size > limits.max_entry_bytes {
-            return outcome(false, "too_large",
+            return outcome_detail(false, "too_large", "archive_entry_too_large",
+                [normalized.clone(), "${entry_size}",
+                 "${limits.max_entry_bytes}"],
                 "Archive entry '${normalized}' is ${entry_size} bytes, over the ${limits.max_entry_bytes} limit.",
                 format)
         }
         total += entry_size
         if total > limits.max_total_bytes {
-            return outcome(false, "too_large",
+            return outcome_detail(false, "too_large", "archive_inflates_past",
+                ["${limits.max_total_bytes}"],
                 "Archive inflates past the ${limits.max_total_bytes} byte limit.",
                 format)
         }
@@ -615,7 +640,8 @@ priv fn parse_tar_mode(
             continue
         }
         if typeflag != 48 && typeflag != 0 {
-            return outcome(false, "unsafe_path",
+            return outcome_detail(false, "unsafe_path",
+                "unsafe_tar_link_entry", [entry_path.clone()],
                 "Refusing tar link or special entry: ${entry_path}", "tar")
         }
         if entry_path.ends_with("/") {
@@ -913,21 +939,25 @@ pub fn extract_archive_file(
 ) -> ExtractOutcome needs { std.sys.Fs, std.sys.Process } {
     let stat = match (try std.sys.Fs.stat(archive_path)) {
         .Ok(value) => value
-        .Err(error) => return outcome(false, "io_error",
+        .Err(error) => return outcome_detail(false, "io_error",
+            "cannot_read_archive", ["${error}"],
             "Cannot read archive: ${error}", "")
     }
     if !(stat.kind is .File) {
-        return outcome(false, "io_error",
+        return outcome_detail(false, "io_error",
+            "archive_path_not_file", [archive_path.clone()],
             "Archive path is not a file: ${archive_path}", "")
     }
     if stat.len > limits.max_archive_bytes {
-        return outcome(false, "too_large",
+        return outcome_detail(false, "too_large", "archive_file_too_large",
+            ["${stat.len}", "${limits.max_archive_bytes}"],
             "Archive is ${stat.len} bytes, over the ${limits.max_archive_bytes} limit.",
             "")
     }
     let bytes = match (try std.sys.Fs.read(archive_path)) {
         .Ok(value) => value
-        .Err(error) => return outcome(false, "io_error",
+        .Err(error) => return outcome_detail(false, "io_error",
+            "cannot_read_archive", ["${error}"],
             "Cannot read archive: ${error}", "")
     }
     let format = detect_format(bytes)
@@ -1033,15 +1063,18 @@ pub fn extract_archive_file_to_dir(
 ) -> ExtractOutcome needs { std.sys.Fs, std.sys.Process } {
     let stat = match (try std.sys.Fs.stat(archive_path)) {
         .Ok(value) => value
-        .Err(error) => return outcome(false, "io_error",
+        .Err(error) => return outcome_detail(false, "io_error",
+            "cannot_read_archive", ["${error}"],
             "Cannot read archive: ${error}", "")
     }
     if !(stat.kind is .File) {
-        return outcome(false, "io_error",
+        return outcome_detail(false, "io_error",
+            "archive_path_not_file", [archive_path.clone()],
             "Archive path is not a file: ${archive_path}", "")
     }
     if stat.len > limits.max_archive_bytes {
-        return outcome(false, "too_large",
+        return outcome_detail(false, "too_large", "archive_file_too_large",
+            ["${stat.len}", "${limits.max_archive_bytes}"],
             "Archive is ${stat.len} bytes, over the ${limits.max_archive_bytes} limit.",
             "")
     }
@@ -1080,7 +1113,8 @@ priv fn extract_to_dir_inner(
 ) -> ExtractOutcome needs { std.sys.Fs, std.sys.Process } {
     let bytes = match (try std.sys.Fs.read(archive_path)) {
         .Ok(value) => value
-        .Err(error) => return outcome(false, "io_error",
+        .Err(error) => return outcome_detail(false, "io_error",
+            "cannot_read_archive", ["${error}"],
             "Cannot read archive: ${error}", "")
     }
     let format = detect_format(bytes)

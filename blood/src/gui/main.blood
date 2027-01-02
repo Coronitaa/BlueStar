@@ -96,6 +96,7 @@ pub struct HostFacts {
     pub umu_run: Option<str> = .None
     pub umu_usable: bool = false
     pub umu_fallback_reason: str = "umu-run was not found"
+    pub umu_fallback_reason_code: str = ""
     pub proton_script: Option<str> = .None
     pub wineserver: Option<str> = .None
     pub compat_prefix_root: Option<str> = .None
@@ -214,7 +215,7 @@ priv fn post_steps_notice(
             done.push(step.kind.id())
         } else if step.status != "skipped" {
             pending.push(
-                "${step.kind.id()}:${step.status} ${service_notice(language, step.code, step.message)}")
+                "${step.kind.id()}:${step.status} ${service_notice_detail(language, step.code, step.detail_key, step.args, step.message)}")
         }
     }
     if pending.len() == 0 {
@@ -333,6 +334,25 @@ priv fn service_notice(language: str, code: str, message: str) -> str {
     }
 }
 
+
+/// Structured service notice (vía BC): a known `detail_key`
+/// (or launch/download/import `code`) renders fully localized
+/// with `args`; anything else falls back to the vía AZ
+/// code-frame behavior with the English message as detail.
+priv fn service_notice_detail(
+    language: str,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+) -> str {
+    let rendered = bluestar.gui.library.notice_text(
+        language, code, detail_key, args, "")
+    if rendered.len() > 0 {
+        return rendered
+    }
+    service_notice(language, code, message)
+}
 
 priv fn parse_count_text(text: str) -> u64 {
     let value: u64 = 0
@@ -515,6 +535,7 @@ pub fn initial_state_host(
             umu_run: host.umu_run.clone() ?? "",
             umu_usable: host.umu_usable,
             umu_fallback_reason: host.umu_fallback_reason.clone(),
+            umu_fallback_reason_code: host.umu_fallback_reason_code.clone(),
             proton_script: host.proton_script.clone() ?? "",
             steam_root: host.steam_root.clone() ?? "",
             wineserver: host.wineserver.clone(),
@@ -949,6 +970,8 @@ pub struct SurfaceResult {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub value: str = ""
     pub path: str = ""
     pub has_browser: bool = false
@@ -1335,9 +1358,13 @@ pub fn apply_outcomes(
             }
         }
         state.notice = if outcome.error is .Some(message) {
-            message.clone()
+            bluestar.gui.library.notice_text(
+                state.language, outcome.error_code.clone() ?? "", "",
+                outcome.error_args, message)
         } else if outcome.notice is .Some(text) {
-            text.clone()
+            bluestar.gui.library.notice_text(
+                state.language, outcome.notice_code.clone() ?? "", "",
+                outcome.notice_args, text)
         } else if outcome.killed {
             notice_in(state.language, "String_HostLaunchStoppedFormat", "{0} stopped ({1}s played).", [outcome.instance_name.clone(), "${outcome.playtime_ms / 1000}"])
         } else {
@@ -1497,7 +1524,7 @@ priv fn execute_install_job(
         .Ok(value) => value
         .Err(error) => {
             result.notice =
-                host_notice(job.settings, "String_HostInstallRefusedFormat", "Install refused for {0}: {1}", [job.record.name.clone(), service_notice(bluestar.storage.settings_language(job.settings), error.code, error.message)])
+                host_notice(job.settings, "String_HostInstallRefusedFormat", "Install refused for {0}: {1}", [job.record.name.clone(), service_notice_detail(bluestar.storage.settings_language(job.settings), error.code, error.detail_key, error.args, error.message)])
             return (result, .None)
         }
     }
@@ -1508,7 +1535,7 @@ priv fn execute_install_job(
         .Ok(record) => record
         .Err(error) => {
             result.notice =
-                host_notice(job.settings, "String_HostInstallPrepareFailedFormat", "Install could not be prepared for {0}: {1}", [job.record.name.clone(), service_notice(bluestar.storage.settings_language(job.settings), error.code, error.message)])
+                host_notice(job.settings, "String_HostInstallPrepareFailedFormat", "Install could not be prepared for {0}: {1}", [job.record.name.clone(), service_notice_detail(bluestar.storage.settings_language(job.settings), error.code, error.detail_key, error.args, error.message)])
             return (result, .None)
         }
     }
@@ -1534,12 +1561,12 @@ priv fn execute_install_job(
         download_box, request)
     if !outcome.ok {
         result.notice =
-            host_notice(job.settings, "String_HostInstallNotQueuedFormat", "Install for {0} was not queued: {1}{2}", [job.record.name.clone(), service_notice(bluestar.storage.settings_language(job.settings), outcome.code, outcome.message), disclaimer_note.clone()])
+            host_notice(job.settings, "String_HostInstallNotQueuedFormat", "Install for {0} was not queued: {1}{2}", [job.record.name.clone(), service_notice_detail(bluestar.storage.settings_language(job.settings), outcome.code, outcome.detail_key, outcome.args, outcome.message), disclaimer_note.clone()])
         return (result, .None)
     }
     let warnings: Vec<str> = []
     for warning in prepared.warnings {
-        warnings.push(service_notice(bluestar.storage.settings_language(job.settings), warning.code, warning.message))
+        warnings.push(service_notice_detail(bluestar.storage.settings_language(job.settings), warning.code, warning.detail_key, warning.args, warning.message))
     }
     let ffi_note = if prepared.download.requires_ffi && !pump_host.use_ffi {
         " ${host_notice(job.settings, "String_HostInstallManifestPinNote", "This plan pins a manifest; the sidecar acquires it through the manifest providers before downloading.", [])}"
@@ -1845,7 +1872,7 @@ pub fn download_post_pump(box_id: u64) -> u64
             && found.finished_seq != item.handled_finished_seq {
             item.handled_finished_seq = found.finished_seq
             notices.push(
-                notice_in(language, "String_HostPostStepsDownloadFailedFormat", "Install download {0} for {1}: {2}. Post-steps were not run; retry from Downloads to finish the install.", [found.status.name(), item.prepared.record.name.clone(), found.error.clone() ?? found.status_message]))
+                notice_in(language, "String_HostPostStepsDownloadFailedFormat", "Install download {0} for {1}: {2}. Post-steps were not run; retry from Downloads to finish the install.", [found.status.name(), item.prepared.record.name.clone(), service_notice_detail(language, found.error_code.clone() ?? "", found.error_detail_key, found.error_args, found.error.clone() ?? found.status_message)]))
             kept.push(move item)
             done += 1
         } else {
@@ -2820,7 +2847,7 @@ pub fn host_pump(box_id: u64) -> u64
             results.push(HostResult {
                 kind: "catalog_sync", target: "",
                 ok: true,
-                notice: service_notice(host_language, outcome.code, outcome.message),
+                notice: service_notice_detail(host_language, outcome.code, outcome.detail_key, outcome.args, outcome.message),
                 picked_path: "", deleted: false,
                 has_catalog_rows: true,
                 catalog_rows: load_explore_apps(app_data, separator),
@@ -2829,7 +2856,7 @@ pub fn host_pump(box_id: u64) -> u64
             results.push(HostResult {
                 kind: "catalog_sync", target: "",
                 ok: false,
-                notice: service_notice(host_language, outcome.code, outcome.message),
+                notice: service_notice_detail(host_language, outcome.code, outcome.detail_key, outcome.args, outcome.message),
                 picked_path: "", deleted: false,
             })
         }
@@ -3043,7 +3070,7 @@ pub fn host_pump(box_id: u64) -> u64
                         result.notice = host_notice(an3.2, "String_HostModRemoved", "Mod removed.", [])
                     }
                     .Err(error) => {
-                        result.notice = host_notice(an3.2, "String_HostModRemoveFailedFormat", "Mod could not be removed: {0}", [service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
+                        result.notice = host_notice(an3.2, "String_HostModRemoveFailedFormat", "Mod could not be removed: {0}", [service_notice_detail(bluestar.storage.settings_language(an3.2), error.code, error.detail_key, error.args, error.message)])
                     }
                 }
             }
@@ -3056,7 +3083,7 @@ pub fn host_pump(box_id: u64) -> u64
                         result.notice = host_notice(an3.2, "String_HostModpackDeletedGeneric", "Modpack deleted.", [])
                     }
                     .Err(error) => {
-                        result.notice = host_notice(an3.2, "String_HostModpackDeleteFailedFormat", "Modpack could not be deleted: {0}", [service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
+                        result.notice = host_notice(an3.2, "String_HostModpackDeleteFailedFormat", "Modpack could not be deleted: {0}", [service_notice_detail(bluestar.storage.settings_language(an3.2), error.code, error.detail_key, error.args, error.message)])
                     }
                 }
             }
@@ -3086,7 +3113,7 @@ pub fn host_pump(box_id: u64) -> u64
                     result.notice = if outcome.ok {
                         host_notice(an3.2, "String_HostDownloadQueuedFormat", "Download queued for {0}.", [record.name.clone()])
                     } else {
-                        host_notice(an3.2, "String_HostDownloadNotQueuedFormat", "Download for {0} was not queued: {1}", [record.name.clone(), service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)])
+                        host_notice(an3.2, "String_HostDownloadNotQueuedFormat", "Download for {0} was not queued: {1}", [record.name.clone(), service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.message)])
                     }
                 }
             }
@@ -3258,7 +3285,7 @@ pub fn host_pump(box_id: u64) -> u64
                 result.ok = outcome.created.len() > 0
                     || outcome.code == "no_new_instances"
                 result.imported = outcome.created.clone()
-                result.notice = outcome.notice.clone()
+                result.notice = service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.notice)
             }
             "import_path" => {
                 let outcome = bluestar.services.import_instance.import_path(
@@ -3271,7 +3298,7 @@ pub fn host_pump(box_id: u64) -> u64
                 result.ok = outcome.created.len() > 0
                     || outcome.code == "no_new_instances"
                 result.imported = outcome.created.clone()
-                result.notice = outcome.notice.clone()
+                result.notice = service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.notice)
             }
             "open_folder" => {
                 let path = if effect.path.trim().len() > 0 {
@@ -3426,7 +3453,7 @@ pub fn host_pump(box_id: u64) -> u64
                         }
                         .Err(error) => {
                             result.notice =
-                                host_notice(an3.2, "String_HostDlcImportFailedFormat", "DLC import failed for {0}: {1}", [record.name.clone(), service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
+                                host_notice(an3.2, "String_HostDlcImportFailedFormat", "DLC import failed for {0}: {1}", [record.name.clone(), service_notice_detail(bluestar.storage.settings_language(an3.2), error.code, error.detail_key, error.args, error.message)])
                         }
                     }
                 }
@@ -3457,7 +3484,7 @@ pub fn host_pump(box_id: u64) -> u64
                     }
                     .Err(error) => {
                         result.notice =
-                            host_notice(an3.2, "String_HostDlcUnlockerRemoveFailedFormat", "DLC unlocker removal failed for {0}: {1}", [record.name.clone(), service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
+                            host_notice(an3.2, "String_HostDlcUnlockerRemoveFailedFormat", "DLC unlocker removal failed for {0}: {1}", [record.name.clone(), service_notice_detail(bluestar.storage.settings_language(an3.2), error.code, error.detail_key, error.args, error.message)])
                     }
                 }
             }
@@ -3571,7 +3598,7 @@ pub fn host_pump(box_id: u64) -> u64
                                 }
                                 .Err(error) => {
                                     result.notice =
-                                        host_notice(an3.2, "String_HostEmulatorDeployFailedFormat", "Emulator deploy failed for {0}: {1}", [record.name.clone(), service_notice(bluestar.storage.settings_language(an3.2), error.code, error.message)])
+                                        host_notice(an3.2, "String_HostEmulatorDeployFailedFormat", "Emulator deploy failed for {0}: {1}", [record.name.clone(), service_notice_detail(bluestar.storage.settings_language(an3.2), error.code, error.detail_key, error.args, error.message)])
                                 }
                             }
                         }
@@ -3745,12 +3772,12 @@ pub fn host_pump(box_id: u64) -> u64
                             result.ok = saved
                             result.updated_record = .Some(updated)
                             result.notice = if saved {
-                                service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
+                                service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.message)
                             } else {
-                                "${service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)} ${host_notice(an3.2, "String_HostRecordSaveFailedSuffix", "The instance record could not be saved.", [])}"
+                                "${service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.message)} ${host_notice(an3.2, "String_HostRecordSaveFailedSuffix", "The instance record could not be saved.", [])}"
                             }
                         } else {
-                            result.notice = service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
+                            result.notice = service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.message)
                         }
                     }
                 }
@@ -3796,7 +3823,7 @@ pub fn host_pump(box_id: u64) -> u64
                 let listed = bluestar.services.host_mods.loader_releases(
                     membership, effect.value, false)
                 if !listed.ok {
-                    result.notice = service_notice(bluestar.storage.settings_language(an3.2), listed.code, listed.message)
+                    result.notice = service_notice_detail(bluestar.storage.settings_language(an3.2), listed.code, listed.detail_key, listed.args, listed.message)
                 } else {
                     let picked: Option<bluestar.services.mods_online.LoaderRelease> = .None
                     for release in listed.releases {
@@ -3818,7 +3845,7 @@ pub fn host_pump(box_id: u64) -> u64
                                     },
                                 )
                             result.ok = outcome.ok
-                            result.notice = service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
+                            result.notice = service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.message)
                             result.loader_statuses = loader_status_snapshot(
                                 membership, record.install_path, separator)
                             result.has_loader_statuses = true
@@ -3835,7 +3862,7 @@ pub fn host_pump(box_id: u64) -> u64
                     separator, !effect.checked,
                 )
                 result.ok = outcome.ok
-                result.notice = service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
+                result.notice = service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.message)
                 result.loader_statuses = loader_status_snapshot(
                     membership, record.install_path, separator)
                 result.has_loader_statuses = true
@@ -3854,7 +3881,7 @@ pub fn host_pump(box_id: u64) -> u64
                     separator, effect.checked,
                 )
                 result.ok = outcome.ok
-                result.notice = service_notice(bluestar.storage.settings_language(an3.2), outcome.code, outcome.message)
+                result.notice = service_notice_detail(bluestar.storage.settings_language(an3.2), outcome.code, outcome.detail_key, outcome.args, outcome.message)
                 result.loader_statuses = loader_status_snapshot(
                     membership, record.install_path, separator)
                 result.has_loader_statuses = true
@@ -4618,28 +4645,28 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
                     download_box, id, .Pause, "")
                 bluestar.gui.home.apply_download_command_result(
                     mut state, id, outcome.ok,
-                        service_notice(state.language, outcome.code, outcome.message))
+                        service_notice_detail(state.language, outcome.code, outcome.detail_key, outcome.args, outcome.message))
             }
             .Resume { id } => {
                 let outcome = bluestar.services.download_pump.pump_command(
                     download_box, id, .Resume, "")
                 bluestar.gui.home.apply_download_command_result(
                     mut state, id, outcome.ok,
-                        service_notice(state.language, outcome.code, outcome.message))
+                        service_notice_detail(state.language, outcome.code, outcome.detail_key, outcome.args, outcome.message))
             }
             .Cancel { id } => {
                 let outcome = bluestar.services.download_pump.pump_command(
                     download_box, id, .Cancel, "")
                 bluestar.gui.home.apply_download_command_result(
                     mut state, id, outcome.ok,
-                        service_notice(state.language, outcome.code, outcome.message))
+                        service_notice_detail(state.language, outcome.code, outcome.detail_key, outcome.args, outcome.message))
             }
             .Retry { id } => {
                 let outcome = bluestar.services.download_pump.pump_command(
                     download_box, id, .Retry, "")
                 bluestar.gui.home.apply_download_command_result(
                     mut state, id, outcome.ok,
-                        service_notice(state.language, outcome.code, outcome.message))
+                        service_notice_detail(state.language, outcome.code, outcome.detail_key, outcome.args, outcome.message))
             }
             .CancelPowerAction => {
                 let canceled = download_box != 0
@@ -5180,7 +5207,7 @@ priv fn execute_surface_job(
             }
             let result = surface_result(
                 kind, outcome.ok, outcome.code.clone(),
-                service_notice(language, outcome.code, outcome.message),
+                service_notice_detail(language, outcome.code, outcome.detail_key, outcome.args, outcome.message),
             )
             result.has_browser = outcome.ok
             result.browser_items = items
@@ -5216,7 +5243,7 @@ priv fn execute_surface_job(
             )
             surface_result(
                 kind, outcome.ok, outcome.code.clone(),
-                service_notice(language, outcome.code, outcome.message),
+                service_notice_detail(language, outcome.code, outcome.detail_key, outcome.args, outcome.message),
             )
         }
         "manual_download" => {
@@ -5244,7 +5271,7 @@ priv fn execute_surface_job(
                 )
                 surface_result(
                     kind, outcome.ok, outcome.code.clone(),
-                service_notice(language, outcome.code, outcome.message),
+                service_notice_detail(language, outcome.code, outcome.detail_key, outcome.args, outcome.message),
                 )
             }
         }
@@ -5508,7 +5535,7 @@ priv fn create_shortcuts_host(
                     if outcome.created {
                         created.push(destination.clone())
                     } else {
-                        failures.push(notice_in(language, "String_HostShortcutDestinationFailedFormat", "{0}: {1}", [destination.clone(), service_notice(language, outcome.code, outcome.message)]))
+                        failures.push(notice_in(language, "String_HostShortcutDestinationFailedFormat", "{0}: {1}", [destination.clone(), service_notice_detail(language, outcome.code, outcome.detail_key, outcome.args, outcome.message)]))
                     }
                 }
             }
@@ -5833,9 +5860,9 @@ pub fn screen_pump(
                     bluestar.services.updates_apply.ApplyControl.Continue
                 },
             )) {
-                .Ok(outcome) => notices.push(service_notice(language, outcome.code, outcome.message))
+                .Ok(outcome) => notices.push(service_notice_detail(language, outcome.code, outcome.detail_key, outcome.args, outcome.message))
                 .Err(error) => notices.push(
-                    notice_in(language, "String_HostUpdateFailedFormat", "Update failed: {0}", [service_notice(language, error.code, error.message)]),
+                    notice_in(language, "String_HostUpdateFailedFormat", "Update failed: {0}", [service_notice_detail(language, error.code, error.detail_key, error.args, error.message)]),
                 )
             }
         } else {
@@ -7165,7 +7192,7 @@ priv fn ipc_install_nxm(
         }
         return notice_in(language, "String_HostNxmInstalledFormat", "Installed {0} on {1}.", [outcome.mod_name.clone(), instance.name.clone()])
     }
-    service_notice(language, outcome.code, outcome.message)
+    service_notice_detail(language, outcome.code, outcome.detail_key, outcome.args, outcome.message)
 }
 
 /// Aplica destinos `bluestar://` reenviados (vía AP) sobre el
@@ -7811,8 +7838,8 @@ pub fn main() -> u8 needs {
     }
     let appimage = env_value("APPIMAGE")
     let umu_run = bluestar.locate_umu_run(home, separator)
-    let (umu_usable, umu_fallback_reason) =
-        bluestar.services.launcher.umu_usable_reason(
+    let (umu_usable, umu_fallback_reason, umu_fallback_reason_code) =
+        bluestar.services.launcher.umu_usable_reason_code(
             bluestar.umu_health(umu_run.clone()))
     let host_facts = HostFacts {
         app_data: app_data.clone(),
@@ -7822,6 +7849,7 @@ pub fn main() -> u8 needs {
         umu_run: umu_run,
         umu_usable: umu_usable,
         umu_fallback_reason: umu_fallback_reason,
+        umu_fallback_reason_code: umu_fallback_reason_code,
         proton_script: proton_script,
         wineserver: wineserver,
         compat_prefix_root: compat_prefix_root,
@@ -9075,6 +9103,33 @@ test "gui service notices localize by code with detail fallback" {
     assert service_notice("es", "some_new_code", "raw message")
         == "raw message"
     assert service_notice("es", "ok", "All done.") == "All done."
+    // Structured detail (vía BC): fully localized with args,
+    // English message not echoed; unknown detail falls back
+    // to the AZ frame.
+    assert service_notice_detail(
+        "es", "io_error", "cannot_read_path", ["/x", "denied"],
+        "Cannot read '/x': denied")
+        == "No se pudo leer '/x': denied"
+    assert service_notice_detail(
+        "es", "io_error", "no_such_detail", [], "raw detail")
+        == "La operación de archivo falló: raw detail"
+    // Launch/download codes localize from code + args alone.
+    assert service_notice_detail(
+        "es", "install_not_found", "", ["/games/x"],
+        "Install directory does not exist: '/games/x'.")
+        == "El directorio de instalación no existe: '/games/x'."
+    assert service_notice_detail(
+        "es", "download_slot_busy", "download_slot_busy", [],
+        "Download slot was busy; retry the download.")
+        .contains("slot de descarga")
+    assert service_notice_detail(
+        "es", "proton_direct_umu_fallback", "",
+        ["umu_not_installed"],
+        "Started with Proton directly because umu-launcher is not installed.")
+        == "Iniciado con Proton directamente porque umu-launcher no está instalado."
+    assert service_notice_detail(
+        "es", "steam_not_found", "", [], "No installed Steam games were found.")
+        .contains("Steam")
     // Host literal keys resolve in Spanish with args.
     assert notice_in(
         "es", "String_HostInstanceDeletedFormat", "{0} deleted.",

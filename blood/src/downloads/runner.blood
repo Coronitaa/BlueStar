@@ -129,6 +129,9 @@ pub struct RunOutcome {
     pub instance_persisted: bool
     pub instance_persist_error: Option<str>
     pub error: Option<str>
+    pub error_code: Option<str> = .None
+    pub error_args: Vec<str> = []
+    pub error_detail_key: str = ""
     pub progress_lines: Vec<str>
 }
 
@@ -682,6 +685,39 @@ priv fn outcome(
     }
 }
 
+/// `outcome` with a stable error code + structured args (vía
+/// BC) for GUI i18n; `error` stays the English message.
+priv fn outcome_code(
+    status: bluestar.downloads.queue.JobStatus,
+    job: Option<bluestar.downloads.queue.Job>,
+    store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    history: Vec<bluestar.downloads.history.HistoryRecord>,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    resumed_from_bytes: u64,
+    range_used: bool,
+    installed_files: Vec<str>,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    error: Option<str>,
+    progress_lines: Vec<str>,
+) -> RunOutcome {
+    let result = outcome(
+        status, job, store, instance, history, downloaded_bytes,
+        total_bytes, resumed_from_bytes, range_used, installed_files,
+        error, progress_lines)
+    result.error_code = if code.len() > 0 {
+        .Some(code.clone())
+    } else {
+        .None
+    }
+    result.error_detail_key = detail_key.clone()
+    result.error_args = args.clone()
+    move result
+}
+
 /// Shared run preamble for the direct and depot paths: seed the
 /// store, enqueue/resume/retry through the queue machine, take the
 /// single download slot, transition the instance store and honour
@@ -717,9 +753,11 @@ needs { std.sys.Fs } {
     let existing = queue.get(instance.id)
     if existing is .Some(job) {
         if job.status.is_active() {
-            return (.Some(outcome(
+            return (.Some(outcome_code(
                 job.status, .Some(job.clone()), store, instance, config.history,
                 job.downloaded_bytes, job.total_bytes, 0, false, installed,
+                "download_already_active", "download_already_active",
+                [instance.name.clone()],
                 .Some("A download for '${instance.name}' is already active."), lines,
             )), history_before, last_job)
         }
@@ -755,10 +793,12 @@ needs { std.sys.Fs } {
     if begun is .Err(_) {
         let message = "Instance '${instance.name}' cannot start a download from state ${store_status.name()}."
         queue.fail(instance.id, message, false, config.timestamp)
-        return (.Some(outcome(
+        return (.Some(outcome_code(
             .Failed, queue.get(instance.id), store, instance,
             merged_history(queue, history_before, config), 0, 0, 0, false,
-            installed, .Some(message), lines,
+            installed, "download_cannot_start", "download_cannot_start",
+            [instance.name.clone(), store_status.name()],
+            .Some(message), lines,
         )), history_before, last_job)
     }
 
@@ -777,9 +817,10 @@ needs { std.sys.Fs } {
         .Err(_) => {}
     }
         let message = "Waiting for scheduled download window..."
-        return (.Some(outcome(
+        return (.Some(outcome_code(
             .Paused, queue.get(instance.id), store, instance,
             config.history, 0, 0, 0, false, installed,
+            "download_schedule_window", "download_schedule_window", [],
             .Some(message), lines,
         )), history_before, last_job)
     }
@@ -992,6 +1033,7 @@ needs {
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             0, 0, 0, false, installed, lines,
+            "invalid_argument", "install_path_empty", [],
             "Instance InstallPath cannot be empty.",
         )
     }
@@ -999,6 +1041,7 @@ needs {
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             0, 0, 0, false, installed, lines,
+            "not_ported", "depot_engine_not_configured", [],
             "Depot engine is not configured (no DepotDownloaderMod beside the executable and BLUESTAR_DEPOT_ENGINE is not set).",
         )
     }
@@ -1072,6 +1115,7 @@ needs {
         .TimedOut | .Failed => settle_fail(
             mut queue, mut store, instance, config, history_before,
             downloaded, total, 0, false, installed, lines,
+            "download_failed", "depot_engine_failed", [result.error.clone() ?? bluestar.downloads.depot_sidecar.map_error(result)],
             result.error
                 ?? bluestar.downloads.depot_sidecar.map_error(result),
         )
@@ -1109,6 +1153,7 @@ priv fn complete_run(
             return settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed_from, range_used, installed, lines,
+                "download_failed", "download_not_marked_ready", [],
                 "Download finished but the instance could not be marked Ready.",
             )
         }
@@ -1396,6 +1441,9 @@ priv fn settle_fail(
     range_used: bool,
     installed: Vec<str>,
     lines: Vec<str>,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
     message: str,
 ) -> RunOutcome needs { std.sys.Fs } {
     queue.fail(instance.id, message, false, config.timestamp)
@@ -1403,12 +1451,32 @@ priv fn settle_fail(
         .Ok(_) => {}
         .Err(_) => {}
     }
-    outcome(
+    outcome_code(
         .Failed, queue.get(instance.id), store, instance,
         merged_history(queue, history_before, config), downloaded, total,
-        resumed_from, range_used, installed, .Some(message.clone()),
+        resumed_from, range_used, installed, code, detail_key, args,
+        .Some(message.clone()),
         lines,
     )
+}
+
+/// Stamp a settled outcome with its stable error code +
+/// structured args (vía BC); message/history stay English.
+priv fn coded_outcome(
+    outcome: RunOutcome,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+) -> RunOutcome {
+    let result = outcome.clone()
+    result.error_code = if code.len() > 0 {
+        .Some(code.clone())
+    } else {
+        .None
+    }
+    result.error_detail_key = detail_key.clone()
+    result.error_args = args.clone()
+    move result
 }
 
 priv fn settle_pause(
@@ -1709,6 +1777,7 @@ needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
             return (SegmentStep.Settled(settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed, true, installed, lines,
+                "io_error", "cannot_open_path", [part_path.clone(), "${error}"],
                 "cannot open '${part_path}': ${error}",
             )), snapshot, printed)
         }
@@ -1720,6 +1789,7 @@ needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
             return (SegmentStep.Settled(settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed, true, installed, lines,
+                "io_error", "cannot_preallocate_path", [part_path.clone(), "${error}"],
                 "cannot preallocate '${part_path}': ${error}",
             )), snapshot, printed)
         }
@@ -1784,6 +1854,7 @@ needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
                 return (SegmentStep.Settled(settle_fail(
                     mut queue, mut store, instance, config, history_before,
                     downloaded, total, resumed, true, installed, lines,
+                    "download_failed", "download_failed_detail", [message.clone()],
                     message,
                 )), snapshot, printed)
             }
@@ -1992,6 +2063,7 @@ needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
         return (SegmentStep.Settled(settle_fail(
             mut queue, mut store, instance, config, history_before,
             downloaded, total, resumed, true, installed, lines,
+            "download_failed", "download_failed_detail", [message.clone()],
             message,
         )), snapshot, printed)
     }
@@ -2027,6 +2099,7 @@ priv fn run_body(
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             downloaded, total, resumed_from, range_used, installed, lines,
+            "invalid_argument", "direct_source_url_required", [],
             "DirectHttpDownloadProvider requires DirectSourceUrl.",
         )
     }
@@ -2035,6 +2108,7 @@ priv fn run_body(
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             downloaded, total, resumed_from, range_used, installed, lines,
+            "invalid_argument", "install_path_empty", [],
             "Instance InstallPath cannot be empty.",
         )
     }
@@ -2043,6 +2117,7 @@ priv fn run_body(
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             downloaded, total, resumed_from, range_used, installed, lines,
+            "invalid_argument", "unsupported_direct_scheme", [],
             "Unsupported direct source URI scheme.",
         )
     }
@@ -2060,6 +2135,7 @@ priv fn run_body(
             return settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed_from, range_used, installed, lines,
+                "io_error", "cannot_create_path", [staging.clone(), "${error}"],
                 "cannot create '${staging}': ${error}",
             )
         }
@@ -2128,6 +2204,7 @@ priv fn run_body(
             return settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed_from, range_used, installed, lines,
+                "download_failed", "download_transport_failed", [error.message.clone()],
                 error.message,
             )
         }
@@ -2243,7 +2320,8 @@ priv fn run_body(
                 return settle_fail(
                     mut queue, mut store, instance, config, history_before,
                     downloaded, total, resumed_from, range_used, installed,
-                    lines, error.message,
+                    lines,
+                "download_failed", "download_transport_failed", [error.message.clone()], error.message,
                 )
             }
         }
@@ -2253,7 +2331,8 @@ priv fn run_body(
                 return settle_fail(
                     mut queue, mut store, instance, config, history_before,
                     downloaded, total, resumed_from, range_used, installed,
-                    lines, redact_url(error.describe(), url),
+                    lines,
+                "download_failed", "download_transport_failed", [redact_url(error.describe(), url)], redact_url(error.describe(), url),
                 )
             }
         }
@@ -2263,6 +2342,7 @@ priv fn run_body(
             return settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed_from, range_used, installed, lines,
+                "download_failed", "download_http_status", ["${status.to_u64()}"],
                 status_failure_message(status.to_u64()),
             )
         }
@@ -2286,6 +2366,7 @@ priv fn run_body(
                     mut queue, mut store, instance, config, history_before,
                     downloaded, total, resumed_from, range_used, installed,
                     lines,
+                    "download_failed", "download_range_mismatch", [],
                     "Direct source answered a range that does not match the request; refusing to assemble the archive.",
                 )
             }
@@ -2315,6 +2396,7 @@ priv fn run_body(
             return settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed_from, range_used, installed, lines,
+                "download_failed", "download_size_mismatch_server", ["${expected_size}", "${total}"],
                 "Direct source size mismatch: expected ${expected_size} bytes, server reports ${total} bytes.",
             )
         }
@@ -2328,7 +2410,8 @@ priv fn run_body(
                 return settle_fail(
                     mut queue, mut store, instance, config, history_before,
                     downloaded, total, resumed_from, range_used, installed,
-                    lines, "cannot open '${part_path}': ${error}",
+                    lines,
+                "io_error", "cannot_open_path", [part_path.clone(), "${error}"], "cannot open '${part_path}': ${error}",
                 )
             }
         }
@@ -2417,6 +2500,7 @@ priv fn run_body(
             return settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed_from, range_used, installed, lines,
+                "download_failed", "download_failed_detail", [message.clone()],
                 message,
             )
         }
@@ -2427,6 +2511,7 @@ priv fn run_body(
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             downloaded, total, resumed_from, range_used, installed, lines,
+            "download_failed", "download_incomplete", ["${downloaded}", "${total}"],
             "Download incomplete: received ${downloaded} of ${total} bytes. Retry to resume.",
         )
     }
@@ -2438,6 +2523,7 @@ priv fn run_body(
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             downloaded, total, resumed_from, range_used, installed, lines,
+            "download_failed", "download_size_mismatch_downloaded", ["${expected_size}", "${downloaded}"],
             "Direct source size mismatch: expected ${expected_size} bytes, downloaded ${downloaded} bytes.",
         )
     }
@@ -2476,7 +2562,8 @@ priv fn run_body(
                 return settle_fail(
                     mut queue, mut store, instance, config, history_before,
                     downloaded, total, resumed_from, range_used, installed,
-                    lines, error.message,
+                    lines,
+                "download_failed", "download_transport_failed", [error.message.clone()], error.message,
                 )
             }
         }
@@ -2486,6 +2573,7 @@ priv fn run_body(
             return settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed_from, range_used, installed, lines,
+                "digest_mismatch", "download_sha256_mismatch", [expected_hash.clone(), actual.clone()],
                 "SHA-256 verification failed: expected ${expected_hash}, got ${actual}.",
             )
         }
@@ -2521,6 +2609,7 @@ priv fn run_body(
             return settle_fail(
                 mut queue, mut store, instance, config, history_before,
                 downloaded, total, resumed_from, range_used, installed, lines,
+                "download_failed", "download_transport_failed", [error.message.clone()],
                 error.message,
             )
         }

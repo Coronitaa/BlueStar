@@ -49,6 +49,16 @@ priv fn err(code: str, message: str) -> bluestar.services.mods.ModsError {
     bluestar.services.mods.structured_error(code, message)
 }
 
+priv fn err_detail(
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+) -> bluestar.services.mods.ModsError {
+    bluestar.services.mods.structured_error_detail(
+        code, detail_key, args, message)
+}
+
 priv fn find_opt(text: str, needle: str) -> Option<u64> {
     try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
 }
@@ -1649,8 +1659,9 @@ pub fn resolve_thunderstore_dependencies(
         queue = rest
         let dep = match parse_thunderstore_dependency(text) {
             .Some(value) => value
-            .None => fail err(
-                "dependency_invalid",
+            .None => fail err_detail(
+                "dependency_invalid", "dependency_invalid_form",
+                [text.clone()],
                 "Thunderstore dependency '${text}' is not in Owner-Name-Version form.",
             )
         }
@@ -1667,15 +1678,17 @@ pub fn resolve_thunderstore_dependencies(
             catalog, dep.owner, dep.name,
         ) {
             .Some(value) => value
-            .None => fail err(
-                "dependency_missing",
+            .None => fail err_detail(
+                "dependency_missing", "dependency_not_listed",
+                [text.clone()],
                 "Thunderstore dependency '${text}' is not listed in this community.",
             )
         }
         let version = match find_thunderstore_version(package, dep.version) {
             .Some(value) => value
-            .None => fail err(
-                "dependency_missing",
+            .None => fail err_detail(
+                "dependency_missing", "dependency_version_unavailable",
+                [text.clone()],
                 "Thunderstore dependency '${text}' version is no longer available.",
             )
         }
@@ -1719,8 +1732,9 @@ priv fn resolve_visit(
             continue
         }
         if mark == 1 {
-            fail err(
-                "dependency_cycle",
+            fail err_detail(
+                "dependency_cycle", "dependency_cycle_through",
+                [text.clone(), std.text.join(stack, " -> ")],
                 "Thunderstore dependencies form a cycle through '${text}' (${std.text.join(stack, " -> ")}).",
             )
         }

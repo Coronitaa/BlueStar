@@ -221,6 +221,7 @@ pub struct Context {
     /// fallback reason for the launch plan notice.
     pub umu_usable: bool = false
     pub umu_fallback_reason: str = "umu-run was not found"
+    pub umu_fallback_reason_code: str = ""
     pub proton_script: Option<str> = .None
     pub wineserver: Option<str> = .None
     /// Root for per-instance Wine prefixes
@@ -5428,6 +5429,7 @@ priv fn launch_request(
         umu_usable: context.umu_usable && umu_run.len() > 0
             && fs_exists(umu_run),
         umu_fallback_reason: context.umu_fallback_reason.clone(),
+        umu_fallback_reason_code: context.umu_fallback_reason_code.clone(),
         proton_script: context.proton_script.clone() ?? "",
         wineserver: context.wineserver.clone(),
         detected_dll_overrides: detected_dll_overrides(context, exe_path),

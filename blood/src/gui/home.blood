@@ -566,9 +566,16 @@ priv fn launch_card(mut s: State, card: bluestar.gui.library.GameCard) {
     let intent = bluestar.gui.library.launch_intent(card, s.facts)
     if intent is .Some(recorded) {
         s.notice = if recorded.plan_kind is .Some(kind) {
-            "${t(s, "String_Play")}: ${recorded.instance_name} (${kind})"
+            let base = "${t(s, "String_Play")}: ${recorded.instance_name} (${kind})"
+            if recorded.error is .Some(text) {
+                "${base} — ${bluestar.gui.library.notice_text(s.language, recorded.notice_code.clone() ?? "", "", recorded.notice_args, text)}"
+            } else {
+                base
+            }
         } else {
-            recorded.error.clone() ?? ""
+            bluestar.gui.library.notice_text(
+                s.language, recorded.error_code.clone() ?? "", "",
+                recorded.error_args, recorded.error.clone() ?? "")
         }
         s.launch_log.push(recorded)
     } else if card.status == .Error || card.status == .NotInstalled {
@@ -1040,6 +1047,9 @@ priv fn download_job_view(
         eta_seconds: job.eta_seconds,
         status_message: job.status_message.clone(),
         error: job.error.clone(),
+        error_code: job.error_code.clone(),
+        error_args: job.error_args.clone(),
+        error_detail_key: job.error_detail_key.clone(),
         is_canceling: job.is_canceling,
     }
 }
@@ -1143,7 +1153,7 @@ pub fn apply_download_snapshot(
         if job.finished_seq > previous_seq && previous_seq > 0
             && job.status.can_remove() {
             s.notice = if job.error is .Some(error) {
-                "${job.name}: ${error}"
+                "${job.name}: ${bluestar.gui.library.notice_text(s.language, job.error_code.clone() ?? "", job.error_detail_key, job.error_args, error)}"
             } else {
                 "${job.name}: ${job.status_message}"
             }

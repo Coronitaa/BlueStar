@@ -754,6 +754,8 @@ pub struct FixCatalog {
     pub fixes: Vec<GameFix> = []
     pub code: str = "empty"
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn fetch_text(
@@ -1148,6 +1150,8 @@ pub struct FixDeployOutcome {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub layer: Option<bluestar.storage.FixLayerRecord> = .None
     pub actions: Vec<str> = []
 }

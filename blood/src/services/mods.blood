@@ -89,6 +89,8 @@ pub struct ModConflict {
 pub struct ModsError {
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub blu_state: Option<bluestar.core.blu.BluState>
     pub conflicts: Vec<ModConflict>
     pub strategy: Option<str>
@@ -115,6 +117,22 @@ priv fn mods_error(code: str, message: str) -> ModsError {
 /// Messages must never carry API keys or download tokens.
 pub fn structured_error(code: str, message: str) -> ModsError {
     mods_error(code, message)
+}
+
+/// Structured error with a localizable detail template (vía BC):
+/// `detail_key` names the sentence shape and `args` carries the
+/// language-neutral data (names, paths, counts) the host slots
+/// into it; `message` stays the exact English text for CLI/JSON.
+pub fn structured_error_detail(
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+) -> ModsError {
+    let error = mods_error(code, message)
+    error.detail_key = detail_key.clone()
+    error.args = args.clone()
+    move error
 }
 
 /// The BLU gate as a `ModsError`, for heads and the online module:
