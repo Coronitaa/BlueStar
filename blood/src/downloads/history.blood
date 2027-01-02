@@ -22,6 +22,14 @@ pub struct HistoryRecord {
     pub message: str
     pub timestamp: str
     pub instance_id: Option<str>
+    /// Structured notice (vía BG): stable code + detail_key + args so
+    /// the GUI can localize history. Additive on disk (`Code`,
+    /// `DetailKey`, `Args`); omitted when empty so legacy records stay
+    /// byte-identical and .NET ignores the extras. `message` remains
+    /// the canonical English text for CLI/JSON.
+    pub code: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 /// History cap enforced by both the loader and the writer.
@@ -73,6 +81,17 @@ priv fn parse_entry(
             }
             "timestamp" => {
                 record.timestamp = bluestar.storage.as_timestamp(role, "Timestamp", pair.value)?
+            }
+            "code" => {
+                record.code = bluestar.storage.as_opt_str(role, "Code", pair.value)? ?? ""
+            }
+            "detailkey" => {
+                record.detail_key = bluestar.storage.as_opt_str(
+                    role, "DetailKey", pair.value)? ?? ""
+            }
+            "args" => {
+                record.args =
+                    bluestar.storage.as_str_list(role, "Args", pair.value)?
             }
             "instanceid" => {
                 let raw = bluestar.storage.as_opt_str(role, "InstanceId", pair.value)?
@@ -199,7 +218,21 @@ pub fn history_json(records: Vec<HistoryRecord>) -> str {
         lines.push("    \"Status\": ${record.status_code},")
         lines.push("    \"Message\": ${json_escape(record.message)},")
         lines.push("    \"Timestamp\": ${json_escape(timestamp)},")
-        lines.push("    \"InstanceId\": ${instance_id}")
+        let structured = record.code.len() > 0 || record.detail_key.len() > 0
+            || record.args.len() > 0
+        lines.push(
+            "    \"InstanceId\": ${instance_id}${if structured { "," } else { "" }}")
+        if structured {
+            lines.push("    \"Code\": ${json_escape(record.code)},")
+            lines.push(
+                "    \"DetailKey\": ${json_escape(record.detail_key)},")
+            let rendered: Vec<str> = []
+            for arg in record.args {
+                rendered.push(json_escape(arg))
+            }
+            lines.push(
+                "    \"Args\": [${std.text.join(rendered, ", ")}]")
+        }
         lines.push(if i + 1 < count { "  }," } else { "  }" })
     }
     lines.push("]")
@@ -330,4 +363,39 @@ test "history file saves atomically and loads back" {
         let missing = load_history("/data/BlueStar/nope.json")?
         assert missing.len() == 0
     }
+}
+
+test "history structured notice round-trips and legacy stays byte-identical" {
+    let legacy = history_json([
+        HistoryRecord {
+            game_name: "Old",
+            status_code: 5,
+            message: "Canceled",
+            timestamp: "2026-12-30T10:15:30-03:00",
+            instance_id: .None,
+        },
+    ])
+    assert !legacy.contains("\"Code\"")
+    let back = parse_history(legacy)?
+    assert back[0].code == "" && back[0].detail_key == ""
+    assert back[0].args.len() == 0
+    let structured = history_json([
+        HistoryRecord {
+            game_name: "New",
+            status_code: 4,
+            message: "Error: Download failed with HTTP status 404.",
+            timestamp: "2026-12-30T10:15:30-03:00",
+            instance_id: .None,
+            code: "download_failed",
+            detail_key: "download_http_status",
+            args: ["404"],
+        },
+    ])
+    assert structured.contains("\"DetailKey\": \"download_http_status\"")
+    let parsed = parse_history(structured)?
+    assert parsed[0].code == "download_failed"
+    assert parsed[0].args[0] == "404"
+    let tolerant = parse_history(
+        "[{\"GameName\":\"X\",\"Status\":5,\"Message\":\"Canceled\",\"Timestamp\":\"2026-12-30T10:15:30-03:00\",\"InstanceId\":null,\"Code\":null,\"Args\":null}]")?
+    assert tolerant[0].code == "" && tolerant[0].args.len() == 0
 }

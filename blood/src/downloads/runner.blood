@@ -629,6 +629,9 @@ priv fn merged_history(
             message: entry.message,
             timestamp: entry.timestamp,
             instance_id: .Some(entry.instance_id),
+            code: entry.code,
+            detail_key: entry.detail_key,
+            args: entry.args,
         })
     }
     for record in config.history {
@@ -792,7 +795,9 @@ needs { std.sys.Fs } {
     }
     if begun is .Err(_) {
         let message = "Instance '${instance.name}' cannot start a download from state ${store_status.name()}."
-        queue.fail(instance.id, message, false, config.timestamp)
+        queue.fail_coded(instance.id, message, false, config.timestamp,
+            "download_cannot_start", "download_cannot_start",
+            [instance.name.clone(), store_status.name()])
         return (.Some(outcome_code(
             .Failed, queue.get(instance.id), store, instance,
             merged_history(queue, history_before, config), 0, 0, 0, false,
@@ -1446,7 +1451,9 @@ priv fn settle_fail(
     args: Vec<str>,
     message: str,
 ) -> RunOutcome needs { std.sys.Fs } {
-    queue.fail(instance.id, message, false, config.timestamp)
+    queue.fail_coded(
+        instance.id, message, false, config.timestamp, code, detail_key,
+        args)
     match (try store.fail_install(instance.id)) {
         .Ok(_) => {}
         .Err(_) => {}

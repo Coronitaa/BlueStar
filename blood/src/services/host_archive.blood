@@ -219,7 +219,7 @@ priv fn gate(
         .Toggle,
     )) {
         .Ok(_) => {}
-        .Err(error) => fail err(error.code, error.message)
+        .Err(error) => fail err_detail(error.code, error.detail_key, error.args, error.message)
     }
 }
 
@@ -230,7 +230,7 @@ priv fn make_dirs(path: str) -> () needs { std.sys.Fs } fails { ArchiveError } {
     match (try std.sys.Fs.make_dir_all(path)) {
         .Ok(_) => {}
         .Err(error) => {
-            fail err("io_error", "Cannot create '${path}': ${error}")
+            fail err_detail("io_error", "cannot_create_path", [path.clone(), "${error}"], "Cannot create '${path}': ${error}")
         }
     }
 }
@@ -313,7 +313,7 @@ priv fn write_atomic_bytes(
     }
     let (exists, is_dir, _len) = stat_of(dest)
     if is_dir {
-        fail err("invalid_argument", "Destination is a folder: '${dest}'.")
+        fail err_detail("invalid_argument", "destination_is_folder", [dest.clone()], "Destination is a folder: '${dest}'.")
     }
     if exists && !overwrite {
         fail err_detail("dest_exists", "destination_exists", [dest.clone()], "Destination already exists: '${dest}'.")
@@ -328,13 +328,13 @@ priv fn write_atomic_bytes(
         .Ok(_) => {}
         .Err(error) => {
             remove_quiet(tmp)
-            fail err("io_error", "Cannot write '${tmp}': ${error}")
+            fail err_detail("io_error", "cannot_write_path", [tmp.clone(), "${error}"], "Cannot write '${tmp}': ${error}")
         }
     }
     rename_final(tmp, dest, overwrite)?
     let (landed, _dir, landed_len) = stat_of(dest)
     if !landed || landed_len != bytes.len() {
-        fail err("io_error", "Written file '${dest}' has the wrong size.")
+        fail err_detail("io_error", "written_file_wrong_size", [dest.clone()], "Written file '${dest}' has the wrong size.")
     }
 }
 
@@ -443,7 +443,7 @@ pub fn export_modpack_zip(
         pack_name,
     )) {
         .Ok(value) => value
-        .Err(error) => fail err(error.code, error.message)
+        .Err(error) => fail err_detail(error.code, error.detail_key, error.args, error.message)
     }
     let included: Vec<str> = []
     let missing: Vec<str> = []
@@ -473,10 +473,7 @@ pub fn export_modpack_zip(
             let (exists, is_dir, len) = stat_of(source)
             if exists && !is_dir && is_icon_extension(base_name(source)) {
                 if len > MAX_ICON_BYTES {
-                    fail err(
-                        "too_large",
-                        "Modpack icon '${icon_path}' is larger than ${MAX_ICON_BYTES} bytes.",
-                    )
+                    fail err_detail("too_large", "modpack_icon_too_large", [icon_path.clone(), "${MAX_ICON_BYTES}"], "Modpack icon '${icon_path}' is larger than ${MAX_ICON_BYTES} bytes.")
                 }
                 icon_bytes = read_bytes(source)?
                 icon_entry = .Some(match confined {
@@ -523,17 +520,14 @@ pub fn export_modpack_zip(
     )) {
         .Ok(_) => {}
         .Err(error) => {
-            fail err("invalid_archive", "Cannot build the modpack ZIP: ${error}")
+            fail err_detail("invalid_archive", "modpack_zip_build_failed", ["${error}"], "Cannot build the modpack ZIP: ${error}")
         }
     }
     if icon_entry is .Some(entry_name) {
         match (try archive.put(entry_name, icon_bytes, .Deflated)) {
             .Ok(_) => included.push(entry_name.clone())
             .Err(error) => {
-                fail err(
-                    "invalid_archive",
-                    "Cannot add the icon to the modpack ZIP: ${error}",
-                )
+                fail err_detail("invalid_archive", "modpack_icon_add_failed", ["${error}"], "Cannot add the icon to the modpack ZIP: ${error}")
             }
         }
     }
@@ -597,13 +591,10 @@ priv fn load_modpack_zip(
 ) -> LoadedModpackZip needs { std.sys.Fs } fails { ArchiveError } {
     let (exists, is_dir, len) = stat_of(zip_path)
     if !exists || is_dir {
-        fail err("not_found", "Modpack ZIP not found: '${zip_path}'.")
+        fail err_detail("not_found", "modpack_zip_not_found", [zip_path.clone()], "Modpack ZIP not found: '${zip_path}'.")
     }
     if len > MAX_MODPACK_ZIP_BYTES {
-        fail err(
-            "too_large",
-            "Modpack ZIP '${zip_path}' is larger than ${MAX_MODPACK_ZIP_BYTES} bytes.",
-        )
+        fail err_detail("too_large", "modpack_zip_too_large", [zip_path.clone(), "${MAX_MODPACK_ZIP_BYTES}"], "Modpack ZIP '${zip_path}' is larger than ${MAX_MODPACK_ZIP_BYTES} bytes.")
     }
     let bytes = read_bytes(zip_path)?
     let options = import_zip_options()
@@ -613,15 +604,12 @@ priv fn load_modpack_zip(
     )) {
         .Ok(value) => value
         .Err(error) => {
-            fail err("invalid_archive", "Not a valid zip archive: ${error}")
+            fail err_detail("invalid_archive", "invalid_zip_archive", ["${error}"], "Not a valid zip archive: ${error}")
         }
     }
     let entries = archive.entries()
     if entries.len() > MAX_MODPACK_ENTRIES {
-        fail err(
-            "too_many_entries",
-            "Modpack ZIP has more than ${MAX_MODPACK_ENTRIES} entries.",
-        )
+        fail err_detail("too_many_entries", "modpack_too_many_entries", ["${MAX_MODPACK_ENTRIES}"], "Modpack ZIP has more than ${MAX_MODPACK_ENTRIES} entries.")
     }
     // Validate every name first; remember where each normalized
     // path lives so only manifest/icon get inflated afterwards.
@@ -667,10 +655,7 @@ priv fn load_modpack_zip(
     for name in names {
         if eq_ci(name, MODPACK_MANIFEST_ENTRY) {
             if manifest_name is .Some(_) {
-                fail err(
-                    "invalid_modpack",
-                    "Modpack ZIP contains ${MODPACK_MANIFEST_ENTRY} twice.",
-                )
+                fail err_detail("invalid_modpack", "modpack_manifest_duplicate", ["${MODPACK_MANIFEST_ENTRY}"], "Modpack ZIP contains ${MODPACK_MANIFEST_ENTRY} twice.")
             }
             manifest_name = .Some(name.clone())
             prefix = ""
@@ -679,10 +664,7 @@ priv fn load_modpack_zip(
                 - MODPACK_MANIFEST_ENTRY.len() - 1].clone()
             if !folder.contains("/") {
                 if manifest_name is .Some(_) {
-                    fail err(
-                        "invalid_modpack",
-                        "Modpack ZIP contains ${MODPACK_MANIFEST_ENTRY} twice.",
-                    )
+                    fail err_detail("invalid_modpack", "modpack_manifest_duplicate", ["${MODPACK_MANIFEST_ENTRY}"], "Modpack ZIP contains ${MODPACK_MANIFEST_ENTRY} twice.")
                 }
                 manifest_name = .Some(name.clone())
                 prefix = "${folder}/"
@@ -692,10 +674,7 @@ priv fn load_modpack_zip(
     let manifest_entry_name = match manifest_name {
         .Some(name) => name
         .None => {
-            fail err(
-                "invalid_modpack",
-                "The ZIP archive does not contain a valid modpack (missing ${MODPACK_MANIFEST_ENTRY}).",
-            )
+            fail err_detail("invalid_modpack", "modpack_manifest_missing", ["${MODPACK_MANIFEST_ENTRY}"], "The ZIP archive does not contain a valid modpack (missing ${MODPACK_MANIFEST_ENTRY}).")
         }
     }
     let inflated: u64 = 0
@@ -706,17 +685,11 @@ priv fn load_modpack_zip(
     )) {
         .Ok(value) => value
         .Err(error) => {
-            fail err(
-                "invalid_archive",
-                "Cannot extract '${manifest_entry_name}': ${error}",
-            )
+            fail err_detail("invalid_archive", "cannot_extract_entry", [manifest_entry_name.clone(), "${error}"], "Cannot extract '${manifest_entry_name}': ${error}")
         }
     }
     if manifest_data.len() > MAX_MODPACK_ENTRY_BYTES {
-        fail err(
-            "too_large",
-            "Entry '${manifest_entry_name}' is larger than ${MAX_MODPACK_ENTRY_BYTES} bytes.",
-        )
+        fail err_detail("too_large", "modpack_entry_too_large", [manifest_entry_name.clone(), "${MAX_MODPACK_ENTRY_BYTES}"], "Entry '${manifest_entry_name}' is larger than ${MAX_MODPACK_ENTRY_BYTES} bytes.")
     }
     inflated += manifest_data.len()
     let manifest_bytes = std.bytes.Bytes.new()
@@ -724,10 +697,7 @@ priv fn load_modpack_zip(
     let manifest_text = match (try manifest_bytes.to_str()) {
         .Ok(text) => text
         .Err(_) => {
-            fail err(
-                "invalid_modpack",
-                "The ${MODPACK_MANIFEST_ENTRY} file contains invalid data.",
-            )
+            fail err_detail("invalid_modpack", "modpack_manifest_invalid", ["${MODPACK_MANIFEST_ENTRY}"], "The ${MODPACK_MANIFEST_ENTRY} file contains invalid data.")
         }
     }
     let parsed = match bluestar.services.mods_online.parse_modpack(
@@ -735,10 +705,7 @@ priv fn load_modpack_zip(
     ) {
         .Some(pack) => pack
         .None => {
-            fail err(
-                "invalid_modpack",
-                "The ${MODPACK_MANIFEST_ENTRY} file contains invalid data.",
-            )
+            fail err_detail("invalid_modpack", "modpack_manifest_invalid", ["${MODPACK_MANIFEST_ENTRY}"], "The ${MODPACK_MANIFEST_ENTRY} file contains invalid data.")
         }
     }
     // Resolve only the referenced icon, and only as a safe
@@ -758,24 +725,15 @@ priv fn load_modpack_zip(
                 )) {
                     .Ok(value) => value
                     .Err(error) => {
-                        fail err(
-                            "invalid_archive",
-                            "Cannot extract '${relative}': ${error}",
-                        )
+                        fail err_detail("invalid_archive", "cannot_extract_entry", [relative.clone(), "${error}"], "Cannot extract '${relative}': ${error}")
                     }
                 }
                 if data.len() > MAX_ICON_BYTES {
-                    fail err(
-                        "too_large",
-                        "Modpack icon '${relative}' is larger than ${MAX_ICON_BYTES} bytes.",
-                    )
+                    fail err_detail("too_large", "modpack_icon_too_large", [relative.clone(), "${MAX_ICON_BYTES}"], "Modpack icon '${relative}' is larger than ${MAX_ICON_BYTES} bytes.")
                 }
                 inflated += data.len()
                 if inflated > MAX_MODPACK_INFLATED_BYTES {
-                    fail err(
-                        "too_large",
-                        "Modpack ZIP inflates past ${MAX_MODPACK_INFLATED_BYTES} bytes.",
-                    )
+                    fail err_detail("too_large", "modpack_inflates_past", ["${MAX_MODPACK_INFLATED_BYTES}"], "Modpack ZIP inflates past ${MAX_MODPACK_INFLATED_BYTES} bytes.")
                 }
                 icon_relative = .Some(relative)
                 icon_bytes = data
@@ -847,7 +805,7 @@ pub fn import_modpack_zip(
         pack.clone(),
     )) {
         .Ok(_) => {}
-        .Err(error) => fail err(error.code, error.message)
+        .Err(error) => fail err_detail(error.code, error.detail_key, error.args, error.message)
     }
     move pack
 }
@@ -899,7 +857,7 @@ pub fn ini_override_entry(
 ) -> ArchiveExtraEntry fails { ArchiveError } {
     if section.contains("\n") || section.contains("\r")
         || section.contains("[") || section.contains("]") {
-        fail err("invalid_argument", "Invalid INI section: '${section}'.")
+        fail err_detail("invalid_argument", "invalid_ini_section", [section.clone()], "Invalid INI section: '${section}'.")
     }
     let doc = bluestar.core.ini.parse(existing_text ?? "")
     for pair in vars {
@@ -909,13 +867,10 @@ pub fn ini_override_entry(
             || key.contains("]") || key.contains("\n")
             || key.contains("\r") || key.starts_with(";")
             || key.starts_with("#") {
-            fail err("invalid_argument", "Invalid INI key: '${pair.0}'.")
+            fail err_detail("invalid_argument", "invalid_ini_key", [pair.0.clone()], "Invalid INI key: '${pair.0}'.")
         }
         if value.contains("\n") || value.contains("\r") {
-            fail err(
-                "invalid_argument",
-                "INI value for '${key}' contains a newline.",
-            )
+            fail err_detail("invalid_argument", "ini_value_contains_newline", [key.clone()], "INI value for '${key}' contains a newline.")
         }
         doc = doc.set(section, key, value.trim())
     }
@@ -1070,10 +1025,7 @@ priv fn walk_tree(
             walk.skipped_links.push(child_relative)
         }
         if walk.entries.len() > MAX_INSTANCE_ENTRIES {
-            fail err(
-                "too_many_entries",
-                "Install folder has more than ${MAX_INSTANCE_ENTRIES} entries.",
-            )
+            fail err_detail("too_many_entries", "install_folder_too_many_entries", ["${MAX_INSTANCE_ENTRIES}"], "Install folder has more than ${MAX_INSTANCE_ENTRIES} entries.")
         }
     }
 }
@@ -1138,7 +1090,7 @@ priv fn sink_write(
     match (try std.sys.Fs.write_all(sink.fd, data)) {
         .Ok(_) => sink.written += data.len()
         .Err(error) => {
-            fail err("io_error", "Cannot write '${dest}': ${error}")
+            fail err_detail("io_error", "cannot_write_path", [dest.clone(), "${error}"], "Cannot write '${dest}': ${error}")
         }
     }
 }
@@ -1169,7 +1121,7 @@ priv fn sink_begin_entry(
 ) -> () needs { std.sys.Fs } fails { ArchiveError } {
     let name_bytes = std.bytes.of_str(name)
     if name_bytes.len() > 65535 {
-        fail err("invalid_argument", "Entry name is too long: '${name}'.")
+        fail err_detail("invalid_argument", "entry_name_too_long", [name.clone()], "Entry name is too long: '${name}'.")
     }
     let zip64 = size >= ZIP64_THRESHOLD
         || sink.written >= ZIP64_THRESHOLD
@@ -1444,7 +1396,7 @@ priv fn write_instance_zip(
     let fd = match (try std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)) {
         .Ok(value) => value
         .Err(error) => {
-            fail err("io_error", "Cannot create '${tmp}': ${error}")
+            fail err_detail("io_error", "cannot_create_path", [tmp.clone(), "${error}"], "Cannot create '${tmp}': ${error}")
         }
     }
     let sink = ZipSink { fd: fd, written: 0, central: [] }
@@ -1530,17 +1482,11 @@ pub fn export_instance_streaming(
     }
     let (root_exists, root_is_dir, _root_len) = stat_of(request.install_root)
     if !root_exists || !root_is_dir {
-        fail err(
-            "not_found",
-            "Install folder not found: '${request.install_root}'.",
-        )
+        fail err_detail("not_found", "install_folder_not_found", [request.install_root.clone()], "Install folder not found: '${request.install_root}'.")
     }
     let (dest_exists, dest_is_dir, _dest_len) = stat_of(request.dest_zip_path)
     if dest_is_dir {
-        fail err(
-            "invalid_argument",
-            "Destination is a folder: '${request.dest_zip_path}'.",
-        )
+        fail err_detail("invalid_argument", "destination_is_folder", [request.dest_zip_path.clone()], "Destination is a folder: '${request.dest_zip_path}'.")
     }
     if dest_exists && !request.overwrite {
         fail err_detail(
@@ -1570,10 +1516,7 @@ pub fn export_instance_streaming(
     if request.instance_json_path is .Some(instance_path) {
         let (exists, is_dir, len) = stat_of(instance_path)
         if !exists || is_dir {
-            fail err(
-                "not_found",
-                "instance.json not found: '${instance_path}'.",
-            )
+            fail err_detail("not_found", "instance_json_not_found", [instance_path.clone()], "instance.json not found: '${instance_path}'.")
         }
         // The instance.json already at the install root is the
         // same file: the tree entry provides it, no duplicate.
@@ -1614,10 +1557,7 @@ pub fn export_instance_streaming(
             )
         }
         if extra.bytes.len() > MAX_EXTRA_ENTRY_BYTES {
-            fail err(
-                "too_large",
-                "Extra entry '${extra.name}' is larger than ${MAX_EXTRA_ENTRY_BYTES} bytes.",
-            )
+            fail err_detail("too_large", "extra_entry_too_large", [extra.name.clone(), "${MAX_EXTRA_ENTRY_BYTES}"], "Extra entry '${extra.name}' is larger than ${MAX_EXTRA_ENTRY_BYTES} bytes.")
         }
         if seen.lookup(lower(extra.name)) is .Some(_) {
             fail err_detail(
@@ -1690,10 +1630,7 @@ pub fn export_instance_streaming(
         })
     }
     if tree_files == 0 {
-        fail err(
-            "empty_export",
-            "Install folder '${request.install_root}' has no files to export.",
-        )
+        fail err_detail("empty_export", "install_folder_empty_export", [request.install_root.clone()], "Install folder '${request.install_root}' has no files to export.")
     }
     if !has_instance_json {
         fail err(
@@ -1702,10 +1639,7 @@ pub fn export_instance_streaming(
         )
     }
     if plan.len() > MAX_INSTANCE_ENTRIES {
-        fail err(
-            "too_many_entries",
-            "Export has more than ${MAX_INSTANCE_ENTRIES} entries.",
-        )
+        fail err_detail("too_many_entries", "export_too_many_entries", ["${MAX_INSTANCE_ENTRIES}"], "Export has more than ${MAX_INSTANCE_ENTRIES} entries.")
     }
     let files_total: u64 = 0
     let bytes_total: u64 = 0
@@ -1739,10 +1673,7 @@ pub fn export_instance_streaming(
     rename_final(tmp, request.dest_zip_path, request.overwrite)?
     let (landed, _dir, landed_len) = stat_of(request.dest_zip_path)
     if !landed || landed_len != zip_bytes {
-        fail err(
-            "io_error",
-            "Written file '${request.dest_zip_path}' has the wrong size.",
-        )
+        fail err_detail("io_error", "written_file_wrong_size", [request.dest_zip_path.clone()], "Written file '${request.dest_zip_path}' has the wrong size.")
     }
     // Final progress notification only: the ZIP already landed,
     // so a `.Cancel` here must not turn success into an error.

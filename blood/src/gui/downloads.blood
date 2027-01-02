@@ -185,6 +185,11 @@ pub struct HistorySnapshot {
     pub status: Status = .Completed
     pub message: str = ""
     pub timestamp: str = ""
+    /// Structured notice (vía BG) for localized rendering;
+    /// empty on legacy records (pattern fallback in history_meta).
+    pub code: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 /// Foto completa que el pump empuja. `loaded` distingue "el host
@@ -475,6 +480,9 @@ pub fn history_snapshot_from_record(
         status: Status.from_code(record.status_code) ?? .Failed,
         message: record.message.clone(),
         timestamp: record.timestamp.clone(),
+        code: record.code.clone(),
+        detail_key: record.detail_key.clone(),
+        args: record.args.clone(),
     }
 }
 
@@ -495,6 +503,9 @@ pub fn snapshot_from_queue(
             status: Status.from_code(entry.status.code().to_i64()) ?? .Failed,
             message: entry.message.clone(),
             timestamp: entry.timestamp.clone(),
+            code: entry.code.clone(),
+            detail_key: entry.detail_key.clone(),
+            args: entry.args.clone(),
         })
     }
     make_snapshot(jobs, history)
@@ -1301,15 +1312,59 @@ priv fn job_meta(s: State, row: Row, job: JobSnapshot) -> str {
     std.text.join(parts, " · ")
 }
 
-priv fn history_meta(entry: HistorySnapshot) -> str {
+priv fn history_meta(s: State, entry: HistorySnapshot) -> str {
     let parts: Vec<str> = []
     if entry.timestamp.len() > 0 {
         parts.push(entry.timestamp.clone())
     }
     if entry.message.len() > 0 {
-        parts.push(entry.message.clone())
+        parts.push(history_message(s, entry))
     }
     std.text.join(parts, " · ")
+}
+
+/// Localized history message (vía BG): structured notice first;
+/// legacy English records get exact pattern fallback for the
+/// three shapes the pump/.NET wrote, without migrating the file.
+priv fn history_message(s: State, entry: HistorySnapshot) -> str {
+    if entry.code.len() > 0 || entry.detail_key.len() > 0 {
+        let rendered = bluestar.gui.library.notice_text(
+            s.language, entry.code, entry.detail_key, entry.args,
+            entry.message)
+        if rendered != entry.message && !rendered.contains("{0}")
+            && !rendered.contains("{1}") && !rendered.contains("{2}") {
+            return rendered
+        }
+        if entry.detail_key == "download_canceled"
+            || entry.detail_key == "download_completed_size" {
+            return rendered
+        }
+    }
+    let message = entry.message.clone()
+    if message == "Canceled" {
+        return bluestar.gui.library.notice_text(
+            s.language, "canceled", "download_canceled", [], message)
+    }
+    let done_prefix = "Downloaded successfully ("
+    if message.starts_with(done_prefix) && message.ends_with(")") {
+        let size = message[done_prefix.len()..message.len() - 1].clone()
+        return bluestar.gui.library.notice_text(
+            s.language, "completed", "download_completed_size",
+            [size], message)
+    }
+    let aborted_prefix = "Download aborted: "
+    if message.starts_with(aborted_prefix) {
+        let detail = message[aborted_prefix.len()..message.len()].clone()
+        return bluestar.gui.library.notice_text(
+            s.language, "", "download_aborted_detail", [detail], message)
+    }
+    let error_prefix = "Error: "
+    if message.starts_with(error_prefix) {
+        let detail = message[error_prefix.len()..message.len()].clone()
+        return bluestar.gui.library.notice_text(
+            s.language, "", "download_error_detail", [detail], message)
+    }
+    move message
 }
 
 priv fn action_msg(action: JobAction, id: str) -> Msg {
@@ -1393,7 +1448,7 @@ priv fn row_view(
             }
         }
         if row.history is .Some(entry) {
-            let meta = history_meta(entry)
+            let meta = history_meta(s, entry)
             if meta.len() > 0 {
                 v.text(
                     "meta-${index}",

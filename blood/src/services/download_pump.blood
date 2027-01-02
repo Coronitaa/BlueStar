@@ -381,6 +381,19 @@ priv fn result(ok: bool, code: str, message: str) -> CommandResult {
     CommandResult { ok: ok, code: code.clone(), message: message.clone() }
 }
 
+priv fn result_detail(
+    ok: bool,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+) -> CommandResult {
+    let outcome = result(ok, code, message)
+    outcome.detail_key = detail_key.clone()
+    outcome.args = args.clone()
+    move outcome
+}
+
 /// Per-job commands, addressed by instance id. Pause only works
 /// on the downloading job (a queued job cannot pause, as in
 /// .NET); resume only on Paused; retry only on Failed/Canceled;
@@ -732,8 +745,7 @@ pub fn pump_enqueue(box_id: u64, request: JobRequest) -> CommandResult {
         return result(false, "refused", "Download refused: instance id is empty.")
     }
     if request.instance.status_code == 5 {
-        return result(false, "refused",
-            "Close the game before downloading ${request.instance.name}.")
+        return result_detail(false, "refused", "download_close_game_first", [request.instance.name.clone()], "Close the game before downloading ${request.instance.name}.")
     }
     let outcome = match std.hot.try_with_box_mut<PumpBox, CommandResult>(
         box_id,
@@ -747,8 +759,7 @@ pub fn pump_enqueue(box_id: u64, request: JobRequest) -> CommandResult {
                 .Some(index) => {
                     let status = box.jobs[index].status
                     if status.is_active() {
-                        result(true, "already_active",
-                            "A download for '${prepared.instance.name}' is already active.")
+                        result_detail(true, "already_active", "download_already_active", [prepared.instance.name.clone()], "A download for '${prepared.instance.name}' is already active.")
                     } else if status is .Paused
                         && same_depots(box.jobs[index].request.depots, prepared.depots)
                         && box.jobs[index].request.kind == prepared.kind
@@ -774,20 +785,17 @@ pub fn pump_enqueue(box_id: u64, request: JobRequest) -> CommandResult {
                         job.status_message = "Resuming download..."
                         box.jobs[index] = job
                         box.seq += 1
-                        result(true, "reused",
-                            "Resuming download of ${prepared.instance.name}.")
+                        result_detail(true, "reused", "download_resuming", [prepared.instance.name.clone()], "Resuming download of ${prepared.instance.name}.")
                     } else {
                         box.jobs[index] = fresh_job(prepared)
                         box.seq += 1
-                        result(true, "reused",
-                            "Queued download of ${prepared.instance.name}.")
+                        result_detail(true, "reused", "download_queued", [prepared.instance.name.clone()], "Queued download of ${prepared.instance.name}.")
                     }
                 }
                 .None => {
                     box.jobs.push(fresh_job(prepared))
                     box.seq += 1
-                    result(true, "enqueued",
-                        "Queued download of ${prepared.instance.name}.")
+                    result_detail(true, "enqueued", "download_queued", [prepared.instance.name.clone()], "Queued download of ${prepared.instance.name}.")
                 }
             }
         },
@@ -810,6 +818,21 @@ priv fn record_history(
     message: str,
     timestamp: str,
 ) {
+    record_history_coded(mut box, job, status, message, timestamp, "", "", [])
+}
+
+/// Vía BG: same entry plus the structured notice so persisted
+/// history localizes in the GUI; `message` stays English.
+priv fn record_history_coded(
+    mut box: PumpBox,
+    job: JobState,
+    status: bluestar.downloads.queue.JobStatus,
+    message: str,
+    timestamp: str,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+) {
     let kept: Vec<bluestar.downloads.history.HistoryRecord> = [
         bluestar.downloads.history.HistoryRecord {
             game_name: job.request.instance.name.clone(),
@@ -817,6 +840,9 @@ priv fn record_history(
             message: message.clone(),
             timestamp: timestamp.clone(),
             instance_id: .Some(job.request.instance.id.clone()),
+            code: code.clone(),
+            detail_key: detail_key.clone(),
+            args: args.clone(),
         },
     ]
     for old in box.history {
@@ -860,15 +886,13 @@ pub fn pump_command(
                                 result(false, "refused",
                                     "Only a downloading job can pause.")
                             } else if box.jobs[index].control is .Cancel {
-                                result(false, "refused",
-                                    "Download of ${name} is already canceling.")
+                                result_detail(false, "refused", "download_already_canceling", [name.clone()], "Download of ${name} is already canceling.")
                             } else {
                                 box.jobs[index].control = .Pause
                                 box.jobs[index].auto_paused = false
                                 box.jobs[index].status_message = "Pausing..."
                                 box.seq += 1
-                                result(true, "pausing",
-                                    "Pausing download of ${name}.")
+                                result_detail(true, "pausing", "download_pausing", [name.clone()], "Pausing download of ${name}.")
                             }
                         }
                         .Resume => {
@@ -884,8 +908,7 @@ pub fn pump_command(
                                 box.jobs[index].instance_status_code =
                                     busy_status_code(box.jobs[index].request.kind)
                                 box.seq += 1
-                                result(true, "resumed",
-                                    "Resuming download of ${name}.")
+                                result_detail(true, "resumed", "download_resuming", [name.clone()], "Resuming download of ${name}.")
                             }
                         }
                         .Retry => {
@@ -905,8 +928,7 @@ pub fn pump_command(
                                 box.jobs[index].instance_status_code =
                                     busy_status_code(box.jobs[index].request.kind)
                                 box.seq += 1
-                                result(true, "retried",
-                                    "Retrying download of ${name}.")
+                                result_detail(true, "retried", "download_retrying", [name.clone()], "Retrying download of ${name}.")
                             }
                         }
                         .Cancel => {
@@ -917,8 +939,7 @@ pub fn pump_command(
                                 box.jobs[index].control = .Cancel
                                 box.jobs[index].status_message = "Canceling..."
                                 box.seq += 1
-                                result(true, "canceling",
-                                    "Canceling download of ${name}.")
+                                result_detail(true, "canceling", "download_canceling", [name.clone()], "Canceling download of ${name}.")
                             } else {
                                 box.jobs[index].status = .Canceled
                                 box.jobs[index].control = .Continue
@@ -931,10 +952,10 @@ pub fn pump_command(
                                         box.jobs[index].request.kind)
                                 box.seq += 1
                                 box.jobs[index].finished_seq = box.seq
-                                record_history(mut box, box.jobs[index],
-                                    .Canceled, "Canceled", timestamp)
-                                result(true, "canceled",
-                                    "Canceled download of ${name}.")
+                                record_history_coded(mut box, box.jobs[index],
+                                    .Canceled, "Canceled", timestamp,
+                                    "canceled", "download_canceled", [])
+                                result_detail(true, "canceled", "download_canceled_name", [name.clone()], "Canceled download of ${name}.")
                             }
                         }
                         .Remove => {
@@ -950,8 +971,7 @@ pub fn pump_command(
                                 }
                                 box.jobs = move kept
                                 box.seq += 1
-                                result(true, "removed",
-                                    "Removed download of ${name}.")
+                                result_detail(true, "removed", "download_removed", [name.clone()], "Removed download of ${name}.")
                             }
                         }
                     }
@@ -1883,8 +1903,9 @@ priv fn settle_segment(
                     box.jobs[index].instance_status_code =
                         resting_status_code(box.jobs[index].request.kind)
                     box.jobs[index].finished_seq = box.seq
-                    record_history(mut box, box.jobs[index], .Canceled,
-                        "Canceled", timestamp)
+                    record_history_coded(mut box, box.jobs[index], .Canceled,
+                        "Canceled", timestamp, "canceled",
+                        "download_canceled", [])
                 }
                 return true
             }
@@ -1939,8 +1960,9 @@ priv fn settle_segment(
                     "—"
                 }
                 box.completed_since_power_arm += 1
-                record_history(mut box, box.jobs[index], .Completed,
-                    "Downloaded successfully (${size})", timestamp)
+                record_history_coded(mut box, box.jobs[index], .Completed,
+                    "Downloaded successfully (${size})", timestamp,
+                    "completed", "download_completed_size", [size])
             }
             .Paused => {
                 // User pause, schedule window or auto-pause
@@ -1965,8 +1987,9 @@ priv fn settle_segment(
                 box.jobs[index].instance_status_code =
                     outcome.instance_status_code
                 box.jobs[index].finished_seq = box.seq
-                record_history(mut box, box.jobs[index], .Canceled,
-                    "Canceled", timestamp)
+                record_history_coded(mut box, box.jobs[index], .Canceled,
+                    "Canceled", timestamp, "canceled",
+                    "download_canceled", [])
             }
             .Failed => {
                 let message = outcome.error.clone()
@@ -1982,8 +2005,11 @@ priv fn settle_segment(
                 box.jobs[index].instance_status_code =
                     outcome.instance_status_code
                 box.jobs[index].finished_seq = box.seq
-                record_history(mut box, box.jobs[index], .Failed,
-                    "Error: ${message}", timestamp)
+                record_history_coded(mut box, box.jobs[index], .Failed,
+                    "Error: ${message}", timestamp,
+                    outcome.error_code.clone() ?? "download_failed",
+                    outcome.error_detail_key.clone(),
+                    outcome.error_args.clone())
             }
             .Queued | .Downloading => {
                 // The runner only answers Queued when its slot is
@@ -1998,8 +2024,9 @@ priv fn settle_segment(
                 box.jobs[index].error_args = []
                 box.jobs[index].error_detail_key = "download_slot_busy"
                 box.jobs[index].finished_seq = box.seq
-                record_history(mut box, box.jobs[index], .Failed,
-                    "Error: ${message}", timestamp)
+                record_history_coded(mut box, box.jobs[index], .Failed,
+                    "Error: ${message}", timestamp,
+                    "download_slot_busy", "download_slot_busy", [])
             }
         }
         true

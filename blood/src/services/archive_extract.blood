@@ -282,9 +282,7 @@ priv fn validate_entries(
     }
     for entry in entries {
         if ancestors.lookup(lower(entry.path)) is .Some(_) {
-            return outcome(false, "invalid_archive",
-                "Archive entry '${entry.path}' is both a file and a directory.",
-                format)
+            return outcome_detail(false, "invalid_archive", "archive_entry_file_and_dir", [entry.path.clone()], "Archive entry '${entry.path}' is both a file and a directory.", format)
         }
     }
     if entries.len() == 0 {
@@ -876,8 +874,7 @@ priv fn run_extractor_to_staging(
     remove_tree_quiet(staging)
     match (try std.sys.Fs.make_dir_all(staging)) {
         .Ok(_) => {}
-        .Err(error) => return (.None, outcome(false, "io_error",
-            "Cannot create extraction staging: ${error}", format))
+        .Err(error) => return (.None, outcome_detail(false, "io_error", "cannot_create_extraction_staging", ["${error}"], "Cannot create extraction staging: ${error}", format))
     }
     let tried: Vec<str> = []
     for spec in extractor_candidates(windows, override_program) {
@@ -1257,16 +1254,14 @@ priv fn extract_to_dir_inner(
                     .Ok(_) => {}
                     .Err(error) => {
                         remove_tree_quiet(staging_dir)
-                        return outcome(false, "io_error",
-                            "Cannot create '${parent}': ${error}", format)
+                        return outcome_detail(false, "io_error", "cannot_create_path", [parent.clone(), "${error}"], "Cannot create '${parent}': ${error}", format)
                     }
                 }
                 match (try std.sys.Fs.copy_file(source, dest)) {
                     .Ok(_) => {}
                     .Err(error) => {
                         remove_tree_quiet(staging_dir)
-                        return outcome(false, "io_error",
-                            "Cannot write '${dest}': ${error}", format)
+                        return outcome_detail(false, "io_error", "cannot_write_path", [dest.clone(), "${error}"], "Cannot write '${dest}': ${error}", format)
                     }
                 }
             }

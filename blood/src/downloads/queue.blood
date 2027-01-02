@@ -260,6 +260,9 @@ pub struct HistoryEntry {
     pub message: str
     pub timestamp: str
     pub instance_id: str
+    pub code: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 /// What `Queue.start` did, so the caller knows whether to spawn a runner.
@@ -316,12 +319,28 @@ priv fn Queue.push_history(mut queue: Queue, entry: HistoryEntry) {
 }
 
 priv fn Queue.record(mut queue: Queue, index: u64, status: JobStatus, message: str, timestamp: str) {
+    queue.record_coded(index, status, message, timestamp, "", "", [])
+}
+
+priv fn Queue.record_coded(
+    mut queue: Queue,
+    index: u64,
+    status: JobStatus,
+    message: str,
+    timestamp: str,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+) {
     let entry = HistoryEntry {
         game_name: queue.jobs[index].name.clone(),
         status: status,
         message: message.clone(),
         timestamp: timestamp.clone(),
         instance_id: queue.jobs[index].instance_id.clone(),
+        code: code.clone(),
+        detail_key: detail_key.clone(),
+        args: args.clone(),
     }
     queue.push_history(entry)
 }
@@ -498,7 +517,8 @@ pub fn Queue.cancel(mut queue: Queue, instance_id: str, timestamp: str) -> bool 
         queue.jobs[index].speed_bytes_per_sec = 0
         queue.jobs[index].eta_seconds = .None
         queue.jobs[index].is_canceling = false
-        queue.record(index, .Canceled, "Canceled", timestamp)
+        queue.record_coded(index, .Canceled, "Canceled", timestamp,
+            "canceled", "download_canceled", [])
         return true
     }
     false
@@ -520,11 +540,14 @@ pub fn Queue.complete(mut queue: Queue, instance_id: str, timestamp: str) -> boo
         queue.jobs[index].is_canceling = false
         let total = queue.jobs[index].total_bytes
         let size = if total > 0 { format_bytes(total) } else { "—" }
-        queue.record(
+        queue.record_coded(
             index,
             .Completed,
             "Downloaded successfully (${size})",
             timestamp,
+            "completed",
+            "download_completed_size",
+            [size],
         )
         let kept: Vec<Job> = []
         for job in queue.jobs {
@@ -550,6 +573,21 @@ pub fn Queue.fail(
     internal_cancellation: bool,
     timestamp: str,
 ) -> bool {
+    queue.fail_coded(
+        instance_id, message, internal_cancellation, timestamp, "", "", [])
+}
+
+/// Vía BG: fail with structured notice for localized history.
+pub fn Queue.fail_coded(
+    mut queue: Queue,
+    instance_id: str,
+    message: str,
+    internal_cancellation: bool,
+    timestamp: str,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+) -> bool {
     if queue.index_of(instance_id) is .Some(index) {
         if queue.jobs[index].status.can_remove() {
             return false
@@ -565,7 +603,8 @@ pub fn Queue.fail(
         } else {
             "Error: ${message}"
         }
-        queue.record(index, .Failed, history_message, timestamp)
+        queue.record_coded(index, .Failed, history_message, timestamp,
+            code, detail_key, args)
         return true
     }
     false
