@@ -1066,16 +1066,9 @@ priv fn draw_palette(s: State, mut v: ui.View<Msg>) {
                                 }),
                             )
                         }
-                        ui.kit.button(
-                            mut v,
-                            "palette-item-${i}",
-                            "${mark}${item.title}${subtitle}${category}",
-                            ui.kit.ButtonStyle {
-                                kind: if selected { .Primary } else { .Secondary },
-                                size: .Md,
-                            },
-                            .Dark,
-                            .PaletteExecute { index: i },
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "palette-item-${i}",
+                            "${mark}${item.title}${subtitle}${category}", if selected { .Primary } else { .Neutral }, .PaletteExecute { index: i },
                         )
                     }
                 }
@@ -1148,25 +1141,15 @@ priv fn draw_menu(s: State, mut v: ui.View<Msg>) {
                             ""
                         }
                         v.row("menu-row-${i}", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                            ui.kit.button(
-                                mut v,
-                                "menu-entry-${i}",
-                                "${mark}${disabled}${check}${entry.label}${detail}",
-                                ui.kit.ButtonStyle {
-                                    kind: if entry.destructive {
-                                        .Danger
-                                    } else if highlighted {
-                                        .Primary
-                                    } else {
-                                        .Secondary
-                                    },
-                                    size: .Md,
-                                },
-                                .Dark,
-                                .MenuPick { index: i },
+                            bluestar.gui.library.themed_button(
+                                mut v, s.theme, "menu-entry-${i}",
+                                "${mark}${disabled}${check}${entry.label}${detail}", if entry.destructive { .Danger } else if highlighted { .Primary } else { .Neutral }, .MenuPick { index: i },
                             )
                             if entry.delete_id.len() > 0 {
-                                v.button("menu-delete-${i}", "✕", .MenuDelete { index: i })
+                                bluestar.gui.library.themed_button(
+                                    mut v, s.theme, "menu-delete-${i}",
+                                    "✕", .Danger, .MenuDelete { index: i },
+                                )
                             }
                         }
                     }
@@ -1208,7 +1191,10 @@ priv fn draw_tasks(s: State, mut v: ui.View<Msg>) {
                         }),
                     )
                     v.space()
-                    v.button("tasks-close", "✕", .CloseTasks)
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "tasks-close",
+                        "✕", .Neutral, .CloseTasks,
+                    )
                 }
                 v.text(
                     "tasks-status",
@@ -1271,10 +1257,9 @@ priv fn draw_tasks(s: State, mut v: ui.View<Msg>) {
                                 v.style(ui.Style { color: .Some(p.secondary) }),
                             )
                             if task.can_cancel {
-                                v.button(
-                                    "task-cancel-${i}",
-                                    t_or(s, "String_CancelTask", "Cancel task"),
-                                    .CancelTask { id: task.id.clone() },
+                                bluestar.gui.library.themed_button(
+                                    mut v, s.theme, "task-cancel-${i}",
+                                    t_or(s, "String_CancelTask", "Cancel task"), .Neutral, .CancelTask { id: task.id.clone() },
                                 )
                             }
                         }
@@ -1385,20 +1370,9 @@ priv fn draw_group_draft(s: State, mut v: ui.View<Msg>) {
                                         v.style(ui.Style { color: .Some(p.text) }),
                                     )
                                     v.space()
-                                    ui.kit.button(
-                                        mut v,
-                                        "group-toggle-${i}",
-                                        if added {
-                                            t_or(s, "String_AddedToGroup", "Added")
-                                        } else {
-                                            t_or(s, "String_AddToGroup", "Add")
-                                        },
-                                        ui.kit.ButtonStyle {
-                                            kind: if added { .Primary } else { .Secondary },
-                                            size: .Md,
-                                        },
-                                        .Dark,
-                                        .ToggleGroupInstance { id: instance.id.clone() },
+                                    bluestar.gui.library.themed_button(
+                                        mut v, s.theme, "group-toggle-${i}",
+                                        if added { t_or(s, "String_AddedToGroup", "Added") } else { t_or(s, "String_AddToGroup", "Add") }, if added { .Primary } else { .Neutral }, .ToggleGroupInstance { id: instance.id.clone() },
                                     )
                                 }
                             }
@@ -1406,21 +1380,13 @@ priv fn draw_group_draft(s: State, mut v: ui.View<Msg>) {
                     }
                 }
                 v.row("group-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
-                    ui.kit.button(
-                        mut v,
-                        "group-cancel",
-                        t_or(s, "String_Cancel", "Cancel"),
-                        ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
-                        .Dark,
-                        .CancelCreateGroup,
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "group-cancel",
+                        t_or(s, "String_Cancel", "Cancel"), .Neutral, .CancelCreateGroup,
                     )
-                    ui.kit.button(
-                        mut v,
-                        "group-save",
-                        t_or(s, "String_Save", "Save"),
-                        ui.kit.ButtonStyle { kind: .Primary, size: .Md },
-                        .Dark,
-                        .SaveGroup,
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "group-save",
+                        t_or(s, "String_Save", "Save"), .Primary, .SaveGroup,
                     )
                 }
             }
@@ -1473,31 +1439,19 @@ pub fn draw_banner(s: State, mut v: ui.View<Msg>) {
                 }
             }
             v.space()
-            ui.kit.button(
-                mut v,
-                "banner-install",
-                t_or(s, "String_UpdateBannerInstallNow", "Install & restart"),
-                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
-                .Dark,
-                .BannerInstallNow,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "banner-install",
+                t_or(s, "String_UpdateBannerInstallNow", "Install & restart"), .Primary, .BannerInstallNow,
             )
             if banner.has_downloads {
-                ui.kit.button(
-                    mut v,
-                    "banner-after",
-                    t_or(s, "String_UpdateBannerAfterDownloads", "After downloads"),
-                    ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
-                    .Dark,
-                    .BannerAfterDownloads,
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "banner-after",
+                    t_or(s, "String_UpdateBannerAfterDownloads", "After downloads"), .Neutral, .BannerAfterDownloads,
                 )
             }
-            ui.kit.button(
-                mut v,
-                "banner-later",
-                t_or(s, "String_UpdateBannerLater", "Later"),
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
-                .Dark,
-                .BannerLater,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "banner-later",
+                t_or(s, "String_UpdateBannerLater", "Later"), .Neutral, .BannerLater,
             )
         }
     }

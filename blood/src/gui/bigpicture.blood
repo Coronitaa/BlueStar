@@ -288,6 +288,9 @@ pub struct Theme {
     pub animations: bool = true
     pub skin_fill: str = "Solid"
     pub skin_shadow: str = "None"
+    /// Style font/effect traits (vía BD), synced by resolve_theme.
+    pub font: str = ""
+    pub effect: str = "none"
 }
 
 priv fn hex_digit(raw: u8) -> u64 {
@@ -347,6 +350,8 @@ pub fn resolve_theme(saved_style_id: str, member: bool) -> Theme {
             animations: true,
             skin_fill: found.skin.fill.clone(),
             skin_shadow: found.skin.shadow.clone(),
+            font: found.font.clone() ?? "",
+            effect: found.effect.clone(),
         }
     }
     // Unreachable while classic is in the catalog; keep a sane theme
@@ -366,6 +371,8 @@ pub fn resolve_theme(saved_style_id: str, member: bool) -> Theme {
         animations: true,
         skin_fill: "Solid",
         skin_shadow: "None",
+        font: "",
+        effect: "none",
     }
 }
 

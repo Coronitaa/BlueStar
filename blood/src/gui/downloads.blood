@@ -1402,10 +1402,9 @@ priv fn row_view(
             v.row("actions-${index}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 for a in 0..actions.len() {
                     let mark = if focused && a == s.action_index { "› " } else { "" }
-                    v.button(
-                        "action-${index}-${actions[a].id()}",
-                        "${mark}${action_label(s, actions[a])}",
-                        action_msg(actions[a], row.id()),
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "action-${index}-${actions[a].id()}",
+                        "${mark}${action_label(s, actions[a])}", .Neutral, action_msg(actions[a], row.id()),
                     )
                 }
             }

@@ -3007,17 +3007,13 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         )
         return
     }
+    // Per-effect animated background (vía BD): the gradient is
+    // the effect family's own wash; `animate`/`fade_enter` on the
+    // root style carry the motion when animations are on, and
+    // with animations off the same gradient is the still frame.
     let root_gradient: Option<ui.Gradient> = .None
-    if bluestar.gui.library.effect_active(s.theme) {
-        root_gradient = bluestar.gui.library.skin_gradient(s.theme)
-        if root_gradient is .None {
-            root_gradient = .Some(ui.Gradient {
-                from: theme.bg,
-                to: ui.Color.mix_srgb(theme.bg, theme.accent, 0.22),
-                vertical: true,
-                rim_alpha: 0.0,
-            })
-        }
+    if s.theme.effect != "none" && s.theme.effect.len() > 0 {
+        root_gradient = bluestar.gui.library.effect_gradient(s.theme)
     }
     v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style {
         bg: .Some(theme.bg),
@@ -3025,6 +3021,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         animate: s.theme.animations,
         fade_enter: s.theme.animations,
     }) }) { mut v =>
+        bluestar.gui.library.effect_strip(mut v, s.theme)
         titlebar(mut v, s)
         v.scope(
             "update-banner",

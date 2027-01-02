@@ -1493,50 +1493,39 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State) {
                 count,
                 v.style(ui.Style { color: .Some(p.muted) }),
             )
-            v.button(
-                "view-mode",
-                if s.view_mode == .Grid {
-                    "☰ ${t_or(s, "String_ViewList", "List view")}"
-                } else {
-                    "▦ ${t_or(s, "String_ViewGrid", "Grid view")}"
-                },
-                .ToggleViewMode,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "view-mode",
+                if s.view_mode == .Grid { "☰ ${t_or(s, "String_ViewList", "List view")}" } else { "▦ ${t_or(s, "String_ViewGrid", "Grid view")}" }, .Neutral, .ToggleViewMode,
             )
         }
         v.row("filter-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.button(
-                "store-list",
-                "◎ ${store_list_label(s, s.store_list)}",
-                .CycleStoreList,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "store-list",
+                "◎ ${store_list_label(s, s.store_list)}", .Neutral, .CycleStoreList,
             )
-            v.button(
-                "sort",
-                "⇅ ${t_or(s, "String_SortBy", "Sort by")}: ${sort_label(s, s.sort)}",
-                .CycleSort,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "sort",
+                "⇅ ${t_or(s, "String_SortBy", "Sort by")}: ${sort_label(s, s.sort)}", .Neutral, .CycleSort,
             )
-            v.button(
-                "sort-direction",
-                if s.descending { "↓" } else { "↑" },
-                .ToggleSortDirection,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "sort-direction",
+                if s.descending { "↓" } else { "↑" }, .Neutral, .ToggleSortDirection,
             )
             let genre_label = s.genre_filter.clone()
                 ?? label(s, "String_Filter_genre", "Genre", "Género")
             bluestar.gui.library.themed_button(mut v, s.theme, "genre-filter", genre_label, .Neutral, .CycleGenreFilter)
-            v.button(
-                "nsfw-toggle",
-                "${toggle_mark(s.show_nsfw)} ${t_or(s, "String_ShowNsfwContentLabel", "Show NSFW & Adult Content")}",
-                .ToggleNsfw,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "nsfw-toggle",
+                "${toggle_mark(s.show_nsfw)} ${t_or(s, "String_ShowNsfwContentLabel", "Show NSFW & Adult Content")}", .Neutral, .ToggleNsfw,
             )
-            v.button(
-                "drm-toggle",
-                "${toggle_mark(s.show_drm)} ${t_or(s, "String_ShowDrmContentLabel", "Show 3rd-Party DRM Games")}",
-                .ToggleDrm,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "drm-toggle",
+                "${toggle_mark(s.show_drm)} ${t_or(s, "String_ShowDrmContentLabel", "Show 3rd-Party DRM Games")}", .Neutral, .ToggleDrm,
             )
             if s.query.len() > 0 || s.genre_filter is .Some(_) {
-                v.button(
-                    "clear-filters",
-                    t_or(s, "String_ClearFilters", "Clear filters"),
-                    .ClearFilters,
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "clear-filters",
+                    t_or(s, "String_ClearFilters", "Clear filters"), .Neutral, .ClearFilters,
                 )
             }
         }
@@ -1555,10 +1544,9 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State) {
                     } else {
                         ""
                     }
-                    v.button(
-                        "chip-${i}",
-                        "${mark}${genres[i]}",
-                        .SelectGenre { genre: genres[i].clone() },
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "chip-${i}",
+                        "${mark}${genres[i]}", .Neutral, .SelectGenre { genre: genres[i].clone() },
                     )
                 }
             }
@@ -1770,16 +1758,14 @@ priv fn detail_panel(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.Catalo
         }
         v.space()
         v.row("detail-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.button(
-                "detail-add",
-                "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}",
-                .AddApp { app_id: app.app_id },
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "detail-add",
+                "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}", .Primary, .AddApp { app_id: app.app_id },
             )
             v.space()
-            v.button(
-                "detail-close",
-                t_or(s, "String_Close", "Close"),
-                .CloseDetail,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "detail-close",
+                t_or(s, "String_Close", "Close"), .Neutral, .CloseDetail,
             )
         }
     }
@@ -1836,10 +1822,9 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
                 t_or(s, "String_ExploreShortcutsHint", "Enter open · D download"),
                 v.style(ui.Style { color: .Some(p.muted) }),
             )
-            v.button(
-                "language",
-                bluestar.i18n.localization.display_name(s.language),
-                .ToggleLanguage,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "language",
+                bluestar.i18n.localization.display_name(s.language), .Neutral, .ToggleLanguage,
             )
         }
         toolbar(mut v, s)

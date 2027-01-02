@@ -2157,27 +2157,17 @@ pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
                 v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
             )
             v.space()
-            v.button(
-                "modpack-view-toggle",
-                locked_label(
-                    s,
-                    if s.modpack_view_blocks {
-                        t_or(s, "String_ModpackCurrentViewBlocks", "Blocks")
-                    } else {
-                        t_or(s, "String_ModpackCurrentViewList", "List")
-                    },
-                ),
-                .ToggleModpackView,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-view-toggle",
+                locked_label( s, if s.modpack_view_blocks { t_or(s, "String_ModpackCurrentViewBlocks", "Blocks") } else { t_or(s, "String_ModpackCurrentViewList", "List") }, ), .Neutral, .ToggleModpackView,
             )
-            v.button(
-                "modpack-create",
-                locked_label(s, t_or(s, "String_CreateModpackCardBtn", "Create modpack")),
-                .OpenCreateModpack,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-create",
+                locked_label(s, t_or(s, "String_CreateModpackCardBtn", "Create modpack")), .Neutral, .OpenCreateModpack,
             )
-            v.button(
-                "modpack-import",
-                locked_label(s, label(s, "String_ImportModpack", "Import", "Importar")),
-                .ImportModpack,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-import",
+                locked_label(s, label(s, "String_ImportModpack", "Import", "Importar")), .Neutral, .ImportModpack,
             )
         }
         v.text(
@@ -2209,10 +2199,9 @@ pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
                 v.style(ui.Style { color: .Some(theme.muted) }),
             )
             v.space()
-            v.button(
-                "modpack-default-apply",
-                locked_label(s, t(s, "String_Apply")),
-                .SelectDefaultModpack,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-default-apply",
+                locked_label(s, t(s, "String_Apply")), .Neutral, .SelectDefaultModpack,
             )
         }
         if s.modpacks.len() == 0 {
@@ -2296,25 +2285,21 @@ pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
 
 priv fn modpack_actions(mut v: ui.View<Msg>, s: State, index: u64, name: str) {
     v.row("modpack-actions-${index}", ui.Box { gap: 8.0 }) { mut v =>
-        v.button(
-            "modpack-apply-${index}",
-            locked_label(s, t(s, "String_Apply")),
-            .ApplyModpack { name: name.clone() },
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "modpack-apply-${index}",
+            locked_label(s, t(s, "String_Apply")), .Neutral, .ApplyModpack { name: name.clone() },
         )
-        v.button(
-            "modpack-manage-${index}",
-            locked_label(s, label(s, "String_Manage", "Manage", "Gestionar")),
-            .OpenManageModpack { name: name.clone() },
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "modpack-manage-${index}",
+            locked_label(s, label(s, "String_Manage", "Manage", "Gestionar")), .Neutral, .OpenManageModpack { name: name.clone() },
         )
-        v.button(
-            "modpack-export-${index}",
-            locked_label(s, t_or(s, "String_ExportModpackBtn", "Export")),
-            .ExportModpack { name: name.clone() },
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "modpack-export-${index}",
+            locked_label(s, t_or(s, "String_ExportModpackBtn", "Export")), .Neutral, .ExportModpack { name: name.clone() },
         )
-        v.button(
-            "modpack-delete-${index}",
-            locked_label(s, label(s, "String_Delete", "Delete", "Borrar")),
-            .RequestDeleteModpack { name: name.clone() },
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "modpack-delete-${index}",
+            locked_label(s, label(s, "String_Delete", "Delete", "Borrar")), .Danger, .RequestDeleteModpack { name: name.clone() },
         )
     }
 }
@@ -2361,7 +2346,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                             v.style(ui.Style { color: .Some(theme.muted) }),
                         )
                     }
-                    v.button("detail-surfaces-close", "✕", .CloseSurface)
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "detail-surfaces-close",
+                        "✕", .Neutral, .CloseSurface,
+                    )
                 }
                 if s.error.len() > 0 {
                     ui.kit.callout(mut v, "detail-surfaces-error", .Danger, "", s.error.clone(), .Dark)
@@ -2396,14 +2384,13 @@ priv fn draw_delete_confirm(mut v: ui.View<Msg>, s: State) {
             v.style(ui.Style {}),
         )
         v.row("modpack-delete-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
-            v.button("modpack-delete-cancel", t(s, "String_Cancel"), .CancelDeleteModpack)
-            ui.kit.button(
-                mut v,
-                "modpack-delete-confirm-btn",
-                locked_label(s, label(s, "String_Delete", "Delete", "Borrar")),
-                ui.kit.ButtonStyle { kind: .Danger, size: .Md },
-                .Dark,
-                .ConfirmDeleteModpack,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-delete-cancel",
+                t(s, "String_Cancel"), .Neutral, .CancelDeleteModpack,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-delete-confirm-btn",
+                locked_label(s, label(s, "String_Delete", "Delete", "Borrar")), .Danger, .ConfirmDeleteModpack,
             )
         }
     }
@@ -2449,32 +2436,27 @@ priv fn draw_modpack_draft(mut v: ui.View<Msg>, s: State) {
                 ui.FieldSpec { w: .Fixed { pt: 320.0 } },
                 |move value| .ModpackIconChanged { value: move value },
             )
-            v.button(
-                "modpack-icon-pick",
-                locked_label(s, t(s, "String_BrowseBtn")),
-                .PickModpackIcon,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-icon-pick",
+                locked_label(s, t(s, "String_BrowseBtn")), .Neutral, .PickModpackIcon,
             )
-            v.button(
-                "modpack-icon-clear",
-                locked_label(s, t(s, "String_Clear")),
-                .ClearModpackIcon,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-icon-clear",
+                locked_label(s, t(s, "String_Clear")), .Neutral, .ClearModpackIcon,
             )
         }
         v.row("modpack-draft-tools", ui.Box { gap: 8.0 }) { mut v =>
-            v.button(
-                "modpack-select-all",
-                locked_label(s, t_or(s, "String_SelectAllMods", "Select all")),
-                .SelectAllModpackMods,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-select-all",
+                locked_label(s, t_or(s, "String_SelectAllMods", "Select all")), .Neutral, .SelectAllModpackMods,
             )
-            v.button(
-                "modpack-select-none",
-                locked_label(s, t_or(s, "String_ClearSelection", "Select none")),
-                .SelectNoneModpackMods,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-select-none",
+                locked_label(s, t_or(s, "String_ClearSelection", "Select none")), .Neutral, .SelectNoneModpackMods,
             )
-            v.button(
-                "modpack-draft-import",
-                locked_label(s, label(s, "String_ImportIntoModpack", "Import into draft", "Importar al borrador")),
-                .ImportIntoModpackDraft,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-draft-import",
+                locked_label(s, label(s, "String_ImportIntoModpack", "Import into draft", "Importar al borrador")), .Neutral, .ImportIntoModpackDraft,
             )
             v.space()
             v.text(
@@ -2511,14 +2493,13 @@ priv fn draw_modpack_draft(mut v: ui.View<Msg>, s: State) {
             }
         }
         v.row("modpack-draft-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
-            v.button("modpack-draft-cancel", t(s, "String_Cancel"), .CancelModpackDraft)
-            ui.kit.button(
-                mut v,
-                "modpack-draft-save",
-                locked_label(s, t_or(s, "String_SaveModpackBtn", "Save modpack")),
-                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
-                .Dark,
-                .SaveModpack,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-draft-cancel",
+                t(s, "String_Cancel"), .Neutral, .CancelModpackDraft,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "modpack-draft-save",
+                locked_label(s, t_or(s, "String_SaveModpackBtn", "Save modpack")), .Primary, .SaveModpack,
             )
         }
     }
@@ -2543,14 +2524,16 @@ priv fn draw_browser(mut v: ui.View<Msg>, s: State) {
         v.row("browser-providers", ui.Box { gap: 8.0 }) { mut v =>
             for provider in all_providers() {
                 let mark = if provider == s.browser_provider { "● " } else { "" }
-                v.button(
-                    "browser-provider-${provider.id()}",
-                    locked_label(s, "${mark}${provider_name(provider)}"),
-                    .SelectProvider { provider: provider },
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "browser-provider-${provider.id()}",
+                    locked_label(s, "${mark}${provider_name(provider)}"), .Neutral, .SelectProvider { provider: provider },
                 )
             }
             v.space()
-            v.button("browser-close", t(s, "String_Close"), .CloseBrowser)
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "browser-close",
+                t(s, "String_Close"), .Neutral, .CloseBrowser,
+            )
         }
         let support_line = if !support.known {
             label(
@@ -2590,15 +2573,13 @@ priv fn draw_browser(mut v: ui.View<Msg>, s: State) {
                 ui.FieldSpec { w: .Fixed { pt: 360.0 } },
                 |move value| .BrowserQueryChanged { value: move value },
             )
-            v.button(
-                "browser-search-btn",
-                locked_label(s, t(s, "String_SearchButton")),
-                .ExecuteBrowserSearch,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "browser-search-btn",
+                locked_label(s, t(s, "String_SearchButton")), .Neutral, .ExecuteBrowserSearch,
             )
-            v.button(
-                "browser-load-more-btn",
-                locked_label(s, t_or(s, "String_CurseForgeLoadMore", "Load more")),
-                .LoadMoreBrowser,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "browser-load-more-btn",
+                locked_label(s, t_or(s, "String_CurseForgeLoadMore", "Load more")), .Neutral, .LoadMoreBrowser,
             )
         }
         v.row("browser-filters", ui.Box { gap: 8.0 }) { mut v =>
@@ -2661,22 +2642,13 @@ priv fn draw_browser(mut v: ui.View<Msg>, s: State) {
                         .Dark,
                     )
                 }
-                v.button(
-                    "browser-item-install-${i}",
-                    locked_label(
-                        s,
-                        if item.installed {
-                            label(s, "String_Update", "Update", "Actualizar")
-                        } else {
-                            t(s, "String_DownloadInstallModBtn")
-                        },
-                    ),
-                    .InstallBrowserItem { id: item.id.clone() },
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "browser-item-install-${i}",
+                    locked_label( s, if item.installed { label(s, "String_Update", "Update", "Actualizar") } else { t(s, "String_DownloadInstallModBtn") }, ), .Neutral, .InstallBrowserItem { id: item.id.clone() },
                 )
-                v.button(
-                    "browser-item-page-${i}",
-                    locked_label(s, label(s, "String_ModPage", "Page", "Página")),
-                    .OpenBrowserItemPage { id: item.id.clone() },
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "browser-item-page-${i}",
+                    locked_label(s, label(s, "String_ModPage", "Page", "Página")), .Neutral, .OpenBrowserItemPage { id: item.id.clone() },
                 )
             }
         }
@@ -2693,10 +2665,9 @@ priv fn draw_browser(mut v: ui.View<Msg>, s: State) {
                 ui.FieldSpec { w: .Fixed { pt: 420.0 } },
                 |move value| .ManualInputChanged { value: move value },
             )
-            v.button(
-                "browser-manual-download",
-                locked_label(s, t(s, "String_Download")),
-                .DownloadManual,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "browser-manual-download",
+                locked_label(s, t(s, "String_Download")), .Neutral, .DownloadManual,
             )
         }
     }
@@ -2740,7 +2711,10 @@ priv fn draw_export(mut v: ui.View<Msg>, s: State) {
                 ui.FieldSpec { w: .Fixed { pt: 420.0 } },
                 |move value| .ExportDestinationChanged { value: move value },
             )
-            v.button("export-browse", t(s, "String_BrowseBtn"), .BrowseExportDestination)
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "export-browse",
+                t(s, "String_BrowseBtn"), .Neutral, .BrowseExportDestination,
+            )
         }
         if s.export_ini_vars.len() > 0 {
             v.text(
@@ -2764,14 +2738,13 @@ priv fn draw_export(mut v: ui.View<Msg>, s: State) {
             }
         }
         v.row("export-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
-            v.button("export-cancel", t(s, "String_Cancel"), .CancelExport)
-            ui.kit.button(
-                mut v,
-                "export-confirm",
-                t_or(s, "String_ExportInstanceBtn", "Export"),
-                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
-                .Dark,
-                .ConfirmExport,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "export-cancel",
+                t(s, "String_Cancel"), .Neutral, .CancelExport,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "export-confirm",
+                t_or(s, "String_ExportInstanceBtn", "Export"), .Primary, .ConfirmExport,
             )
         }
     }
@@ -2807,18 +2780,19 @@ priv fn draw_shortcuts(mut v: ui.View<Msg>, s: State) {
         for i in 0..s.shortcut_executables.len() {
             let exe = s.shortcut_executables[i].clone()
             let mark = if exe == s.shortcut_selected_exe { "● " } else { "○ " }
-            v.button(
-                "shortcut-exe-${i}",
-                "${mark}${exe}",
-                .SelectShortcutExe { path: exe.clone() },
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "shortcut-exe-${i}",
+                "${mark}${exe}", .Neutral, .SelectShortcutExe { path: exe.clone() },
             )
         }
         v.row("shortcut-exe-tools", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("shortcut-browse-exe", t_or(s, "String_BrowseExe", "Browse…"), .BrowseShortcutExe)
-            v.button(
-                "shortcut-restart-steam",
-                label(s, "String_RestartSteam", "Restart Steam", "Reiniciar Steam"),
-                .RestartSteam,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "shortcut-browse-exe",
+                t_or(s, "String_BrowseExe", "Browse…"), .Neutral, .BrowseShortcutExe,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "shortcut-restart-steam",
+                label(s, "String_RestartSteam", "Restart Steam", "Reiniciar Steam"), .Neutral, .RestartSteam,
             )
         }
         v.text(
@@ -2858,14 +2832,13 @@ priv fn draw_shortcuts(mut v: ui.View<Msg>, s: State) {
             )
         }
         v.row("shortcut-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
-            v.button("shortcut-cancel", t(s, "String_Cancel"), .CancelShortcuts)
-            ui.kit.button(
-                mut v,
-                "shortcut-create",
-                t_or(s, "String_CreateShortcutsModalTitle", "Create shortcuts"),
-                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
-                .Dark,
-                .CreateShortcuts,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "shortcut-cancel",
+                t(s, "String_Cancel"), .Neutral, .CancelShortcuts,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "shortcut-create",
+                t_or(s, "String_CreateShortcutsModalTitle", "Create shortcuts"), .Primary, .CreateShortcuts,
             )
         }
     }

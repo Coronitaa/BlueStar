@@ -349,11 +349,13 @@ esta lista aunque no se repitan ítem por ítem.
    superficie GUI desde vía AQ).
 9. **GUI**: hover/pressed + Play aqua, iconos stroke, tema
    (border/skin/effect/floating/bottom) y `animations_enabled`
-   consumidos desde vía AT (entrada 62). Queda: toggles/tiles
-   visuales de Settings, switch del kit en rojo `.Dark`, resto
-   de `v.button` secundarios sin temar, fondo animado por
-   efecto (solo wash gradiente), font de estilo sin aplicar,
-   drag-and-drop de
+   consumidos desde vía AT (entrada 62); font de estilo, fondo
+   por efecto (gradiente por familia + franja de patrón canvas),
+   switch tematizado y botones secundarios/`ui.kit.button`
+   tematizados desde vía BD (entrada 73). Queda: toggles/tiles
+   visuales de Settings, familia tipográfica real (el kit
+   0.0.29 solo expone slots de peso/mono: el trait mapea a
+   mono/peso/tamaño, no a una familia), drag-and-drop de
    archivos del SO sin API en `ui`, embedding WebView bloqueado
    sin HWND, raise de ventana sin API. Login Steam GUI cerrado
    en vía AY (entrada 69); queda su escaneo real en hardware.
@@ -2613,3 +2615,37 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     localizado; CI diseñada sin activar en `docs/ci/` y corte
     de release pendiente de decisiones de Valen según
     `docs/CUTOVER_CHECKLIST.md`.
+
+73. Vía BD font/effect (2027-01-02, sobre `2e9f2c8`, rama
+    `feat/blood-track-font-effect`): `GuiTheme.font` deja de
+    perderse en `resolve_theme` (también en el `Theme` de
+    BigPicture) y `library.theme_font` lo consume en botones
+    tematizados/nav/switch —mono para terminal/matrix/blueprint,
+    tamaño ajustado para condensed, peso para classical/slab;
+    el kit 0.0.29 no registra familias en la superficie que
+    usa la GUI, así que no se promete una tipografía que no
+    existe—. Fondo por efecto: `effect_gradient` por familia
+    (aurora/neon/matrix/inferno/sakura/…) reemplaza el wash
+    genérico de la raíz y `effect_strip` dibuja el patrón del
+    efecto (grid/scanlines/dots/bands) en canvas sobre el shell
+    con `ui.canvas.Drift` (Slide/Breathe/Spin por familia, sin
+    re-correr draw; frame estático con animaciones off, como
+    WPF). Las 24 escenas ilustradas WPF no son portables 1:1
+    con strokes+Drift (sin drift de traslación, cap 256). Switch de Settings:
+    `themed_switch` propio con el primary del estilo en vez del
+    `ui.kit.switch_compact` `.Dark` rojo. Botones secundarios:
+    los 107 `v.button`/`ui.kit.button` restantes de
+    Detail/DetailSurfaces/Dialogs/Downloads/Explore/Settings/
+    Surfaces pasan a `themed_button` (Neutral, Danger en
+    delete/uninstall/remove, Primary en acciones de avance);
+    quedan badges/callouts/dialog del kit en `.Dark`.
+    Evidencia (toolchain 0.0.29): `blood check` ok, suite
+    completa 761/761 (una corrida muerta por OOM con vías
+    hermanas en paralelo, re-corrida verde), `blood lint` exit
+    0 con 607 advices y 0 warnings, IR linux-arm64 y
+    windows-x64 de 278 shards cada uno (el primer IR Windows
+    también murió por OOM y se re-corrió). Brechas: familia
+    tipográfica real sin API en el kit, patrón de efecto en
+    franja (no fondo completo animado por frame), badges/
+    callouts/dialog del kit siguen `.Dark`, verificación
+    visual real pendiente de hardware/CI como el resto.

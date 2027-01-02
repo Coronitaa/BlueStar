@@ -592,6 +592,10 @@ pub struct GuiTheme {
     pub floating: bool
     pub compact: bool
     pub effect: str
+    /// Style font trait (`StyleChoice.font`: rounded/humanist/
+    /// geometric/classical/condensed/mono/slab), "" when the style
+    /// has none. Consumed by `theme_font` (vía BD).
+    pub font: str
     pub border_w: f32
     pub skin_fill: str
     pub skin_border: str
@@ -628,6 +632,7 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
     let secondary = "#14B8A6"
     let radius: f32 = 1.0
     let effect = "none"
+    let font = ""
     let border_w: f32 = 1.0
     let skin_fill = "Solid"
     let skin_border = "Thin"
@@ -639,6 +644,7 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
         secondary = choice.secondary.clone()
         radius = choice.radius_tenths.to_f32() / 10.0
         effect = choice.effect.clone()
+        font = choice.font.clone() ?? ""
         border_w = choice.border_tenths.to_f32() / 10.0
         skin_fill = choice.skin.fill.clone()
         skin_border = choice.skin.border.clone()
@@ -681,6 +687,7 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
         floating: layout_id == "floating",
         compact: layout_id == "compact",
         effect: effect,
+        font: font,
         border_w: border_w,
         skin_fill: skin_fill,
         skin_border: skin_border,
@@ -820,6 +827,208 @@ pub fn motion_pref(theme: GuiTheme) -> ui.MotionPref {
     .Instant
 }
 
+/// Font for one text role under the style font trait (vía BD).
+/// `ui` 0.0.29 faces are weight slots plus mono/light — there is
+/// no family registration in the pinned kit surface the GUI uses
+/// — so the trait maps honestly onto what exists: mono styles
+/// (terminal/matrix/blueprint) render in FACE_MONO, condensed/
+/// tactical/brutalist keep the weight at a tighter size, classical/
+/// slab step the weight up, rounded/humanist/geometric keep the
+/// requested face. The trait is no longer dropped on the floor;
+/// a real family needs a kit API that does not exist yet.
+pub fn theme_font(theme: GuiTheme, size: f32, face: u8) -> ui.Font {
+    match theme.font {
+        "mono" => ui.Font.sized(size, ui.FACE_MONO)
+        "condensed" => ui.Font.sized(size * 0.96, face)
+        "classical" | "slab" => ui.Font.sized(
+            size,
+            if face == ui.FACE_REGULAR { ui.FACE_MEDIUM } else { face },
+        )
+        _ => ui.Font.sized(size, face)
+    }
+}
+
+/// Per-effect background gradient (vía BD): each animated effect
+/// family washes the root toward its own accent pair instead of
+/// the one generic primary wash vía AT left. Static when
+/// animations are off (the caller gates on `effect_active` for
+/// the animated presentation; the gradient itself is the still
+/// frame). Unknown/none effects keep the skin gradient.
+pub fn effect_gradient(theme: GuiTheme) -> Option<ui.Gradient> {
+    if theme.effect == "none" || theme.effect.len() == 0 {
+        return skin_gradient(theme)
+    }
+    let bg = parse_hex_color(theme.background)
+    let primary = parse_hex_color(theme.primary)
+    let secondary = parse_hex_color(theme.secondary)
+    let (toward, amount, vertical): (ui.Color, f32, bool) = match theme.effect {
+        "aurora" | "holographic" | "vaporwave" => (secondary, 0.38, true)
+        "neon" | "cyberpunk" | "retrowave" => (primary, 0.42, false)
+        "matrix" | "terminal" | "blueprint" => (secondary, 0.26, true)
+        "inferno" | "crimson" | "storm" => (primary, 0.34, true)
+        "sakura" | "lavalamp" | "frost" => (secondary, 0.30, false)
+        _ => (primary, 0.24, true)
+    }
+    .Some(ui.Gradient {
+        from: bg,
+        to: ui.Color.mix_srgb(bg, toward, amount),
+        vertical: vertical,
+        rim_alpha: 0.0,
+    })
+}
+
+/// Decorative pattern kind for the effect canvas: grid/scanlines/
+/// hex/grain families come from the skin texture trait names the
+/// catalog already carries; aurora-like effects draw bands.
+pub fn effect_pattern(theme: GuiTheme) -> str {
+    match theme.effect {
+        "matrix" | "terminal" | "blueprint" | "cyberpunk" => "grid"
+        "retrowave" | "vaporwave" => "scanlines"
+        "holographic" | "space" => "dots"
+        "aurora" | "sakura" | "lavalamp" | "frost" => "bands"
+        "none" | "" => "none"
+        _ => "bands"
+    }
+}
+
+/// Decorative effect strip (vía BD): the pattern family of the
+/// active effect drawn as canvas strokes across the top of the
+/// shell — grid ticks, scanlines, dots or aurora bands in the
+/// style's own colours, mixed toward the background so it reads
+/// as a wash, not a border. Strokes carry `ui.canvas.Drift`
+/// (Slide/Breathe/Spin per family) so the motor re-evaluates
+/// them on Paint frames without re-running draw; with
+/// animations off the same strokes draw Still, like the WPF
+/// backdrop's static frame. No-op without an effect. The full
+/// 24-scene WPF backdrop is not portable 1:1 with strokes+Drift
+/// (no translation drift, 256-stroke cap); this is the motif
+/// layer over the per-effect root gradient.
+pub fn effect_strip<Msg>(mut v: ui.View<Msg>, theme: GuiTheme) {
+    let pattern = effect_pattern(theme)
+    if pattern == "none" {
+        return
+    }
+    let bg = parse_hex_color(theme.background)
+    let ink_a = ui.Color.mix_srgb(bg, parse_hex_color(theme.primary), 0.55)
+    let ink_b = ui.Color.mix_srgb(bg, parse_hex_color(theme.secondary), 0.55)
+    let animated = theme.animations
+    v.canvas(
+        "effect-strip-${theme.effect}",
+        ui.Size { w: 1600.0, h: 8.0 },
+        |mut c: ui.canvas.Ctx, _t: ui.Time| {
+            let drift_a = if animated {
+                match pattern {
+                    "grid" | "scanlines" => ui.canvas.Drift.Slide {
+                        period_ns: 6_000_000_000u64,
+                    }
+                    "dots" => ui.canvas.Drift.Spin { rad_per_s: 0.6 }
+                    _ => ui.canvas.Drift.Breathe {
+                        period_ns: 8_000_000_000u64,
+                        low: 0.35,
+                    }
+                }
+            } else {
+                ui.canvas.Drift.Still
+            }
+            let drift_b = if animated {
+                ui.canvas.Drift.Breathe {
+                    period_ns: 11_000_000_000u64,
+                    low: 0.45,
+                }
+            } else {
+                ui.canvas.Drift.Still
+            }
+            let a = ui.canvas.StrokeStyle {
+                width: 2.0,
+                ink: ink_a,
+                drift: drift_a,
+            }
+            let b = ui.canvas.StrokeStyle {
+                width: 2.0,
+                ink: ink_b,
+                drift: drift_b,
+            }
+            match pattern {
+                "grid" => {
+                    let x: f32 = 0.0
+                    while x < 1600.0 {
+                        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 8.0), a)
+                        x += 24.0
+                    }
+                    c.line(ui.canvas.Pt.new(0.0, 4.0), ui.canvas.Pt.new(1600.0, 4.0), b)
+                }
+                "scanlines" => {
+                    c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(1600.0, 2.0), a)
+                    c.line(ui.canvas.Pt.new(0.0, 6.0), ui.canvas.Pt.new(1600.0, 6.0), b)
+                }
+                "dots" => {
+                    let x: f32 = 8.0
+                    while x < 1600.0 {
+                        c.arc(ui.canvas.Pt.new(x, 4.0), 2.0, 0.0, 6.2832, a)
+                        x += 32.0
+                    }
+                }
+                _ => {
+                    c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(1600.0, 5.0), a)
+                    c.line(ui.canvas.Pt.new(0.0, 5.0), ui.canvas.Pt.new(1600.0, 2.0), b)
+                    c.line(ui.canvas.Pt.new(0.0, 7.0), ui.canvas.Pt.new(1600.0, 7.0), a)
+                }
+            }
+        },
+    )
+}
+
+/// Themed switch (vía BD) replacing `ui.kit.switch_compact`,
+/// whose `.Dark` palette painted the track red regardless of the
+/// BLU style: track takes the style primary when on, the surface
+/// wash when off, thumb white, hover/pressed from the same
+/// button-state derivation, radius from the style scale and the
+/// style font on the label. Same message contract as the kit
+/// switch (one tap target, checked from the model).
+pub fn themed_switch<Msg>(
+    mut v: ui.View<Msg>,
+    theme: GuiTheme,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let surface = parse_hex_color(theme.surface)
+    let track = if checked {
+        parse_hex_color(theme.primary)
+    } else {
+        ui.Color.mix_srgb(surface, white, 0.16)
+    }
+    let (fill, hover, pressed, _ink) = button_colors(
+        theme,
+        if checked { .Primary } else { .Neutral },
+    )
+    let _ = fill
+    let glyph = if checked { "●─" } else { "─○" }
+    let text = if label.len() == 0 {
+        glyph
+    } else {
+        "${label}  ${glyph}"
+    }
+    let style = v.style(ui.Style {
+        radius: 10.0 * theme.radius,
+        bg: .Some(track),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(pressed),
+        color: .Some(white),
+        hover_color: .Some(white),
+        pressed_color: .Some(white),
+        border_w: card_border_w(theme),
+        border: .Some(ui.Color.mix_srgb(track, white, 0.30)),
+        pad: ui.Insets.xy(10.0, 4.0),
+        font: theme_font(theme, 13.0, ui.FACE_SEMIBOLD),
+        animate: theme.animations,
+        transition: if theme.animations { .Inherit } else { .Snap },
+    })
+    v.button_styled(key, text, style, move msg)
+}
+
 /// Masked secret field (vía AW): `ui` 0.0.29 has no password
 /// field, so the scene only ever sees one bullet per scalar of
 /// the real value (`masked_display`) and edits come back as
@@ -953,7 +1162,7 @@ pub fn themed_button<Msg>(
         border: .Some(ui.Color.mix_srgb(fill, ink, 0.25)),
         hover_border: .Some(ui.Color.mix_srgb(fill, ink, 0.45)),
         pad: ui.Insets.xy(14.0, 8.0),
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        font: theme_font(theme, 13.0, ui.FACE_SEMIBOLD),
         animate: theme.animations,
         transition: if theme.animations { .Inherit } else { .Snap },
     })
@@ -991,7 +1200,7 @@ pub fn nav_button<Msg>(
         border_w: if active { 2.0 } else { 0.0 },
         border: .Some(accent),
         pad: if label.len() == 0 { ui.Insets.xy(5.0, 8.0) } else { ui.Insets.xy(12.0, 8.0) },
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        font: theme_font(theme, 13.0, ui.FACE_SEMIBOLD),
         animate: theme.animations,
         transition: if theme.animations { .Inherit } else { .Snap },
     })
@@ -1952,6 +2161,18 @@ test "theme resolves the BLU gate, overrides and layout numbers" {
     assert skin_shadow(neon).0 > 0.0
     assert skin_glass(neon) == .Surface
     assert effect_active(neon)
+    // Vía BD: font/effect traits ride the theme and map onto the
+    // kit faces/patterns that exist (neon = geometric + bands,
+    // matrix = mono + grid, classic = no trait).
+    assert free.font == "" && effect_pattern(free) == "none"
+    assert neon.font == "geometric" && effect_pattern(neon) == "bands"
+    assert effect_gradient(neon) is .Some(_)
+    assert theme_font(neon, 13.0, ui.FACE_SEMIBOLD).face == ui.FACE_SEMIBOLD
+    let matrix_settings = bluestar.storage.default_settings()
+    matrix_settings.style_id = .Some("matrix")
+    let matrix = resolve_theme(matrix_settings, true)
+    assert matrix.font == "mono" && effect_pattern(matrix) == "grid"
+    assert theme_font(matrix, 13.0, ui.FACE_SEMIBOLD).face == ui.FACE_MONO
     let accent = parse_hex_color("#1B90FF")
     assert accent.a == 1.0
     let fallback = parse_hex_color("not-a-colour")
