@@ -596,6 +596,10 @@ pub struct GuiTheme {
     pub skin_fill: str
     pub skin_border: str
     pub skin_shadow: str
+    /// `settings.animations_enabled`, free for everyone (never
+    /// BLU-gated): drives `Style.animate`/`fade_enter` in draw and
+    /// the startup `Scene.prefer` motion preference.
+    pub animations: bool
 }
 
 priv fn layout_columns(layout_id: str, configured: i64) -> u64 {
@@ -681,6 +685,7 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
         skin_fill: skin_fill,
         skin_border: skin_border,
         skin_shadow: skin_shadow,
+        animations: settings.animations_enabled,
     }
 }
 
@@ -723,6 +728,281 @@ pub fn parse_hex_color(hex: str) -> ui.Color {
         }
     }
     ui.Color.srgb(27u8, 144u8, 255u8, 1.0)
+}
+
+
+/// Card border width in points. `border_w` is a scale factor like
+/// `radius` (classic 0.5), so the classic card keeps its 1pt
+/// border and thicker styles (brutalist/blueprint 1.0) draw 2pt;
+/// the skin border trait then nudges it (Thick/Double/Neon/Glow
+/// read heavier, Dashed/Thin stay at the base width — `ui.Style`
+/// has no dashed/double stroke, so width+colour approximate it).
+pub fn card_border_w(theme: GuiTheme) -> f32 {
+    let base = 2.0 * theme.border_w
+    let scaled = match theme.skin_border {
+        "Thick" => base * 1.5
+        "Double" => base * 1.25
+        "Neon" | "Glow" => base * 1.25
+        _ => base
+    }
+    if scaled < 0.5 {
+        return 0.5
+    }
+    if scaled > 3.0 {
+        return 3.0
+    }
+    scaled
+}
+
+/// Border colour for cards under this skin: Neon/Glow borders take
+/// the primary accent (the WPF glow), everything else keeps the
+/// caller's neutral border token.
+pub fn card_border_color(theme: GuiTheme, neutral: ui.Color) -> ui.Color {
+    match theme.skin_border {
+        "Neon" | "Glow" => parse_hex_color(theme.primary)
+        _ => neutral
+    }
+}
+
+/// Shadow triple (blur, dy, alpha) for the skin shadow trait:
+/// Glow is a soft coloured halo, Hard the brutalist offset block,
+/// None (classic) no shadow at all.
+pub fn skin_shadow(theme: GuiTheme) -> (f32, f32, f32) {
+    match theme.skin_shadow {
+        "Glow" => (18.0, 0.0, 0.35)
+        "Hard" => (0.0, 4.0, 0.55)
+        _ => (0.0, 0.0, 0.0)
+    }
+}
+
+/// Glass fill trait -> `ui` glass surface; Solid/Gradient stay flat
+/// (gradient is expressed through `skin_gradient` instead).
+pub fn skin_glass(theme: GuiTheme) -> ui.Glass {
+    if theme.skin_fill == "Glass" {
+        return .Surface
+    }
+    .Flat
+}
+
+/// Gradient fill trait -> a vertical surface->primary wash for
+/// cards/heroes; `None` for Solid/Glass fills.
+pub fn skin_gradient(theme: GuiTheme) -> Option<ui.Gradient> {
+    if theme.skin_fill != "Gradient" {
+        return .None
+    }
+    .Some(ui.Gradient {
+        from: parse_hex_color(theme.surface),
+        to: ui.Color.mix_srgb(
+            parse_hex_color(theme.surface),
+            parse_hex_color(theme.primary),
+            0.35,
+        ),
+        vertical: true,
+        rim_alpha: 0.0,
+    })
+}
+
+/// Whether this style carries an animated background effect and
+/// the user left animations on. The full per-effect canvas is a
+/// later track; draw uses this for the gradient wash + fades.
+pub fn effect_active(theme: GuiTheme) -> bool {
+    theme.animations && theme.effect != "none" && theme.effect.len() > 0
+}
+
+/// Motion preference for the startup `Scene.prefer`: animations
+/// off is a hard `.Instant` (no fades, no springs); on is `.Full`.
+/// Draw also gates `animate`/`fade_enter` per style so toggling
+/// the setting live takes effect without recreating the scene.
+pub fn motion_pref(theme: GuiTheme) -> ui.MotionPref {
+    if theme.animations {
+        return .Full
+    }
+    .Instant
+}
+
+/// Button tone for `themed_button`: Play is the aqua secondary
+/// (WPF Play button), Primary the style accent, Neutral the
+/// elevated surface, Danger the stop/delete red.
+@derive(Copy, Eq, Show)
+pub enum ButtonTone { Play, Primary, Neutral, Danger }
+
+/// Fill/hover/pressed/ink for one tone under this theme. Hover
+/// lightens toward white, pressed darkens toward the background,
+/// exactly the WPF `IsMouseOver`/`IsPressed` brushes approximated
+/// with sRGB mixes.
+pub fn button_colors(
+    theme: GuiTheme,
+    tone: ButtonTone,
+) -> (ui.Color, ui.Color, ui.Color, ui.Color) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let ink_dark = ui.Color.srgb(10u8, 18u8, 16u8, 1.0)
+    let fill = match tone {
+        .Play => parse_hex_color(theme.secondary)
+        .Primary => parse_hex_color(theme.primary)
+        .Neutral => ui.Color.mix_srgb(
+            parse_hex_color(theme.surface),
+            white,
+            0.10,
+        )
+        .Danger => ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+    }
+    let ink = match tone {
+        .Play => ink_dark
+        _ => white
+    }
+    let (hover, pressed) = ui.kit.kit_button_fill_states(fill, ink)
+    (
+        fill,
+        hover ?? ui.Color.mix_srgb(fill, white, 0.18),
+        pressed ?? ui.Color.mix_srgb(fill, parse_hex_color(theme.background), 0.25),
+        ink,
+    )
+}
+
+/// Themed button with real hover/pressed states (vía AT): the
+/// `ui` 0.0.29 `button_styled` leaf under the resolved BLU theme,
+/// replacing the unstyled `v.button` (kit `.Dark` palette) at the
+/// primary action sites. Radius follows the style scale, motion
+/// follows `animations_enabled`.
+pub fn themed_button<Msg>(
+    mut v: ui.View<Msg>,
+    theme: GuiTheme,
+    key: str,
+    label: str,
+    tone: ButtonTone,
+    move msg: Msg,
+) {
+    let (fill, hover, pressed, ink) = button_colors(theme, tone)
+    let style = v.style(ui.Style {
+        radius: 8.0 * theme.radius,
+        bg: .Some(fill),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(pressed),
+        color: .Some(ink),
+        hover_color: .Some(ink),
+        pressed_color: .Some(ink),
+        border_w: card_border_w(theme),
+        border: .Some(ui.Color.mix_srgb(fill, ink, 0.25)),
+        hover_border: .Some(ui.Color.mix_srgb(fill, ink, 0.45)),
+        pad: ui.Insets.xy(14.0, 8.0),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        animate: theme.animations,
+        transition: if theme.animations { .Inherit } else { .Snap },
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+/// Nav button: transparent at rest, surface wash on hover, accent
+/// tint + ink when its screen is active (the WPF SidebarNavButton
+/// 3pt bar approximated by the accent border + tinted fill, now
+/// with real hover/pressed instead of a marker glyph alone).
+pub fn nav_button<Msg>(
+    mut v: ui.View<Msg>,
+    theme: GuiTheme,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let surface = parse_hex_color(theme.surface)
+    let accent = parse_hex_color(theme.primary)
+    let rest = if active {
+        ui.Color.mix_srgb(surface, accent, 0.28)
+    } else {
+        ui.Color.clear()
+    }
+    let style = v.style(ui.Style {
+        radius: 8.0 * theme.radius,
+        bg: .Some(rest),
+        hover_bg: .Some(ui.Color.mix_srgb(surface, white, 0.12)),
+        pressed_bg: .Some(ui.Color.mix_srgb(surface, accent, 0.40)),
+        color: .Some(if active { white } else { ui.Color.srgb(161u8, 161u8, 170u8, 1.0) }),
+        hover_color: .Some(white),
+        pressed_color: .Some(white),
+        border_w: if active { 2.0 } else { 0.0 },
+        border: .Some(accent),
+        pad: if label.len() == 0 { ui.Insets.xy(5.0, 8.0) } else { ui.Insets.xy(12.0, 8.0) },
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        animate: theme.animations,
+        transition: if theme.animations { .Inherit } else { .Snap },
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+/// Stroke icon drawn with `canvas_static` (vía AT): the nav glyphs
+/// (home/explore/library/downloads/bigpicture/settings) as tintable
+/// vector strokes instead of Unicode symbols that fall back to
+/// whatever the platform font has. Unknown names draw a dot.
+pub fn stroke_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    name: str,
+    size: f32,
+    ink: ui.Color,
+) {
+    let icon = name.clone()
+    v.canvas_static(
+        key,
+        ui.Size { w: size, h: size },
+        |mut c: ui.canvas.Ctx| {
+            let st = ui.canvas.StrokeStyle { width: 1.8, ink: ink }
+            let u = size / 24.0
+            match icon {
+                "home" => {
+                    c.line(ui.canvas.Pt.new(4.0 * u, 11.0 * u), ui.canvas.Pt.new(12.0 * u, 4.0 * u), st)
+                    c.line(ui.canvas.Pt.new(12.0 * u, 4.0 * u), ui.canvas.Pt.new(20.0 * u, 11.0 * u), st)
+                    c.line(ui.canvas.Pt.new(6.0 * u, 10.0 * u), ui.canvas.Pt.new(6.0 * u, 20.0 * u), st)
+                    c.line(ui.canvas.Pt.new(6.0 * u, 20.0 * u), ui.canvas.Pt.new(18.0 * u, 20.0 * u), st)
+                    c.line(ui.canvas.Pt.new(18.0 * u, 20.0 * u), ui.canvas.Pt.new(18.0 * u, 10.0 * u), st)
+                }
+                "explore" => {
+                    c.arc(ui.canvas.Pt.new(12.0 * u, 12.0 * u), 8.0 * u, 0.0, 6.2832, st)
+                    c.line(ui.canvas.Pt.new(15.5 * u, 8.5 * u), ui.canvas.Pt.new(13.0 * u, 13.0 * u), st)
+                    c.line(ui.canvas.Pt.new(13.0 * u, 13.0 * u), ui.canvas.Pt.new(8.5 * u, 15.5 * u), st)
+                    c.line(ui.canvas.Pt.new(8.5 * u, 15.5 * u), ui.canvas.Pt.new(11.0 * u, 11.0 * u), st)
+                    c.line(ui.canvas.Pt.new(11.0 * u, 11.0 * u), ui.canvas.Pt.new(15.5 * u, 8.5 * u), st)
+                }
+                "library" => {
+                    c.line(ui.canvas.Pt.new(5.0 * u, 4.0 * u), ui.canvas.Pt.new(5.0 * u, 20.0 * u), st)
+                    c.line(ui.canvas.Pt.new(5.0 * u, 20.0 * u), ui.canvas.Pt.new(19.0 * u, 20.0 * u), st)
+                    c.line(ui.canvas.Pt.new(19.0 * u, 20.0 * u), ui.canvas.Pt.new(19.0 * u, 4.0 * u), st)
+                    c.line(ui.canvas.Pt.new(19.0 * u, 4.0 * u), ui.canvas.Pt.new(5.0 * u, 4.0 * u), st)
+                    c.line(ui.canvas.Pt.new(9.0 * u, 4.0 * u), ui.canvas.Pt.new(9.0 * u, 20.0 * u), st)
+                    c.line(ui.canvas.Pt.new(13.0 * u, 8.0 * u), ui.canvas.Pt.new(17.0 * u, 20.0 * u), st)
+                }
+                "downloads" => {
+                    c.line(ui.canvas.Pt.new(12.0 * u, 4.0 * u), ui.canvas.Pt.new(12.0 * u, 15.0 * u), st)
+                    c.line(ui.canvas.Pt.new(6.0 * u, 10.0 * u), ui.canvas.Pt.new(12.0 * u, 16.0 * u), st)
+                    c.line(ui.canvas.Pt.new(18.0 * u, 10.0 * u), ui.canvas.Pt.new(12.0 * u, 16.0 * u), st)
+                    c.line(ui.canvas.Pt.new(5.0 * u, 20.0 * u), ui.canvas.Pt.new(19.0 * u, 20.0 * u), st)
+                }
+                "bigpicture" => {
+                    c.line(ui.canvas.Pt.new(4.0 * u, 6.0 * u), ui.canvas.Pt.new(20.0 * u, 6.0 * u), st)
+                    c.line(ui.canvas.Pt.new(20.0 * u, 6.0 * u), ui.canvas.Pt.new(20.0 * u, 18.0 * u), st)
+                    c.line(ui.canvas.Pt.new(20.0 * u, 18.0 * u), ui.canvas.Pt.new(4.0 * u, 18.0 * u), st)
+                    c.line(ui.canvas.Pt.new(4.0 * u, 18.0 * u), ui.canvas.Pt.new(4.0 * u, 6.0 * u), st)
+                    c.line(ui.canvas.Pt.new(10.0 * u, 9.5 * u), ui.canvas.Pt.new(15.0 * u, 12.0 * u), st)
+                    c.line(ui.canvas.Pt.new(15.0 * u, 12.0 * u), ui.canvas.Pt.new(10.0 * u, 14.5 * u), st)
+                    c.line(ui.canvas.Pt.new(10.0 * u, 14.5 * u), ui.canvas.Pt.new(10.0 * u, 9.5 * u), st)
+                }
+                "settings" => {
+                    c.arc(ui.canvas.Pt.new(12.0 * u, 12.0 * u), 3.2 * u, 0.0, 6.2832, st)
+                    c.line(ui.canvas.Pt.new(12.0 * u, 3.0 * u), ui.canvas.Pt.new(12.0 * u, 6.0 * u), st)
+                    c.line(ui.canvas.Pt.new(12.0 * u, 18.0 * u), ui.canvas.Pt.new(12.0 * u, 21.0 * u), st)
+                    c.line(ui.canvas.Pt.new(3.0 * u, 12.0 * u), ui.canvas.Pt.new(6.0 * u, 12.0 * u), st)
+                    c.line(ui.canvas.Pt.new(18.0 * u, 12.0 * u), ui.canvas.Pt.new(21.0 * u, 12.0 * u), st)
+                    c.line(ui.canvas.Pt.new(5.6 * u, 5.6 * u), ui.canvas.Pt.new(7.8 * u, 7.8 * u), st)
+                    c.line(ui.canvas.Pt.new(16.2 * u, 16.2 * u), ui.canvas.Pt.new(18.4 * u, 18.4 * u), st)
+                    c.line(ui.canvas.Pt.new(18.4 * u, 5.6 * u), ui.canvas.Pt.new(16.2 * u, 7.8 * u), st)
+                    c.line(ui.canvas.Pt.new(7.8 * u, 16.2 * u), ui.canvas.Pt.new(5.6 * u, 18.4 * u), st)
+                }
+                _ => {
+                    c.arc(ui.canvas.Pt.new(12.0 * u, 12.0 * u), 2.0 * u, 0.0, 6.2832, st)
+                }
+            }
+        },
+    )
 }
 
 /// Host facts the launch plan and executor need, gathered by the
@@ -1442,6 +1722,30 @@ test "theme resolves the BLU gate, overrides and layout numbers" {
     assert 12.0 * free.radius == 12.0
     assert !free.bottom_bar && !free.floating
     assert free.effect == "none"
+    // Vía AT: animations ride the theme (fixture disables them),
+    // classic border factor 0.5 draws the historic 1pt card border,
+    // Play aqua hover/pressed differ from the fill.
+    assert !free.animations
+    assert motion_pref(free) == .Instant
+    assert card_border_w(free) == 1.0
+    assert skin_shadow(free).0 == 0.0
+    assert skin_glass(free) == .Flat
+    assert skin_gradient(free) is .None
+    assert !effect_active(free)
+    let (fill, hover, pressed, _ink) = button_colors(free, .Play)
+    assert fill != hover && fill != pressed && hover != pressed
+    let neon_settings = bluestar.storage.default_settings()
+    neon_settings.style_id = .Some("neon")
+    neon_settings.layout_id = .Some("bottom")
+    let neon = resolve_theme(neon_settings, true)
+    assert neon.animations
+    assert motion_pref(neon) == .Full
+    assert neon.bottom_bar
+    assert neon.skin_border == "Neon" && neon.skin_shadow == "Glow"
+    assert card_border_w(neon) > 1.0
+    assert skin_shadow(neon).0 > 0.0
+    assert skin_glass(neon) == .Surface
+    assert effect_active(neon)
     let accent = parse_hex_color("#1B90FF")
     assert accent.a == 1.0
     let fallback = parse_hex_color("not-a-colour")

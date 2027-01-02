@@ -2765,7 +2765,7 @@ priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
                 overlay: true,
                 blocks_input: false,
                 radius: 12.0 * s.theme.radius,
-                border_w: 1.0,
+                border_w: bluestar.gui.library.card_border_w(s.theme),
                 border: .Some(accent),
                 pad: ui.Insets.all(10.0),
             })

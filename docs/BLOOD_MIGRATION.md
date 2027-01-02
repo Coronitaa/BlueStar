@@ -280,10 +280,13 @@ toolchain Blood 0.0.29).
    AK (quedan: versión de loader preexistente desconocida por
    diseño, pump toma la clave al reiniciar; progreso con
    superficie GUI desde vía AQ).
-9. **GUI**: sin hover/pressed ni Play aqua (kit `ui`), iconos
-   vectoriales, toggles/tiles visuales de Settings,
-   `animations_enabled` y campos de tema sin consumir en el draw,
-   drag-and-drop sin API, embedding WebView bloqueado sin HWND.
+9. **GUI**: hover/pressed + Play aqua, iconos stroke, tema
+   (border/skin/effect/floating/bottom) y `animations_enabled`
+   consumidos desde vía AT (entrada 61). Queda: toggles/tiles
+   visuales de Settings, fondo animado por efecto (solo wash
+   gradiente), font de estilo sin aplicar, drag-and-drop de
+   archivos del SO sin API en `ui`, embedding WebView bloqueado
+   sin HWND, raise de ventana sin API.
 10. **Decisiones de Valen**: activar CI, firma/MSIX/Store, BLU en
     Linux, clave bundleada embebida, corte de catálogo/community
     a los workflows Blood. (Blood v0.0.29 adoptado en vía AJ.)
@@ -1986,3 +1989,48 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     artwork CDN sin verificar en vivo, motor y GUI del kit),
     pendientes de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+61. Vía AT GUI kit (2027-01-01, sobre `52f8d4d`): la frase
+    «sin hover/pressed ni Play aqua (kit `ui`)» quedó vieja con
+    Blood 0.0.29 (`ui.Style` trae hover/pressed bg/border/color,
+    `button_styled`, `kit_button_fill_states`, `canvas_static`,
+    `animate`/`fade_enter`, `Scene.prefer`). Entró: helper
+    `themed_button`/`nav_button` en `gui/library.blood` con tonos
+    Play (aqua `secondary`, tinta oscura) / Primary / Neutral /
+    Danger y estados derivados por `kit_button_fill_states`,
+    aplicado en Home/Library (cards, hero, toolbar, nav, titlebar,
+    statusbar), Detail (primario por estado: Play aqua solo en
+    Ready, Install accent, Stop danger; rail con `nav_button`),
+    Explore (add aqua), Downloads (bulk) y BigPicture (hero por
+    estado); iconos stroke `canvas_static` en la nav (home/
+    explore/library/downloads/bigpicture/settings) en vez de
+    glifos Unicode; tema consumido: `card_border_w` (factor x2,
+    classic 1pt) en 26 literales + ramas de foco de 7 pantallas,
+    `skin_border` (ancho/color), `skin_fill` Glass→glass /
+    Gradient→gradiente, `skin_shadow` Glow/Hard, `effect` activo
+    como wash gradiente en la raíz, `floating` con inset/gap/
+    sombra en el shell; bug `bottom_bar` corregido (dock
+    horizontal abajo, antes caía en el shell lateral) con test;
+    `animations_enabled` entra a `GuiTheme`, el toggle de
+    Settings refresca y emite `ThemeChanged` en vivo (antes solo
+    persistía), draw gatea `animate`/`fade_enter`/`transition`
+    por estilo y el entry pone `Scene.prefer` al arrancar;
+    BigPicture suma border/skin/animations a su Theme (sync desde
+    Home); filas de Settings con hover + switch visual en
+    toggles. Tests nuevos: 2 (bottom dock, toggle animations en
+    vivo) + aserciones de tema en el test existente. Evidencia
+    toolchain 0.0.29: `blood check` ok, suite completa 748/749
+    (único fallo: path a11y del test de idioma por el wrapper de
+    icono en nav, corregido y re-verificado focalizado 2/2 con
+    el test bottom; la integración re-corre la suite entera),
+    `blood lint` exit 0 con 596 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 278 shards cada uno, build GUI
+    Linux + 6 capturas headless fixture en
+    `track-gui-kit/renders-despues/` (home/detail/settings/
+    explore/downloads/bigpicture; Play aqua, iconos nav y
+    switches visibles en home/settings). Brechas: fondo animado
+    por efecto real (solo wash), font de estilo sin aplicar,
+    drag-and-drop de archivos del SO y raise de ventana sin API
+    en `ui`, embedding WebView sin HWND, switch del kit en rojo
+    `.Dark`, resto de `v.button` secundarios sin temar,
+    verificación Windows/arm64/paridad pixel pendiente de CI y
+    prueba física.

@@ -1282,10 +1282,16 @@ priv fn card_view(
     let card_style = v.style(ui.Style {
         radius: 12.0 * s.theme.radius,
         bg: .Some(p.surface),
-        border_w: if focused { 2.0 } else { 1.0 },
+        border_w: if focused { bluestar.gui.library.card_border_w(s.theme) + 1.0 } else { bluestar.gui.library.card_border_w(s.theme) },
         border: .Some(if focused { p.accent } else { p.border }),
         pad: ui.Insets.all(if s.theme.compact { 8.0 } else { 12.0 }),
         clip_children: true,
+        hover_bg: .Some(ui.Color.mix_srgb(p.surface, p.accent, 0.10)),
+        inherit_hover: true,
+        glass: bluestar.gui.library.skin_glass(s.theme),
+        gradient: bluestar.gui.library.skin_gradient(s.theme),
+        animate: s.theme.animations,
+        fade_enter: s.theme.animations,
     })
     v.col_ix(index, ui.Box { gap: 8.0, style: card_style }) { mut v =>
         v.on_click(.Select(index))
@@ -1318,17 +1324,9 @@ priv fn card_view(
             content_badges(mut v, s, app)
         }
         v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.button(
-                "detail",
-                label(s, "String_BigPictureDetailsBtn", "Details", "Detalles"),
-                .OpenApp { app_id: app.app_id },
-            )
+            bluestar.gui.library.themed_button(mut v, s.theme, "detail", label(s, "String_BigPictureDetailsBtn", "Details", "Detalles"), .Neutral, .OpenApp { app_id: app.app_id })
             v.space()
-            v.button(
-                "add",
-                "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}",
-                .AddApp { app_id: app.app_id },
-            )
+            bluestar.gui.library.themed_button(mut v, s.theme, "add", "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}", .Play, .AddApp { app_id: app.app_id })
         }
     }
 }
@@ -1344,7 +1342,7 @@ priv fn list_row(
     let row_style = v.style(ui.Style {
         radius: 12.0 * s.theme.radius,
         bg: .Some(p.surface),
-        border_w: if focused { 2.0 } else { 1.0 },
+        border_w: if focused { bluestar.gui.library.card_border_w(s.theme) + 1.0 } else { bluestar.gui.library.card_border_w(s.theme) },
         border: .Some(if focused { p.accent } else { p.border }),
         pad: ui.Insets.all(10.0),
     })
@@ -1376,16 +1374,8 @@ priv fn list_row(
             }
             v.space()
             content_badges(mut v, s, app)
-            v.button(
-                "detail",
-                label(s, "String_BigPictureDetailsBtn", "Details", "Detalles"),
-                .OpenApp { app_id: app.app_id },
-            )
-            v.button(
-                "add",
-                "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}",
-                .AddApp { app_id: app.app_id },
-            )
+            bluestar.gui.library.themed_button(mut v, s.theme, "detail", label(s, "String_BigPictureDetailsBtn", "Details", "Detalles"), .Neutral, .OpenApp { app_id: app.app_id })
+            bluestar.gui.library.themed_button(mut v, s.theme, "add", "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}", .Play, .AddApp { app_id: app.app_id })
         }
     }
 }
@@ -1410,7 +1400,7 @@ priv fn results(mut v: ui.View<Msg>, s: State) {
         let empty_style = v.style(ui.Style {
             radius: 12.0,
             bg: .Some(p.surface),
-            border_w: 1.0,
+            border_w: bluestar.gui.library.card_border_w(s.theme),
             border: .Some(p.border),
             pad: ui.Insets.all(24.0),
         })
@@ -1444,11 +1434,7 @@ priv fn results(mut v: ui.View<Msg>, s: State) {
                         color: .Some(p.text),
                     }),
                 )
-                v.button(
-                    "empty-clear",
-                    t_or(s, "String_ClearFilters", "Clear filters"),
-                    .ClearFilters,
-                )
+                bluestar.gui.library.themed_button(mut v, s.theme, "empty-clear", t_or(s, "String_ClearFilters", "Clear filters"), .Neutral, .ClearFilters)
             }
         }
         return
@@ -1535,7 +1521,7 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State) {
             )
             let genre_label = s.genre_filter.clone()
                 ?? label(s, "String_Filter_genre", "Genre", "Género")
-            v.button("genre-filter", genre_label, .CycleGenreFilter)
+            bluestar.gui.library.themed_button(mut v, s.theme, "genre-filter", genre_label, .Neutral, .CycleGenreFilter)
             v.button(
                 "nsfw-toggle",
                 "${toggle_mark(s.show_nsfw)} ${t_or(s, "String_ShowNsfwContentLabel", "Show NSFW & Adult Content")}",
@@ -1608,7 +1594,7 @@ priv fn detail_panel(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.Catalo
     let panel_style = v.style(ui.Style {
         radius: 12.0,
         bg: .Some(p.surface),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(14.0),
     })

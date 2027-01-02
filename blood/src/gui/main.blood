@@ -6874,6 +6874,10 @@ pub fn run(
             true
         })
         let scene = ui.Scene.new<bluestar.gui.home.Msg>(1180.0, 760.0)
+        // Vía AT: animations_enabled as the scene motion
+        // preference (draw also gates animate/fade per style so
+        // toggling it live works without recreating the scene).
+        scene.prefer(bluestar.gui.library.motion_pref(state.theme))
         scope {
             // Executor task: supervised sessions run here, off the
             // UI loop, one at a time. Closing the window asks it to

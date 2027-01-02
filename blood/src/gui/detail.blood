@@ -1965,7 +1965,7 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
     v.col("detail-header", ui.Box { gap: 10.0 }) { mut v =>
         v.row("breadcrumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.button("back", t(s, "String_BackToInstances"), .Back)
+            bluestar.gui.library.themed_button(mut v, s.theme, "back", t(s, "String_BackToInstances"), .Neutral, .Back)
             v.text(
                 "crumb",
                 "${s.record.name} › ${t(s, s.tab.label_key())}",
@@ -2021,23 +2021,18 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
                     .Dark,
                 )
                 v.row("hero-actions", ui.Box { gap: 10.0 }) { mut v =>
-                    ui.kit.button(
-                        mut v,
-                        "primary",
-                        primary_label(s),
-                        ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
-                        .Dark,
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "primary", primary_label(s),
+                        if is_running(s) { .Danger }
+                        else if status(s) == .Ready { .Play }
+                        else { .Primary },
                         .PrimaryAction,
                     )
                     if is_running(s) && s.record.emulator_enabled {
-                        v.button("launch-additional", "+", .LaunchAdditional)
+                        bluestar.gui.library.themed_button(mut v, s.theme, "launch-additional", "+", .Neutral, .LaunchAdditional)
                     }
-                    v.button("open-folder", t(s, "String_ArtworkOpenFolderBtn"), .OpenFolder)
-                    v.button(
-                        "shortcuts",
-                        t(s, "String_CreateShortcutsTooltip"),
-                        .CreateShortcuts,
-                    )
+                    bluestar.gui.library.themed_button(mut v, s.theme, "open-folder", t(s, "String_ArtworkOpenFolderBtn"), .Neutral, .OpenFolder)
+                    bluestar.gui.library.themed_button(mut v, s.theme, "shortcuts", t(s, "String_CreateShortcutsTooltip"), .Neutral, .CreateShortcuts)
                 }
                 if s.notice.len() > 0 {
                     v.text(
@@ -2080,13 +2075,13 @@ priv fn download_card(mut v: ui.View<Msg>, s: State) {
                 )
                 v.row("download-actions", ui.Box { gap: 8.0 }) { mut v =>
                     if found.status.can_pause() && !found.is_canceling {
-                        v.button("dl-pause", t(s, "String_Pause"), .DownloadPause)
+                        bluestar.gui.library.themed_button(mut v, s.theme, "dl-pause", t(s, "String_Pause"), .Neutral, .DownloadPause)
                     }
                     if found.status.can_resume() && !found.is_canceling {
-                        v.button("dl-resume", t(s, "String_Resume"), .DownloadResume)
+                        bluestar.gui.library.themed_button(mut v, s.theme, "dl-resume", t(s, "String_Resume"), .Primary, .DownloadResume)
                     }
                     if found.status.can_cancel() && !found.is_canceling {
-                        v.button("dl-cancel", t(s, "String_Cancel"), .DownloadCancel)
+                        bluestar.gui.library.themed_button(mut v, s.theme, "dl-cancel", t(s, "String_Cancel"), .Danger, .DownloadCancel)
                     }
                     if found.status.can_retry() && !found.is_canceling {
                         v.button(
@@ -2107,8 +2102,9 @@ priv fn rail(mut v: ui.View<Msg>, s: State) {
     v.col("rail", ui.Box { w: .Fixed { pt: 150.0 }, h: .Fill, gap: 8.0, style: style }) { mut v =>
         for tab in visible_tabs(s) {
             let label = t(s, tab.label_key())
-            let marked = if tab == s.tab { "● ${label}" } else { label }
-            v.button("tab-${tab.id()}", marked, .SwitchTab(tab))
+            bluestar.gui.library.nav_button(
+                mut v, s.theme, "tab-${tab.id()}", label, tab == s.tab, .SwitchTab(tab),
+            )
             if tab == .Files && s.record.has_update_available {
                 v.text(
                     "update-dot",
@@ -2297,8 +2293,8 @@ priv fn overview_tab(mut v: ui.View<Msg>, s: State) {
             fact_row(mut v, "Executable", exe)
         }
         v.row("overview-actions", ui.Box { gap: 10.0 }) { mut v =>
-            v.button("store-page", t(s, "String_OverviewStorePageBtn"), .OpenStorePage)
-            v.button("similar", t(s, "String_SimilarGames"), .FindSimilar)
+            bluestar.gui.library.themed_button(mut v, s.theme, "store-page", t(s, "String_OverviewStorePageBtn"), .Neutral, .OpenStorePage)
+            bluestar.gui.library.themed_button(mut v, s.theme, "similar", t(s, "String_SimilarGames"), .Neutral, .FindSimilar)
         }
     }
 }
@@ -2913,7 +2909,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
     ) { mut v =>
         if !s.present {
             v.text("detail-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
-            v.button("back", t(s, "String_BackToInstances"), .Back)
+            bluestar.gui.library.themed_button(mut v, s.theme, "back", t(s, "String_BackToInstances"), .Neutral, .Back)
         } else {
             header(mut v, s)
             if s.webview_open {
