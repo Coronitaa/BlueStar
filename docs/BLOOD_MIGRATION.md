@@ -184,7 +184,7 @@ allá del GPL-3 del motor; headers de código obsoletos en
 `platform/webview.blood`, `gui/bigpicture.blood`, `gui/main.blood` y
 `gui/settings.blood` (declaran brechas ya cerradas).
 
-### Lista final honesta (auditoría vía AL, actualizada vía AX)
+### Lista final honesta (auditoría vía AL, actualizada vías AX/BA)
 
 Lo que queda, sin maquillar, tras la integración AS+AT+AU sobre
 `52f8d4d` (entradas 61-63: auth con cuenta/Workshop depot/branch
@@ -195,12 +195,21 @@ suite 756/756, entrada 64). Vías AV/AW/AX (entradas 65-67,
 sobre `9b3d210`): login QR, delete de perfil GUI+CLI con
 campos enmascarados y notices del host por i18n, y release
 prep (notas borrador + checklist de corte, sin publicar);
-87 comandos, 2.230 claves ×2. Los «gaps chicos» de arriba
+87 comandos, 2.230 claves ×2. Vía BA (entrada 69, sobre
+`d8683c3`): README raíz en dos tiempos (frente estable v1.9.1
++ sección Blood preview sin descargas ni paridad prometidas,
+Import DLCs con disclaimer y mods BLU corregidos también en
+el frente estable) y wgpu-native pineado en CI (asset aarch64
+pineado, `--install-only`, `--require-wgpu`, smoke con
+`wgpu_lib_packaged=1`; pins del motor subidos a `3a53a3d` en
+los 4 workflows). Los «gaps chicos» de arriba
 (Play/Kill sobre la card enfocada, ToggleLanguage sin persistir,
 `engine detect` con facts vacíos, playtime sin checkpoint,
 `already_running` fijo, `--desktop` CLI `lnk_not_ported`,
 `.portable` sin mover datos, exe portable en minúscula,
-licencias de dependencias) siguen vigentes y forman parte de
+licencias de dependencias, smoke de `package-blood` sin
+WebKitGTK/`-RequireWebView2Loader` en Windows —la parte wgpu
+cerró en vía BA—) siguen vigentes y forman parte de
 esta lista aunque no se repitan ítem por ítem.
 
 1. **Verificación real** (el bloque grande): build+run Windows x64
@@ -212,7 +221,10 @@ esta lista aunque no se repitan ítem por ítem.
    action/telemetría/hardware en vivo, providers de manifests con
    claves reales. Checklist listo en
    `docs/WINDOWS_TEST_CHECKLIST.md`; CI diseñada sin activar en
-   `docs/ci/`.
+   `docs/ci/` (desde vía BA los jobs Linux instalan wgpu-native
+   pineado y el portable exige `wgpu_lib_packaged=1`, pero CI
+   real todavía no corrió: verificarlo en la primera corrida,
+   en especial arm64).
 2. **Protocolos `nxm://`/`bluestar://`**: handler en el entry
    (vía AM, entrada 55), registro completo e IPC single-instance
    cerrados en vía AP (entrada 57): los cuatro schemes
@@ -333,7 +345,9 @@ esta lista aunque no se repitan ítem por ítem.
    sin HWND, raise de ventana sin API.
 10. **Decisiones de Valen**: activar CI, firma/MSIX/Store, BLU en
     Linux, clave bundleada embebida, corte de catálogo/community
-    a los workflows Blood. (Blood v0.0.29 adoptado en vía AJ.)
+    a los workflows Blood, versión/canal de la release Blood e
+    inversión del README al frente Blood en el corte (vía BA lo
+    dejó en dos tiempos). (Blood v0.0.29 adoptado en vía AJ.)
 
 ### Depende de Valen
 
@@ -2378,3 +2392,59 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     BLU en Linux, firma/MSIX/Store, activar CI) según
     `docs/CUTOVER_CHECKLIST.md`; CI diseñada sin activar en
     `docs/ci/` y checklist en `docs/WINDOWS_TEST_CHECKLIST.md`.
+69. Vía BA README + wgpu CI (2027-01-02, sobre `d8683c3`):
+    README raíz en dos tiempos, sin publicar nada ni invertir
+    el frente antes del corte: v1.9.1 (.NET/WPF) sigue siendo
+    la descarga estable recomendada (badges, tabla de
+    paquetes, screenshots rotuladas WPF) y se suma banner de
+    estado + sección «Blood rewrite (preview, in
+    development)» sin tabla de descargas Blood, sin paridad
+    prometida y con brechas visibles (BLU `None` en Linux con
+    mods inutilizables ahí, Windows/arm64 sin verificar en
+    hardware, WebView en ventana separada, sin drag-and-drop
+    del SO ni raise, QR CLI con escaneo pendiente, captcha
+    exit 5, cola en memoria, RAR/7z por extractor del sistema,
+    sin firma/MSIX definidos, backup antes de probar y
+    downgrade no garantizado). Correcciones también en el
+    frente estable: «unlocks DLCs» → Import DLCs con el
+    disclaimer exacto de producto, mods como membresía BLU,
+    versión de ReFix sin hardcodear, catálogo snapshot
+    `catalog.sqlite.zst` vs base local `catalog.db`, enlaces
+    rotos `skills/`/`agent-harness/` fuera, CLI 87 comandos
+    Blood vs set menor estable, requisitos y build desde
+    fuente separados (.NET y Blood 0.0.29 con staticlib del
+    motor y wgpu), layout con `blood/`/`packaging/blood/`/
+    `docs/` y créditos Blood/wgpu-native/WebView2Loader/
+    aurelia. wgpu en CI: asset aarch64 de wgpu-native
+    v29.0.1.1 pineado en `blood/tools/build-gui-linux.sh`
+    (SHA-256 `015fcdf1…b47a`, verificado descargando el asset
+    oficial el 2027-01-02; x86_64 `95a4d90c…c5a` ya estaba) y
+    modo `--install-only` para que el pin viva solo ahí; los
+    jobs Linux de `docs/ci/blood-migration.yml` y
+    `docs/ci/package-blood.yml` lo instalan antes de
+    compilar/empaquetar, el empaquetador suma
+    `--require-wgpu` (falla si `libwgpu_native.so` no viaja
+    en `lib/`) y `package-blood.yml` pasa
+    `WGPU_LIB=/usr/local/lib/libwgpu_native.so` y verifica
+    `wgpu_lib_packaged=1` + `lib/libwgpu_native.so` en el
+    smoke: un portable Linux sin wgpu ya no sale en silencio
+    con la GUI degradada (brecha de la vía AX). De paso, los
+    6 pins del motor Rust en `docs/ci/` subieron de `75969cf`
+    a `3a53a3d` (vía AV, QR; verificados por ls-remote) y los
+    scripts se invocan con `sh` en CI (en git son 644).
+    Higiene: `blood/README.md` 82→87 comandos y sin rutas
+    internas de la VM, `docs/CLI.md` sin la contradicción QR
+    exit 4, `docs/ci/README.md`/`CUTOVER_CHECKLIST.md`/
+    `PACKAGING.md`/`GUI_BUILD_LINUX.md` al día. Evidencia
+    (toolchain 0.0.29): `blood check` ok, suite completa
+    758/758, `blood lint` exit 0 con 609 advices y 0
+    warnings, IR linux-arm64 y windows-x64 de 278 shards
+    cada uno, YAML de los 4 workflows parseado,
+    `build-gui-linux.sh --install-only` verificado en la VM
+    con el zip x86_64 pineado y enlaces locales del README
+    chequeados. Brechas honestas: CI real todavía no corrió
+    (workflows sin activar en `docs/ci/`; arm64 con wgpu
+    pineado pero sin runner/hardware), Windows sigue sin
+    empaquetar `wgpu_native.dll` hasta el `dumpbin` real, y
+    la inversión del README al frente Blood queda para la
+    Fase 5 del corte con OK de Valen.

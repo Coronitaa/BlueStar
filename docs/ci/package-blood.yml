@@ -61,8 +61,8 @@ jobs:
         with:
           repository: Coronitaa/DepotDownloaderMod
           # Pin al head de feat/rust-rewrite verificado por ls-remote
-          # el 2026-12-31; subirlo es un cambio deliberado, no flotante.
-          ref: 75969cfcc150aa506b60bc11ad7fbfb704d70ed2
+          # el 2027-01-02 (vía AV, QR); subirlo es un cambio deliberado, no flotante.
+          ref: 3a53a3dd2f11ffedda569e9b9d2ad2c4cab14762
           path: engine
       - name: Install pinned Blood toolchain
         run: |
@@ -74,6 +74,14 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch head, verificado 2026-12-31
         with:
           toolchain: stable
+      - name: Install pinned wgpu-native
+        # Sin wgpu-native en /usr/local el binario Blood compila sin
+        # renderer y el portable sale con la GUI degradada
+        # (wgpu_lib_packaged=0, brecha de la vía AX). El pin
+        # (versión/asset/SHA-256 por arch) vive solo en
+        # blood/tools/build-gui-linux.sh; --install-only lo
+        # descarga, verifica e instala sin compilar la GUI acá.
+        run: sh blood/tools/build-gui-linux.sh --install-only
       - name: Install AppImage packaging deps
         # appimagetool 1.9 aborta si falta desktop-file-validate.
         run: sudo apt-get update && sudo apt-get install -y desktop-file-utils squashfs-tools
@@ -89,11 +97,14 @@ jobs:
       - name: Package portable (tar.gz + AppImage)
         env:
           BLOOD_TOOLCHAIN: local
+          # La .so pineada recién instalada: viaja en lib/ del portable.
+          WGPU_LIB: /usr/local/lib/libwgpu_native.so
         run: |
-          packaging/blood/package-linux.sh \
+          sh packaging/blood/package-linux.sh \
             --arch "${{ matrix.arch }}" \
             --engine-src engine/rust \
             --require-appimage \
+            --require-wgpu \
             --strict-licenses \
             --out dist/blood
       - name: Smoke test from clean dir
@@ -102,6 +113,10 @@ jobs:
           cd /tmp/smoke/BlueStar-*/
           ./bluestar version --json
           ./bluestar doctor --json
+          # El portable tiene que traer wgpu empaquetada; si no, la
+          # GUI no renderiza en una máquina sin wgpu del sistema.
+          grep -qx 'wgpu_lib_packaged=1' VERSION
+          test -f lib/libwgpu_native.so
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -129,8 +144,8 @@ jobs:
         with:
           repository: Coronitaa/DepotDownloaderMod
           # Pin al head de feat/rust-rewrite verificado por ls-remote
-          # el 2026-12-31; subirlo es un cambio deliberado, no flotante.
-          ref: 75969cfcc150aa506b60bc11ad7fbfb704d70ed2
+          # el 2027-01-02 (vía AV, QR); subirlo es un cambio deliberado, no flotante.
+          ref: 3a53a3dd2f11ffedda569e9b9d2ad2c4cab14762
           path: engine
       - name: Install pinned Blood toolchain
         shell: pwsh

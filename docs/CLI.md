@@ -123,8 +123,12 @@ the local config with `-auth-status` (local session-store read,
 no network). Without an engine program, or with an old engine
 rejecting those modes, login/logout answer honest errors and
 never claim authentication or token deletion. Authentication
-failure is exit 5 in the engine with its own message here; QR
-login is not supported by the engine (exit 4).
+failure is exit 5 in the engine with its own message here. QR
+login is supported through the engine (`steam login --qr`, see
+the command table below): the challenge prints live and the
+account is learned from the engine's confirmation. Login captcha
+cannot be answered by design of the protocol; it exits 5
+suggesting QR instead of retrying.
 
 ### Catalog
 

@@ -129,8 +129,12 @@ artefactos. Está **sin activar**: vive en `docs/ci/` y no toca
   `run-bluestar.sh`/AppRun lo exponen vía `LD_LIBRARY_PATH`; ejecutar
   `./bluestar` directo sin wgpu instalado puede fallar al cargar. El resto
   de libs se asumen del sistema: no hay bundle completo tipo AppImage
-  linuxdeploy todavía, y en CI hay que proveer wgpu-native para compilar
-  y empaquetar.
+  linuxdeploy todavía. En CI lo provee el job Linux de
+  `docs/ci/package-blood.yml` (vía BA): instala wgpu-native pineado
+  con `blood/tools/build-gui-linux.sh --install-only`, pasa
+  `WGPU_LIB=/usr/local/lib/libwgpu_native.so` y `--require-wgpu`, y
+  el smoke exige `wgpu_lib_packaged=1`; un portable sin wgpu hace
+  fallar el job. A mano, `--require-wgpu` da la misma garantía.
 - **CI sin activar**: el workflow de empaquetado está en `docs/ci/`
   pendiente de aprobación; hasta entonces los artefactos se generan a mano
   con los scripts de `packaging/blood/`. Tampoco publica releases: solo

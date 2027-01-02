@@ -23,7 +23,9 @@
 # Usage:
 #   blood/tools/build-gui-linux.sh [--entry NS.main] [--out PATH]
 #                                  [--headless-png PATH] [--frames N]
-#                                  [--bundle DIR]
+#                                  [--bundle DIR] [--install-only]
+# --install-only fetches/verifies/installs the pinned wgpu-native and
+# exits without building (CI uses it so the pin lives only here).
 # Env:
 #   BLOOD_BIN    blood binary (default: blood from PATH)
 #   WGPU_ZIP     pre-downloaded release zip (still sha256-verified)
@@ -35,12 +37,18 @@
 set -eu
 
 WGPU_VERSION="v29.0.1.1"
-WGPU_SHA256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+# SHA-256 por asset del release oficial v29.0.1.1 (upstream no publica
+# checksums; pines verificados descargando el asset: x86_64 en la vía G,
+# aarch64 en la vía BA el 2027-01-02). Si upstream rota un asset, la
+# verificación falla cerrada y hay que re-auditar antes de subir el pin.
+WGPU_SHA256_X86_64="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+WGPU_SHA256_AARCH64="015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a"
 ENTRY="bluestar.gui.main.main"
 OUT=""
 PNG=""
 FRAMES="2"
 BUNDLE=""
+INSTALL_ONLY=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -49,16 +57,22 @@ while [ $# -gt 0 ]; do
         --headless-png) PNG="$2"; shift 2 ;;
         --frames) FRAMES="$2"; shift 2 ;;
         --bundle) BUNDLE="$2"; shift 2 ;;
-        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+        --install-only) INSTALL_ONLY=1; shift ;;
+        -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
 case "$(uname -m)" in
-    x86_64|amd64) WGPU_ASSET="wgpu-linux-x86_64-release.zip" ;;
+    x86_64|amd64)
+        WGPU_ASSET="wgpu-linux-x86_64-release.zip"
+        WGPU_SHA256="$WGPU_SHA256_X86_64" ;;
+    aarch64|arm64)
+        WGPU_ASSET="wgpu-linux-aarch64-release.zip"
+        WGPU_SHA256="$WGPU_SHA256_AARCH64" ;;
     *)
         echo "error: no pinned wgpu-native asset/sha256 for $(uname -m) yet." >&2
-        echo "Pin the matching upstream release asset + sha256 in this script first (arm64 gap)." >&2
+        echo "Pin the matching upstream release asset + sha256 in this script first." >&2
         exit 2 ;;
 esac
 WGPU_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/${WGPU_ASSET}"
@@ -113,6 +127,11 @@ install_file "$STAGE/lib/libwgpu_native.so"   "$PREFIX/lib/libwgpu_native.so"   
 # RUNPATH=$PREFIX/lib from ui's package.blood, so this is belt & braces.
 if [ -n "$SUDO" ]; then $SUDO ldconfig 2>/dev/null || true;
 elif [ "$(id -u)" -eq 0 ]; then ldconfig 2>/dev/null || true; fi
+
+if [ "$INSTALL_ONLY" -eq 1 ]; then
+    echo "wgpu-native $WGPU_VERSION ($WGPU_ASSET) installed in $PREFIX (install-only)"
+    exit 0
+fi
 
 mkdir -p "$(dirname "$OUT")"
 echo "building $ENTRY -> $OUT"

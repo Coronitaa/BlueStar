@@ -85,8 +85,9 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
   2026-12-31 y el toolchain se pide con `with: toolchain: stable`; el
   Rust stable en sí sigue siendo flotante por diseño.
 - **Motor Rust** (`Coronitaa/DepotDownloaderMod`): `ref:` pineado al
-  head de `feat/rust-rewrite` verificado el 2026-12-31
-  (`75969cfcc150aa506b60bc11ad7fbfb704d70ed2`). Para subirlo:
+  head de `feat/rust-rewrite` verificado el 2027-01-02
+  (`3a53a3dd2f11ffedda569e9b9d2ad2c4cab14762`, vía AV con login QR;
+  la vía BA subió los 6 pins que habían quedado en `75969cf`). Para subirlo:
   `git ls-remote https://github.com/Coronitaa/DepotDownloaderMod.git refs/heads/feat/rust-rewrite`
   y actualizar el pin en **los 4 workflows (6 jobs)**: desde la
   auditoría Z todos construyen la staticlib del motor. Actualizar
@@ -130,6 +131,22 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
   corrió**: los workflows siguen sin activar en `docs/ci/`, así que
   estos pines están verificados contra la receta y la VM, no
   contra un runner.
+- **wgpu-native en CI** (vía BA): los jobs Linux de
+  `blood-migration.yml` y `package-blood.yml` instalan wgpu-native
+  pineado antes de compilar/empaquetar, con
+  `sh blood/tools/build-gui-linux.sh --install-only`. El pin
+  (versión v29.0.1.1, asset y SHA-256 por arquitectura x86_64/
+  aarch64) vive solo en ese script; upstream no publica checksums,
+  así que actualizarlo es descargar el asset nuevo, auditarlo y
+  recién ahí cambiar versión + hashes en el script. Sin este paso
+  el binario compila sin renderer y el portable Linux sale con
+  `wgpu_lib_packaged=0` (GUI degradada, brecha de la vía AX);
+  `package-blood.yml` además pasa `WGPU_LIB=/usr/local/lib/libwgpu_native.so`,
+  `--require-wgpu` al empaquetador y verifica
+  `wgpu_lib_packaged=1` + `lib/libwgpu_native.so` en el smoke, así
+  un artefacto sin wgpu hace fallar el job en vez de salir en
+  silencio. Windows sigue sin empaquetar `wgpu_native.dll` hasta
+  el `dumpbin` real.
 - **Licencias en CI**: `package-blood.yml` pasa `--strict-licenses`
   (Linux) y `-StrictLicenses` (Windows); los textos completos de
   wgpu-native y WebView2Loader están vendorizados en
