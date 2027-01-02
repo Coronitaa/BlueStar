@@ -195,13 +195,13 @@ suite 756/756, entrada 64). Vías AV/AW/AX (entradas 65-67,
 sobre `9b3d210`): login QR, delete de perfil GUI+CLI con
 campos enmascarados y notices del host por i18n, y release
 prep (notas borrador + checklist de corte, sin publicar);
-87 comandos, 2.230 claves ×2. Vía BA (entrada 69, sobre
+87 comandos, 2.230 claves ×2, suite 758/758. Vía BA (entrada 69, sobre
 `d8683c3`): README raíz en dos tiempos (frente estable v1.9.1
 + sección Blood preview sin descargas ni paridad prometidas,
 Import DLCs con disclaimer y mods BLU corregidos también en
 el frente estable) y wgpu-native pineado en CI (asset aarch64
 pineado, `--install-only`, `--require-wgpu`, smoke con
-`wgpu_lib_packaged=1`; pins del motor subidos a `3a53a3d` en
+`wgpu_lib_packaged=1` + DT_NEEDED; pins del motor a `3a53a3d` en
 los 4 workflows). Los «gaps chicos» de arriba
 (Play/Kill sobre la card enfocada, ToggleLanguage sin persistir,
 `engine detect` con facts vacíos, playtime sin checkpoint,
@@ -2426,8 +2426,11 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     `--require-wgpu` (falla si `libwgpu_native.so` no viaja
     en `lib/`) y `package-blood.yml` pasa
     `WGPU_LIB=/usr/local/lib/libwgpu_native.so` y verifica
-    `wgpu_lib_packaged=1` + `lib/libwgpu_native.so` en el
-    smoke: un portable Linux sin wgpu ya no sale en silencio
+    `wgpu_lib_packaged=1` + `lib/libwgpu_native.so` + DT_NEEDED
+    (`readelf -d`) en el smoke —`wgpu_lib_packaged=1` solo no
+    prueba renderer compilado con `WGPU_LIB` explícita— y los
+    jobs instalan `unzip`/`binutils` explícitos: un portable
+    Linux sin wgpu ya no sale en silencio
     con la GUI degradada (brecha de la vía AX). De paso, los
     6 pins del motor Rust en `docs/ci/` subieron de `75969cf`
     a `3a53a3d` (vía AV, QR; verificados por ls-remote) y los

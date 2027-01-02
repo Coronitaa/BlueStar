@@ -76,6 +76,8 @@ jobs:
           echo "$BLOOD_INSTALL_SHA256  /tmp/blood-install.sh" | sha256sum -c -
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION" --root "$HOME/.blood-toolchain"
           echo "$HOME/.blood-toolchain/bin" >> "$GITHUB_PATH"
+      - name: Install unzip (wgpu fetch)
+        run: sudo apt-get update && sudo apt-get install -y unzip
       - name: Install pinned wgpu-native
         # Mismo pin que package-blood.yml (vía BA): sin headers/lib
         # wgpu en /usr/local, el build pasa pero ui.run queda sin

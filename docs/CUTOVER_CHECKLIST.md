@@ -5,6 +5,9 @@ avanza con un gate rojo sin decisión explícita de Valen registrada
 acá. Estado al crear este checklist (vía AX, sobre `9b3d210`):
 suite 756/756 en VM Linux x64, Blood 0.0.29 pineado, CI diseñada
 sin activar en `docs/ci/`, sin artefactos publicados desde Blood.
+Actualizado vía BA (entrada 69, sobre `d8683c3`): suite 758/758,
+README raíz en dos tiempos (estable v1.9.1 + Blood preview) y
+wgpu-native pineado en los jobs Linux de CI (sin activar).
 
 ## Fase 0 — Decisiones previas (Valen)
 

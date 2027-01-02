@@ -10,8 +10,8 @@ copiarlos a `.github/workflows/`, y eso es decisión explícita de Valen
 
 | Archivo | Qué corre | ¿Publica algo? |
 |---|---|---|
-| `blood-migration.yml` | `blood check/test/lint/build` + smoke en Linux x64 y arm64; Windows x64 experimental (`continue-on-error`) | No. `contents: read` |
-| `package-blood.yml` | Empaqueta portables linux-x64, linux-arm64 (tar.gz + AppImage) y win-x64 experimental (zip portable + Setup Inno, con smoke de instalación silenciosa), con el motor Rust e Inno Setup 6.7.3 pineados | No crea releases; sube artefactos del run. `contents: read`. **Ojo: al activarlo, cualquier push de tag `v*` dispara el empaquetado** |
+| `blood-migration.yml` | `blood check/test/lint/build` + smoke en Linux x64 y arm64 (con wgpu-native pineado instalado antes de compilar, vía BA); Windows x64 experimental (`continue-on-error`) | No. `contents: read` |
+| `package-blood.yml` | Empaqueta portables linux-x64, linux-arm64 (tar.gz + AppImage) y win-x64 experimental (zip portable + Setup Inno, con smoke de instalación silenciosa), con el motor Rust, Inno Setup 6.7.3 y wgpu-native v29.0.1.1 (sha256, x64+aarch64) pineados; el smoke Linux exige `wgpu_lib_packaged=1`, `lib/libwgpu_native.so` y dependencia DT_NEEDED en el binario | No crea releases; sube artefactos del run. `contents: read`. **Ojo: al activarlo, cualquier push de tag `v*` dispara el empaquetado** |
 | `catalog-sync.yml` | Genera el snapshot del catálogo Steam con el generador Blood y lo sube a la release `catalog-latest` de `Coronitaa/BlueStar-Catalog` | **Sí, automático**: cron domingo 04:00 UTC, `contents: write` |
 | `community-stats-sync.yml` | Genera `community-stats.json` y lo sube a la misma release `catalog-latest` | **Sí, automático**: cron diario 06:00 UTC, `contents: write` |
 
@@ -55,7 +55,13 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
 2. **`package-blood.yml`** (artefactos, sin release):
    - Copiar a `.github/workflows/package-blood.yml`.
    - Probar primero con *Run workflow*, **no** con un tag: revisar los
-     artefactos `bluestar-blood-linux-*` / `bluestar-blood-win-x64`.
+     artefactos `bluestar-blood-linux-*` / `bluestar-blood-win-x64` y
+     que el `VERSION` del tar.gz Linux diga `wgpu_lib_packaged=1`.
+   - En la primera corrida verificar también los dev packages de la
+     GUI (Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig, ver
+     `docs/GUI_BUILD_LINUX.md`): el workflow solo instala
+     `unzip`/`binutils`/deps de AppImage y asume el resto de la
+     imagen del runner; si faltan, agregarlos explícitos.
    - Recién cuando el portable convenza, dejar que los tags `v*` lo
      disparen solos.
 3. **`community-stats-sync.yml`** y **`catalog-sync.yml`** (publican):

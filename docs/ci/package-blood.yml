@@ -74,6 +74,11 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch head, verificado 2026-12-31
         with:
           toolchain: stable
+      - name: Install AppImage packaging deps
+        # desktop-file-validate: appimagetool 1.9 aborta sin él.
+        # unzip: lo usa build-gui-linux.sh --install-only; binutils:
+        # readelf del smoke.
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils squashfs-tools unzip binutils
       - name: Install pinned wgpu-native
         # Sin wgpu-native en /usr/local el binario Blood compila sin
         # renderer y el portable sale con la GUI degradada
@@ -82,9 +87,6 @@ jobs:
         # blood/tools/build-gui-linux.sh; --install-only lo
         # descarga, verifica e instala sin compilar la GUI acá.
         run: sh blood/tools/build-gui-linux.sh --install-only
-      - name: Install AppImage packaging deps
-        # appimagetool 1.9 aborta si falta desktop-file-validate.
-        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils squashfs-tools
       - name: Install appimagetool
         env:
           APPIMAGETOOL_VERSION: "1.9.0"
@@ -117,6 +119,10 @@ jobs:
           # GUI no renderiza en una máquina sin wgpu del sistema.
           grep -qx 'wgpu_lib_packaged=1' VERSION
           test -f lib/libwgpu_native.so
+          # wgpu_lib_packaged=1 solo no prueba renderer compilado
+          # (WGPU_LIB explícita empaqueta igual): el binario tiene
+          # que depender de libwgpu_native.so en DT_NEEDED.
+          readelf -d ./bluestar | grep -Fq 'libwgpu_native.so'
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

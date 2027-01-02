@@ -25,6 +25,11 @@ oficial, son pines verificados descargando el asset), instala
 solo reinstala lo que cambió) y compila el entry GUI definitivo
 (`bluestar.gui.main.main`) a `blood/build/bluestar-gui`, sin wrapper.
 
+La CI (`docs/ci/blood-migration.yml` y `package-blood.yml`, vía BA,
+sin activar) usa el mismo pin con `--install-only` antes de compilar
+y el smoke de empaquetado exige `wgpu_lib_packaged=1` +
+`lib/libwgpu_native.so` + DT_NEEDED en el binario.
+
 Requisitos de build: clang ≥ 19 y los dev packages de Wayland, XCB,
 xkbcommon, FreeType, HarfBuzz y Fontconfig. Requisitos de runtime:
 driver Vulkan real (o lavapipe para headless, ver abajo) y las libs
