@@ -49,7 +49,7 @@
 /// picks to the GUI host import service, and Big Picture is a real
 /// full-screen screen fed with library/catalog rows (vía AC);
 /// there are no
-/// vector icons, hover states, carousels, skeletons, selection
+/// carousels, skeletons, selection
 /// mode or groups (modals/toasts: vía M, `gui/dialogs.blood`);
 /// the download banner has no progress
 /// percentages because `GameCard` carries none; Home scrolls
@@ -481,6 +481,7 @@ priv fn sync_bigpicture_shell(mut s: State) {
         s.theme.style_id,
         s.member,
     )
+    s.bigpicture_state.theme.animations = s.theme.animations
     let layout = bluestar.core.bigpicture.Layout.parse(
         bigpicture_layout_id(s.settings_state.settings),
     )
@@ -2099,6 +2100,60 @@ priv fn radius_lg(s: State) -> f32 {
     12.0 * s.theme.radius
 }
 
+/// Vía AT themed-button shortcut bound to the shell theme.
+priv fn tbutton(
+    mut v: ui.View<Msg>,
+    s: State,
+    key: str,
+    label: str,
+    tone: bluestar.gui.library.ButtonTone,
+    move msg: Msg,
+) {
+    bluestar.gui.library.themed_button(mut v, s.theme, key, label, tone, msg)
+}
+
+/// Card surface style under the skin traits (vía AT): themed
+/// border width/colour, hover wash with inherit_hover so child
+/// hover lights the card, glass/gradient fill, skin shadow and
+/// animation gating from `animations_enabled`.
+priv fn card_surface_style(
+    mut v: ui.View<Msg>,
+    s: State,
+    focused: bool,
+    pad: f32,
+) -> ui.StyleId {
+    let p = palette(s)
+    let (blur, dy, alpha) = bluestar.gui.library.skin_shadow(s.theme)
+    v.style(ui.Style {
+        radius: radius_lg(s),
+        bg: .Some(p.surface),
+        hover_bg: .Some(ui.Color.mix_srgb(p.surface, p.accent, 0.10)),
+        pressed_bg: .Some(ui.Color.mix_srgb(p.surface, p.accent, 0.18)),
+        inherit_hover: true,
+        border_w: if focused {
+            bluestar.gui.library.card_border_w(s.theme) + 1.0
+        } else {
+            bluestar.gui.library.card_border_w(s.theme)
+        },
+        border: .Some(if focused {
+            p.accent
+        } else {
+            bluestar.gui.library.card_border_color(s.theme, p.border)
+        }),
+        hover_border: .Some(p.accent),
+        pad: ui.Insets.all(pad),
+        clip_children: true,
+        glass: bluestar.gui.library.skin_glass(s.theme),
+        gradient: bluestar.gui.library.skin_gradient(s.theme),
+        shadow_blur: blur,
+        shadow_dy: dy,
+        shadow_alpha: alpha,
+        animate: s.theme.animations,
+        fade_enter: s.theme.animations,
+        transition: if s.theme.animations { .Inherit } else { .Snap },
+    })
+}
+
 priv fn cover_color(card: bluestar.gui.library.GameCard) -> ui.Color {
     let hue = bluestar.gui.library.cover_hue(card.name)
     ui.Color.srgb(hue, hue.wrapping_add(85u8), hue.wrapping_add(170u8), 1.0)
@@ -2148,7 +2203,7 @@ priv fn stat_chip(mut v: ui.View<Msg>, s: State, id: str, value: str, label: str
     let style = v.style(ui.Style {
         radius: 6.0,
         bg: .Some(p.input),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(6.0),
     })
@@ -2177,17 +2232,9 @@ priv fn card_view(
     focused: bool,
 ) {
     let p = palette(s)
-    let border = if focused { p.accent } else { p.border }
     let pad: f32 = if s.theme.compact { 8.0 } else { 16.0 }
     let cover_height: f32 = if s.theme.compact { 72.0 } else { 140.0 }
-    let card_style = v.style(ui.Style {
-        radius: 12.0 * s.theme.radius,
-        bg: .Some(p.surface),
-        border_w: if focused { 2.0 } else { 1.0 },
-        border: .Some(border),
-        pad: ui.Insets.all(pad),
-        clip_children: true,
-    })
+    let card_style = card_surface_style(mut v, s, focused, pad)
     v.col_ix(index, ui.Box { gap: 8.0, style: card_style }) { mut v =>
         v.on_click(.Select(index))
         cover(mut v, s, card, cover_height)
@@ -2245,18 +2292,14 @@ priv fn card_view(
                 )
             }
             if card.status == .Running {
-                v.button(
-                    "kill",
-                    "■ ${t_or(s, "String_StopProcess", "Stop")}",
-                    .KillSelected,
-                )
+                tbutton(mut v, s, "kill", t_or(s, "String_StopProcess", "Stop"), .Danger, .KillSelected)
             } else {
                 let action = if card.status == .NotInstalled {
                     t_or(s, "String_InstallShort", "Install")
                 } else {
                     t_or(s, "String_PlayShort", t(s, "String_Play"))
                 }
-                v.button("play", "▶ ${action}", .Launch)
+                tbutton(mut v, s, "play", "▶ ${action}", if card.status == .NotInstalled { .Primary } else { .Play }, .Launch)
             }
         }
     }
@@ -2282,7 +2325,7 @@ priv fn library_grid(mut v: ui.View<Msg>, s: State) {
         let empty_style = v.style(ui.Style {
             radius: radius_lg(s),
             bg: .Some(p.surface),
-            border_w: 1.0,
+            border_w: bluestar.gui.library.card_border_w(s.theme),
             border: .Some(p.border),
             pad: ui.Insets.all(24.0),
         })
@@ -2297,7 +2340,7 @@ priv fn library_grid(mut v: ui.View<Msg>, s: State) {
                 t_or(s, "String_NoResultsFoundDesc", ""),
                 v.style(ui.Style { color: .Some(p.secondary_text) }),
             )
-            v.button("empty-clear", t_or(s, "String_ClearFilters", "Clear filters"), .ClearFilters)
+            tbutton(mut v, s, "empty-clear", t_or(s, "String_ClearFilters", "Clear filters"), .Neutral, .ClearFilters)
         }
         return
     }
@@ -2337,22 +2380,13 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State) {
             )
         }
         v.row("filter-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.button("sort", "⇅ ${sort_label}", .OpenSortMenu)
-            v.button("status-filter", status_label_text, .OpenFilterMenu)
-            v.button("genre-filter", genre_label, .CycleGenreFilter)
-            v.button(
-                "group-filter",
-                s.surfaces.group_filter.clone()
-                    ?? t_or(s, "String_CustomGroup", "Group"),
-                .OpenGroupMenu,
-            )
-            v.button(
-                "colour-menu",
-                t_or(s, "String_BluAccentColour", "Colour"),
-                .OpenColourMenu { secondary: false },
-            )
+            tbutton(mut v, s, "sort", "⇅ ${sort_label}", .Neutral, .OpenSortMenu)
+            tbutton(mut v, s, "status-filter", status_label_text, .Neutral, .OpenFilterMenu)
+            tbutton(mut v, s, "genre-filter", genre_label, .Neutral, .CycleGenreFilter)
+            tbutton(mut v, s, "group-filter", s.surfaces.group_filter.clone() ?? t_or(s, "String_CustomGroup", "Group"), .Neutral, .OpenGroupMenu)
+            tbutton(mut v, s, "colour-menu", t_or(s, "String_BluAccentColour", "Colour"), .Neutral, .OpenColourMenu { secondary: false })
             if s.query.len() > 0 || s.status_filter is .Some(_) || s.genre_filter is .Some(_) {
-                v.button("clear-filters", t_or(s, "String_ClearFilters", "Clear filters"), .ClearFilters)
+                tbutton(mut v, s, "clear-filters", t_or(s, "String_ClearFilters", "Clear filters"), .Neutral, .ClearFilters)
             }
         }
     }
@@ -2364,36 +2398,47 @@ priv fn nav_labelled(s: State) -> bool {
     s.theme.layout_id == "wide" || s.theme.layout_id == "modern" || s.theme.layout_id == "theater" || s.theme.top_bar || s.theme.bottom_bar
 }
 
-priv fn nav_mark(active: bool, label: str) -> str {
-    if active { "▸ ${label}" } else { label }
+priv fn nav_item(
+    mut v: ui.View<Msg>,
+    s: State,
+    key: str,
+    icon: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let p = palette(s)
+    v.row("${key}-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        bluestar.gui.library.stroke_icon(
+            mut v, "${key}-icon", icon, 18.0,
+            if active { p.accent } else { p.muted },
+        )
+        bluestar.gui.library.nav_button(mut v, s.theme, key, label, active, msg)
+    }
 }
 
 priv fn nav_items(mut v: ui.View<Msg>, s: State) {
     let labelled = nav_labelled(s)
-    let home_label = if labelled { "⌂ ${t(s, "String_NavDashboard")}" } else { "⌂" }
-    let explore_label = if labelled { "◎ ${t(s, "String_NavExplore")}" } else { "◎" }
-    let library_label = if labelled { "▦ ${t(s, "String_NavLibrary")}" } else { "▦" }
-    // Active-screen indicator (WPF SidebarNavButton 3pt accent bar,
-    // approximated with a marker glyph: ui buttons take no style).
-    v.button("nav-home", nav_mark(s.screen == .Home, home_label), .ShowHome)
-    v.button("nav-explore", nav_mark(s.screen == .Explore, explore_label), .ShowExplore)
-    v.button("nav-library", nav_mark(s.screen == .Library, library_label), .ShowLibrary)
-    let downloads_label = if labelled {
-        "↓ ${t(s, "String_NavDownloads")}"
-    } else {
-        "↓"
-    }
-    v.button("nav-downloads", nav_mark(s.screen == .Downloads, downloads_label), .ShowDownloads)
+    let home_label = if labelled { t(s, "String_NavDashboard") } else { "" }
+    let explore_label = if labelled { t(s, "String_NavExplore") } else { "" }
+    let library_label = if labelled { t(s, "String_NavLibrary") } else { "" }
+    // Active screen: accent tint/border + icon (WPF
+    // SidebarNavButton), real hover/pressed via nav_button.
+    nav_item(mut v, s, "nav-home", "home", home_label, s.screen == .Home, .ShowHome)
+    nav_item(mut v, s, "nav-explore", "explore", explore_label, s.screen == .Explore, .ShowExplore)
+    nav_item(mut v, s, "nav-library", "library", library_label, s.screen == .Library, .ShowLibrary)
+    let downloads_label = if labelled { t(s, "String_NavDownloads") } else { "" }
+    nav_item(mut v, s, "nav-downloads", "downloads", downloads_label, s.screen == .Downloads, .ShowDownloads)
     if s.big_picture_enabled {
         let big_picture_label = if labelled {
-            "▣ ${t_or(s, "String_PaletteBigPictureTitle", "Big Picture")}"
+            t_or(s, "String_PaletteBigPictureTitle", "Big Picture")
         } else {
-            "▣"
+            ""
         }
-        v.button("nav-big-picture", nav_mark(s.screen == .BigPicture, big_picture_label), .ShowBigPicture)
+        nav_item(mut v, s, "nav-big-picture", "bigpicture", big_picture_label, s.screen == .BigPicture, .ShowBigPicture)
     }
-    let settings_label = if labelled { "⚙ ${t(s, "String_NavSettings")}" } else { "⚙" }
-    v.button("nav-settings", nav_mark(s.screen == .Settings, settings_label), .ShowSettings)
+    let settings_label = if labelled { t(s, "String_NavSettings") } else { "" }
+    nav_item(mut v, s, "nav-settings", "settings", settings_label, s.screen == .Settings, .ShowSettings)
 }
 
 priv fn sidebar(mut v: ui.View<Msg>, s: State) {
@@ -2401,9 +2446,11 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
     if s.theme.top_bar || s.theme.bottom_bar {
         let style = v.style(ui.Style {
             bg: .Some(p.sidebar),
-            border_w: 1.0,
-            border: .Some(p.border),
+            border_w: bluestar.gui.library.card_border_w(s.theme),
+            border: .Some(bluestar.gui.library.card_border_color(s.theme, p.border)),
             pad: ui.Insets.all(10.0),
+            glass: bluestar.gui.library.skin_glass(s.theme),
+            animate: s.theme.animations,
         })
         v.row("sidebar", ui.Box { align: .Center, gap: 10.0, style: style }) { mut v =>
             v.text(
@@ -2412,12 +2459,12 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
                 v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
             )
             nav_items(mut v, s)
-            v.button("nav-add", "+", .OpenImportMenu)
+            tbutton(mut v, s, "nav-add", "+", .Primary, .OpenImportMenu)
             v.space()
             if s.member {
                 ui.kit.badge(mut v, "blu", t(s, "String_BluBadge"), .Accent, .Dark)
             }
-            v.button("language", bluestar.i18n.localization.display_name(s.language), .ToggleLanguage)
+            tbutton(mut v, s, "language", bluestar.i18n.localization.display_name(s.language), .Neutral, .ToggleLanguage)
         }
         return
     }
@@ -2427,13 +2474,20 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
         "modern" => 220.0
         _ => 68.0
     }
-    let floating = s.theme.layout_id == "floating"
+    let floating = s.theme.floating
+    let (blur, dy, alpha) = bluestar.gui.library.skin_shadow(s.theme)
     let style = v.style(ui.Style {
         radius: if floating { 16.0 } else { 0.0 },
         bg: .Some(p.sidebar),
-        border_w: 1.0,
-        border: .Some(p.border),
+        border_w: bluestar.gui.library.card_border_w(s.theme),
+        border: .Some(bluestar.gui.library.card_border_color(s.theme, p.border)),
         pad: ui.Insets.all(if labelled { 14.0 } else { 10.0 }),
+        glass: bluestar.gui.library.skin_glass(s.theme),
+        shadow_blur: if floating && blur == 0.0 { 24.0 } else { blur },
+        shadow_dy: if floating && dy == 0.0 { 6.0 } else { dy },
+        shadow_alpha: if floating && alpha == 0.0 { 0.45 } else { alpha },
+        animate: s.theme.animations,
+        fade_enter: s.theme.animations,
     })
     v.col("sidebar", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 8.0, style: style }) { mut v =>
         if labelled {
@@ -2450,7 +2504,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
             )
         }
         nav_items(mut v, s)
-        v.button("nav-add", "+", .OpenImportMenu)
+        tbutton(mut v, s, "nav-add", "+", .Primary, .OpenImportMenu)
         // Recent instance shortcuts (up to 5), like MainWindow.
         let recent = recent_cards(s, 5)
         if recent.len() > 0 {
@@ -2471,7 +2525,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
                 } else {
                     bluestar.gui.library.cover_initials(card.name)
                 }
-                v.button("recent-${i}", label, .SelectId { id: card.id.clone() })
+                tbutton(mut v, s, "recent-${i}", label, .Neutral, .SelectId { id: card.id.clone() })
             }
         }
         v.space()
@@ -2488,7 +2542,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
         } else {
             "EN"
         }
-        v.button("language", language_label, .ToggleLanguage)
+        tbutton(mut v, s, "language", language_label, .Neutral, .ToggleLanguage)
     }
 }
 
@@ -2499,7 +2553,7 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
     let p = palette(s)
     let style = v.style(ui.Style {
         bg: .Some(hex("#0E0E12")),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(10.0),
     })
@@ -2523,18 +2577,10 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
         }
         v.text("screen-title", screen_title, v.style(ui.Style { color: .Some(p.secondary_text) }))
         v.space()
-        v.button(
-            "search-pill",
-            "⌕ ${t(s, "String_SearchLibraryPlaceholder")}  Ctrl+K",
-            .OpenPalette,
-        )
+        tbutton(mut v, s, "search-pill", t(s, "String_SearchLibraryPlaceholder"), .Neutral, .OpenPalette)
         v.space()
         if active_downloads(s) > 0 {
-            v.button(
-                "downloads-pill",
-                "↓ ${active_downloads(s)}",
-                .ShowDownloads,
-            )
+            tbutton(mut v, s, "downloads-pill", "${active_downloads(s)}", .Primary, .ShowDownloads)
         }
     }
 }
@@ -2544,7 +2590,7 @@ priv fn statusbar(mut v: ui.View<Msg>, s: State) {
     let p = palette(s)
     let style = v.style(ui.Style {
         bg: .Some(p.sidebar),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(8.0),
     })
@@ -2555,13 +2601,9 @@ priv fn statusbar(mut v: ui.View<Msg>, s: State) {
         } else {
             "↓ ${t_or(s, "String_ViewDownloads", "Downloads")}"
         }
-        v.button("downloads", label, .ShowDownloads)
+        tbutton(mut v, s, "downloads", label, .Neutral, .ShowDownloads)
         if s.surfaces.tasks.len() > 0 {
-            v.button(
-                "tasks-flyout",
-                bluestar.gui.surfaces.status_text(s.surfaces),
-                .ToggleTasksFlyout,
-            )
+            tbutton(mut v, s, "tasks-flyout", bluestar.gui.surfaces.status_text(s.surfaces), .Neutral, .ToggleTasksFlyout)
         }
         v.space()
         if s.notice.len() > 0 {
@@ -2577,7 +2619,7 @@ priv fn greeting_hero(mut v: ui.View<Msg>, s: State) {
     let style = v.style(ui.Style {
         radius: radius_lg(s),
         bg: .Some(p.surface),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(16.0),
     })
@@ -2623,15 +2665,8 @@ priv fn greeting_hero(mut v: ui.View<Msg>, s: State) {
             }
         }
         v.space()
-        v.button("import", "+", .OpenImportMenu)
-        ui.kit.button(
-            mut v,
-            "my-instances",
-            "🎮 ${t(s, "String_MyInstances")}",
-            ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
-            .Dark,
-            .ShowLibrary,
-        )
+        tbutton(mut v, s, "import", "+", .Primary, .OpenImportMenu)
+        tbutton(mut v, s, "my-instances", t(s, "String_MyInstances"), .Primary, .ShowLibrary)
     }
 }
 
@@ -2642,7 +2677,7 @@ priv fn download_banner(mut v: ui.View<Msg>, s: State, card: bluestar.gui.librar
     let style = v.style(ui.Style {
         radius: radius_lg(s),
         bg: .Some(p.elevated),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.accent),
         pad: ui.Insets.all(14.0),
     })
@@ -2660,7 +2695,7 @@ priv fn download_banner(mut v: ui.View<Msg>, s: State, card: bluestar.gui.librar
             )
             ui.kit.badge(mut v, "banner-status", status_label(s, card.status), status_tone(card.status), .Dark)
             v.space()
-            v.button("banner-downloads", t(s, "String_ViewDownloads"), .ShowDownloads)
+            tbutton(mut v, s, "banner-downloads", t(s, "String_ViewDownloads"), .Neutral, .ShowDownloads)
         }
         v.row("banner-stages", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
             v.text(
@@ -2694,7 +2729,7 @@ priv fn featured_hero(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.
     let style = v.style(ui.Style {
         radius: radius_lg(s),
         bg: .Some(p.elevated),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(16.0),
         clip_children: true,
@@ -2739,15 +2774,8 @@ priv fn featured_hero(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.
                 )
             }
             v.row("hero-actions", ui.Box { gap: 10.0 }) { mut v =>
-                ui.kit.button(
-                    mut v,
-                    "hero-play",
-                    "▶ ${t(s, "String_Play")}",
-                    ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
-                    .Dark,
-                    .Launch,
-                )
-                v.button("hero-detail", t_or(s, "String_BigPictureDetailsBtn", "Details"), .OpenDetail)
+                tbutton(mut v, s, "hero-play", t(s, "String_Play"), .Play, .Launch)
+                tbutton(mut v, s, "hero-detail", t_or(s, "String_BigPictureDetailsBtn", "Details"), .Neutral, .OpenDetail)
             }
         }
     }
@@ -2763,7 +2791,7 @@ priv fn section_header(mut v: ui.View<Msg>, s: State, id: str, title: str) {
             v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
         )
         v.space()
-        v.button("view-all", t(s, "String_ViewAll"), .ShowLibrary)
+        tbutton(mut v, s, "view-all", t(s, "String_ViewAll"), .Neutral, .ShowLibrary)
     }
 }
 
@@ -2799,7 +2827,7 @@ priv fn home_main(mut v: ui.View<Msg>, s: State) {
         let explore_style = v.style(ui.Style {
             radius: radius_lg(s),
             bg: .Some(p.surface),
-            border_w: 1.0,
+            border_w: bluestar.gui.library.card_border_w(s.theme),
             border: .Some(p.border),
             pad: ui.Insets.all(14.0),
         })
@@ -2817,7 +2845,7 @@ priv fn home_main(mut v: ui.View<Msg>, s: State) {
                 )
             }
             v.space()
-            v.button("explore-open", t_or(s, "String_FullCatalogView", "Explore"), .ShowExplore)
+            tbutton(mut v, s, "explore-open", t_or(s, "String_FullCatalogView", "Explore"), .Primary, .ShowExplore)
         }
     }
 }
@@ -2833,8 +2861,8 @@ priv fn library_main(mut v: ui.View<Msg>, s: State) {
             )
             stat_chip(mut v, s, "count-pill", "${s.cards.len()}", t(s, "String_InstancesStat"), p.accent)
             v.space()
-            v.button("new-instance", "+ ${t_or(s, "String_NewInstance", "New instance")}", .OpenImportMenu)
-            v.button("delete-selected", t(s, "String_Delete"), .DeleteSelected)
+            tbutton(mut v, s, "new-instance", "+ ${t_or(s, "String_NewInstance", "New instance")}", .Primary, .OpenImportMenu)
+            tbutton(mut v, s, "delete-selected", t(s, "String_Delete"), .Danger, .DeleteSelected)
         }
         toolbar(mut v, s)
         library_grid(mut v, s)
@@ -2979,7 +3007,24 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         )
         return
     }
-    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }) }) { mut v =>
+    let root_gradient: Option<ui.Gradient> = .None
+    if bluestar.gui.library.effect_active(s.theme) {
+        root_gradient = bluestar.gui.library.skin_gradient(s.theme)
+        if root_gradient is .None {
+            root_gradient = .Some(ui.Gradient {
+                from: theme.bg,
+                to: ui.Color.mix_srgb(theme.bg, theme.accent, 0.22),
+                vertical: true,
+                rim_alpha: 0.0,
+            })
+        }
+    }
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style {
+        bg: .Some(theme.bg),
+        gradient: root_gradient,
+        animate: s.theme.animations,
+        fade_enter: s.theme.animations,
+    }) }) { mut v =>
         titlebar(mut v, s)
         v.scope(
             "update-banner",
@@ -2993,8 +3038,23 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 sidebar(mut v, s)
                 screen_main(mut v, s)
             }
+            statusbar(mut v, s)
+        } else if s.theme.bottom_bar {
+            // Bottom dock (vía AT fix): content first, status bar,
+            // then the horizontal nav dock pinned to the bottom —
+            // it used to fall into the lateral row shell.
+            v.col("shell", ui.Box { h: .Fill }) { mut v =>
+                screen_main(mut v, s)
+            }
+            statusbar(mut v, s)
+            sidebar(mut v, s)
         } else {
-            v.row("shell", ui.Box { h: .Fill }) { mut v =>
+            let shell_pad = if s.theme.floating { 12.0 } else { 0.0 }
+            v.row("shell", ui.Box {
+                h: .Fill,
+                gap: if s.theme.floating { 12.0 } else { 0.0 },
+                style: v.style(ui.Style { pad: ui.Insets.all(shell_pad) }),
+            }) { mut v =>
                 if s.theme.sidebar_right {
                     screen_main(mut v, s)
                     sidebar(mut v, s)
@@ -3003,8 +3063,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     screen_main(mut v, s)
                 }
             }
+            statusbar(mut v, s)
         }
-        statusbar(mut v, s)
     }
     v.scope(
         "dialogs",
@@ -3798,7 +3858,7 @@ test "gui BLU member gets the pill and the saved layout, free does not" {
     assert w.a11y.speak(ui.key("root").child("shell").child("sidebar").child("logo"))
         .contains("BlueStar")
     assert w.a11y.speak(
-        ui.key("root").child("shell").child("sidebar").child("nav-library"),
+        ui.key("root").child("shell").child("sidebar").child("nav-library-row").child("nav-library"),
     ).contains("Instance Library")
     let free_state = fixture_state("en")
     assert !free_state.member
@@ -4309,4 +4369,28 @@ test "gui import sources and settings actions route instead of raw ids" {
         draw, on)
     assert s.notice != "download_server_catalog"
     assert s.notice.len() > 0
+}
+
+test "gui bottom layout docks nav below content (vía AT)" {
+    let settings = bluestar.storage.default_settings()
+    settings.layout_id = .Some("bottom")
+    let s = new_state(
+        bluestar.gui.library.fixture_cards(),
+        settings,
+        true,
+        "/fixture/cache",
+        "/",
+        bluestar.gui.library.LaunchFacts { os: .Windows, arch: .X64, separator: "\\" },
+    )
+    assert s.theme.bottom_bar
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    // Dock is a root-level sibling after the shell column, not a
+    // lateral column inside it.
+    assert w.a11y.speak(
+        ui.key("root").child("sidebar").child("nav-home-row").child("nav-home"),
+    ).contains("Dashboard")
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("hero-header").child("hero-text").child("greeting-row").child("title"),
+    ).len() > 0
 }

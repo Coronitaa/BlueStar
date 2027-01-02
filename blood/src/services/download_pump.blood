@@ -82,11 +82,10 @@
 /// sidecar path (vía AE, `services.manifest_acquire`: cache →
 /// ManifestHub → DepotBox → Hubcap with circuit breaking), but
 /// depot keys still come from the host selection or discovery;
-/// account auth/QR/Workshop are not ported in the
-/// engine path; a non-public branch only reaches the FFI engine
-/// — the sidecar config has no such field, so instead of
-/// silently downloading the public/latest build the segment
-/// fails honestly asking for FFI, while a pinned manifest that
+/// account auth (username from settings/env, vía AS) and a
+/// non-public branch with its per-job password reach both the
+/// sidecar and the FFI engine, while QR login stays honestly
+/// unimplemented in the engine (exit 4); a pinned manifest that
 /// no provider can supply fails naming the providers tried; a
 /// source archive instance with no depots fails
 /// honestly instead of importing. The active queue is process
@@ -137,8 +136,12 @@ pub struct JobRequest {
     pub depots: Vec<DepotSelection> = []
     /// Explicit branch pin from the install plan; `None` falls
     /// back to the host branch, then the record's active branch,
-    /// then public. A non-public pin needs the FFI engine.
+    /// then public. Both engines carry it (vía AS).
     pub branch: Option<str> = .None
+    /// Per-job branch password from the install dialog (secret,
+    /// box memory only, never persisted/logged/snapshotted).
+    /// `None` falls back to the host environment password.
+    pub branch_password: Option<str> = .None
 }
 
 /// Builds a request from a record: Update when the record is
@@ -207,6 +210,11 @@ pub struct PumpHost {
     pub use_ffi: bool = false
     pub branch: Option<str> = .None
     pub branch_password: Option<str> = .None
+    /// Steam account username (settings `steamAccount`, env
+    /// override wins in the entry point); `None` = anonymous CM.
+    pub steam_account: Option<str> = .None
+    /// Persist the engine refresh token after account login.
+    pub steam_remember: bool = false
     pub cdn_base: Option<str> = .None
     pub extra_env: Vec<str> = []
     /// Hard sidecar/FFI timeout; 0 = none, as in the CLI.
@@ -340,6 +348,15 @@ pub fn PumpHost.with_settings(
         && url.trim().len() > 0 {
         updated.depotbox_base = url.trim().clone()
     }
+    // Steam account from settings unless the host already carries
+    // an environment override (vía AS).
+    if updated.steam_account is .None {
+        updated.steam_account =
+            bluestar.storage.settings_steam_account(settings)
+    }
+    if settings.steam_remember_password {
+        updated.steam_remember = true
+    }
     updated
 }
 
@@ -466,6 +483,8 @@ pub struct SegmentRequest {
     pub depot_count: u64 = 0
     pub is_last: bool = true
     pub branch: Option<str> = .None
+    /// Per-job branch password (secret, see `JobRequest`).
+    pub branch_password: Option<str> = .None
     pub host: PumpHost = PumpHost {}
     pub history: Vec<bluestar.downloads.history.HistoryRecord> = []
     pub timestamp: str = ""
@@ -2005,6 +2024,7 @@ pub fn pump_run_once_with(
             depot_count: count,
             is_last: is_last,
             branch: request.branch.clone(),
+            branch_password: request.branch_password.clone(),
             host: claimed.host.clone(),
             history: claimed.history.clone(),
             timestamp: timestamp.clone(),
@@ -2153,7 +2173,7 @@ priv fn run_segment_real(
     let engine_program = (host.engine_program ?? "").trim()
     if !host.use_ffi && engine_program.len() == 0 {
         return segment_failure(request,
-            "Steam depot download needs the Rust depot engine (DepotDownloaderMod beside the executable, BLUESTAR_DEPOT_ENGINE, or BLUESTAR_DEPOT_FFI=1 for the in-process library); with it, public depots resolve over anonymous Steam CM (account auth/QR/Workshop are not ported yet).")
+            "Steam depot download needs the Rust depot engine (DepotDownloaderMod beside the executable, BLUESTAR_DEPOT_ENGINE, or BLUESTAR_DEPOT_FFI=1 for the in-process library); with it, depots resolve over Steam CM (anonymous by default, or the configured Steam account).")
     }
     let secret_dir = match host.app_data {
         .Some(dir) => "${dir}${host.separator}depot-keys"
@@ -2166,17 +2186,20 @@ priv fn run_segment_real(
             .None => instance.active_branch.clone() ?? "public"
         }
     }
-    // The sidecar config cannot carry a manifest pin or a
-    // branch. A branch pin still needs FFI; a manifest pin first
-    // goes through provider orchestration (vía AE: cache →
-    // ManifestHub → DepotBox → Hubcap) and continues on the
-    // sidecar with the acquired `.manifest` file. Only when no
-    // provider can supply it does the segment fail honestly
-    // instead of silently downloading public/latest.
-    if !host.use_ffi
-        && branch.trim().len() > 0 && branch.trim() != "public" {
-        return segment_failure(request,
-            "This download pins a branch, which needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the sidecar would silently fetch the public/latest build.")
+    // Branch + per-job password and the Steam account reach both
+    // engines (vía AS). A manifest pin first goes through
+    // provider orchestration (vía AE: cache → ManifestHub →
+    // DepotBox → Hubcap) and continues on the sidecar with the
+    // acquired `.manifest` file. Only when no provider can supply
+    // it does the segment fail honestly instead of silently
+    // downloading public/latest.
+    let branch_password: Option<str> = match request.branch_password {
+        .Some(password) => if password.trim().len() > 0 {
+            .Some(password.clone())
+        } else {
+            host.branch_password.clone()
+        }
+        .None => host.branch_password.clone()
     }
     if !host.use_ffi
         && selection.manifest_id > 0
@@ -2234,6 +2257,10 @@ priv fn run_segment_real(
             cancel_after_ms: 0,
             cancel_grace_ms: host.cancel_grace_ms,
             max_downloads: host.max_downloads,
+            steam_account: host.steam_account.clone(),
+            remember_password: host.steam_remember,
+            branch: .Some(branch.clone()),
+            branch_password: branch_password.clone(),
         },
         if host.use_ffi {
             .Some(bluestar.downloads.depot_ffi.DepotFfiConfig {
@@ -2249,7 +2276,9 @@ priv fn run_segment_real(
                 install_path: instance.install_path.clone(),
                 cdn_base: host.cdn_base.clone(),
                 depot_key_hex: selection.depot_key_hex.clone(),
-                branch_password: host.branch_password.clone(),
+                branch_password: branch_password.clone(),
+                username: host.steam_account.clone(),
+                remember_password: host.steam_remember,
                 timeout_ms: host.timeout_ms,
                 cancel_after_ms: 0,
                 max_concurrent: host.max_downloads,
@@ -2520,6 +2549,40 @@ test "pump request derivation: update kind, pins, branch" {
     assert install.kind == .Install
     assert install.branch is .None
     assert install.depots.len() == 1
+}
+
+test "pump steam account from settings, branch password per job (via AS)" {
+    provide { std.sys.MemFs } {
+        let settings = bluestar.storage.default_settings()
+        settings.steam_account = .Some("someuser")
+        let host = PumpHost.with_settings(test_host(), settings)
+        assert host.steam_account == .Some("someuser")
+        // An environment override already on the host wins.
+        let override_host = test_host()
+        override_host.steam_account = .Some("envuser")
+        assert PumpHost.with_settings(override_host, settings)
+            .steam_account == .Some("envuser")
+        // The per-job branch password reaches the segment request
+        // (box memory only; the snapshot never carries it).
+        let box_id = pump_box_new(host)
+        let request = request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeea",
+                "Branchy", [11], 100), [])
+        request.branch = .Some("beta")
+        request.branch_password = .Some("branch-secret-1")
+        assert pump_enqueue(box_id, request).ok
+        let seen_password: Option<str> = .None
+        let seen_account: Option<str> = .None
+        assert pump_run_once_with(box_id, "2027-01-01T00:00:00Z", 720,
+            { segment =>
+                seen_password = segment.branch_password.clone()
+                seen_account = segment.host.steam_account.clone()
+                assert segment.branch == .Some("beta")
+                completed_segment(100, 100, segment.is_last)
+            }) == 1
+        assert seen_password == .Some("branch-secret-1")
+        assert seen_account == .Some("someuser")
+    }
 }
 
 test "pump multi-depot: FIFO, aggregate progress, Ready only at the end" {

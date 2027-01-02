@@ -19,8 +19,12 @@
 /// Honest remainders, never fake success: Steam depot downloads
 /// need an engine program (sidecar beside the exe,
 /// `BLUESTAR_DEPOT_ENGINE`, or FFI opt-in) and otherwise answer
-/// `not_ported`; account auth (login/QR) and Workshop depot
-/// downloads are not ported in the engine. Catalog divergence,
+/// `not_ported`. Account auth (vía AS: `steam login|logout|status`
+/// delegate to the engine sidecar's `-login-only`/`-logout`/
+/// `-auth-status`; BlueStar persists only username/remember and
+/// the engine owns password/token/Guard) and Workshop depot
+/// downloads run through that engine; QR login stays
+/// unimplemented in the engine (exit 4). Catalog divergence,
 /// deliberate: `catalog search|suggest|explore` answer from the
 /// local catalog (offline-first) where the .NET CLI queried Steam
 /// online; the live commands say so in their `source` field.
@@ -136,10 +140,18 @@ pub struct Context {
     /// Branch for CM resolution (`BLUESTAR_DEPOT_BRANCH`), `None`
     /// for the engine default (`public`).
     pub depot_branch: Option<str> = .None
-    /// Branch password (`BLUESTAR_DEPOT_BRANCH_PASSWORD`), FFI
-    /// path only: it travels inside the in-memory request JSON,
-    /// never argv/environment/output. A secret, never printed.
+    /// Branch password (`BLUESTAR_DEPOT_BRANCH_PASSWORD`) for
+    /// this job: FFI request JSON in-process, or the sidecar
+    /// child's `DDM_BRANCH_PASSWORD` environment. Never argv,
+    /// output, logs or settings. A secret, never printed.
     pub depot_branch_password: Option<str> = .None
+    /// Steam account username override (`BLUESTAR_STEAM_ACCOUNT`);
+    /// `None` falls back to settings `steamAccount`, then
+    /// anonymous. Username only, never a password.
+    pub steam_account: Option<str> = .None
+    /// Persist the engine refresh token after account login
+    /// (`BLUESTAR_STEAM_REMEMBER_PASSWORD=1`).
+    pub steam_remember: bool = false
     /// Pinned manifest id (`BLUESTAR_DEPOT_MANIFEST_ID`), 0 = the
     /// engine resolves the current one over CM.
     pub depot_manifest_id: u64 = 0
@@ -269,7 +281,7 @@ pub fn usage_lines() -> Vec<str> {
         "",
         "Downloads:",
         "  downloads list | history",
-        "  downloads start <ref> [--depots <id,id>] [--wait] [--progress] [--dry-run]",
+        "  downloads start <ref> [--depots <id,id>] [--branch <name>] [--wait] [--progress] [--dry-run]",
         "  downloads pause|resume|retry|cancel <ref> [--dry-run]",
         "  downloads clear-completed [--dry-run]",
         "  downloads clear-history [--dry-run]    clear persisted download history",
@@ -286,6 +298,7 @@ pub fn usage_lines() -> Vec<str> {
         "  refix show <ref> | refix check-update | refix releases",
         "  refix update-outdated --yes [--dry-run]",
         "  refix profiles <ref> | refix profile-create --name <name>",
+        "  refix profile-rename <profileId> --name <name> [--dry-run]",
         "  refix profile-activate|profile-import <ref> <profileId> [--dry-run]",
         "  refix profile-progress <ref> <profileId> [--spanish]",
         "  refix suite-deploy <ref> --option <id> [--dry-run]",
@@ -298,6 +311,7 @@ pub fn usage_lines() -> Vec<str> {
         "  fixes list <ref> | fixes uninstall <ref> <layerId> --yes [--dry-run]",
         "  mods uninstall <ref> <modId> --yes [--dry-run] | mods toggle <ref> <modId> --on|--off",
         "  workshop info <publishedFileId> | workshop support <appId>",
+        "  steam login <username> [--remember] [--dry-run] | steam logout [--dry-run] | steam status",
         "  engine detect <ref> | dlc list|status <ref> | dlc install <ref> --yes [--dlcs all|none|<id,id>] | dlc uninstall <ref> --yes | prerequisites check [<ref>]",
         "  blu status | blu activate (code via stdin or BLUESTAR_BLU_CODE) | blu verify",
         "  depots list <ref>   (choose with downloads start --depots <id,id>)",
@@ -319,7 +333,7 @@ pub fn usage_lines() -> Vec<str> {
         "  settings show                          settings (secrets redacted)",
         "  settings get <key>                     one setting (secrets redacted)",
         "  settings set <key> <value>             language, download-dir, show-nsfw, show-drm,",
-        "                                         delete-depots-after-install, explore-grid-view",
+        "                                         delete-depots-after-install, explore-grid-view, steam-account",
         "",
         "Exit codes: 0 ok, 1 error, 2 usage/confirmation required, 3 not found/ambiguous.",
         "Mutations accept --dry-run to preview without changing anything.",
@@ -329,9 +343,12 @@ pub fn usage_lines() -> Vec<str> {
 /// Every grouped command of the current CLI plus the local
 /// surfaces Blood adds (`catalog show`, `catalog explore`,
 /// `settings get`, `mods loader-status`, `mods loader-toggle`,
-/// `refix suite-deploy`, `refix suite-uninstall`): 82 known commands
-/// (AN1 added the suite pair; AN2 downloads clear-history,
-/// mods update/validate-key and fixes list/uninstall).
+/// `refix suite-deploy`, `refix suite-uninstall`, `steam
+/// login|logout|status`, `refix profile-rename`): 86 known
+/// commands (AN1 added the suite pair; AN2 downloads
+/// clear-history, mods update/validate-key and fixes
+/// list/uninstall; AS added the steam account trio; AU added
+/// `refix profile-rename`).
 /// Meta commands (help, version, doctor) are handled separately.
 pub fn known_commands() -> Vec<str> {
     [
@@ -346,7 +363,8 @@ pub fn known_commands() -> Vec<str> {
         "catalog events", "catalog tags", "catalog show", "catalog explore",
         "emulator options", "emulator deploy", "emulator uninstall",
         "refix show", "refix check-update", "refix releases", "refix update-outdated",
-        "refix profiles", "refix profile-create", "refix profile-activate",
+        "refix profiles", "refix profile-create", "refix profile-rename",
+        "refix profile-activate",
         "refix profile-import", "refix profile-progress",
         "refix suite-deploy", "refix suite-uninstall",
         "dlc list", "dlc status", "dlc install", "dlc uninstall",
@@ -360,6 +378,7 @@ pub fn known_commands() -> Vec<str> {
         "modpack default", "modpack delete", "modpack import",
         "modpack export",
         "workshop info", "workshop support",
+        "steam login", "steam logout", "steam status",
         "blu status", "blu activate", "blu verify",
         "shortcuts add", "settings show", "settings get", "settings set",
         "updates check", "updates install",
@@ -585,7 +604,7 @@ priv fn flag_takes_value(name: str) -> bool {
         | "max-size-mb" | "tag" | "exclude-tag" | "released"
         | "provider" | "ref" | "file-id" | "page" | "out" | "mods"
         | "category" | "version" | "page-url" | "author" | "loader"
-        | "dlcs" | "profile" => true
+        | "dlcs" | "profile" | "branch" => true
         _ => false
     }
 }
@@ -1250,6 +1269,421 @@ priv fn dlc_list_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcom
     success(json, command, data, human)
 }
 
+/// Steam account surface (vía AS, pegamento final): BlueStar
+/// delegates standalone auth to the depot engine sidecar's own
+/// modes — `steam login` runs `-login-only -username <account>`
+/// (the engine verifies the session and saves its refresh
+/// token), `steam logout` runs `-logout -username <account>`
+/// (refresh+guard deleted from the engine session store), and
+/// `steam status` combines the local config with `-auth-status`
+/// (local store read, no network). BlueStar persists only the
+/// username (`steamAccount`) and the remember choice, and only
+/// after the engine confirms a login; the password reaches the
+/// engine solely through its environment contract
+/// (`DDM_PASSWORD`/`DDM_PASSWORD_FILE`, Guard through
+/// `DDM_GUARD_CODE`) or its saved refresh token — never argv,
+/// logs, settings or output, and no tty prompt in sidecar mode.
+/// Without an engine program, or with an old engine rejecting
+/// the mode, the answer is an honest error that never claims
+/// authentication or token deletion. QR login stays
+/// unimplemented in the engine (exit 4, `not_ported` here).
+priv fn valid_steam_username(name: str) -> bool {
+    let account = name.trim()
+    if account.len() == 0 || account.len() > 64 {
+        return false
+    }
+    if account.starts_with("-") {
+        return false
+    }
+    for i in 0..account.len() {
+        let byte = account.byte(i)
+        if byte <= 32 || byte == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Engine program for auth delegation: the configured sidecar
+/// (`BLUESTAR_DEPOT_ENGINE` or beside the exe, resolved by the
+/// entry point), trimmed; blank counts as absent. The FFI
+/// opt-in exposes no login-only/logout/status, so auth always
+/// needs the program.
+priv fn steam_engine_program(context: Context) -> Option<str> {
+    match context.depot_engine_path {
+        .Some(path) => if path.trim().len() > 0 {
+            .Some(path.trim().clone())
+        } else {
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn steam_engine_missing_note(context: Context) -> str {
+    if context.depot_ffi {
+        "No depot engine program is configured (BLUESTAR_DEPOT_ENGINE or the DepotDownloaderMod sidecar beside the executable); the FFI opt-in exposes no login-only/logout/auth-status, so standalone auth needs the engine program."
+    } else {
+        "No depot engine program is configured (BLUESTAR_DEPOT_ENGINE or the DepotDownloaderMod sidecar beside the executable)."
+    }
+}
+
+priv fn opt_u64_json(value: Option<u64>) -> str {
+    match value {
+        .Some(number) => "${number}"
+        .None => "null"
+    }
+}
+
+/// Persists settings for the steam surface; `None` on success,
+/// else the structured `(code, message)` failure facts so
+/// callers can declare partial outcomes (engine confirmed,
+/// local write failed, or the reverse).
+priv fn persist_steam_settings_error(
+    context: Context,
+    updated: bluestar.storage.SettingsRecord,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    if context.settings is .None || context.settings_path is .None {
+        return .Some((
+            "unavailable",
+            "Settings are not available in this host.",
+        ))
+    }
+    let path = context.settings_path ?? ""
+    match (try bluestar.storage.persist_settings(path, updated, .None)) {
+        .Ok(_) => .None
+        .Err(error) => .Some(("settings_write_failed", error.message.clone()))
+    }
+}
+
+priv fn steam_login_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let command = "steam login"
+    let options = parse_options(tail)
+    if has_flag(options, "qr") {
+        return failure(
+            json, command, "not_ported",
+            "QR login is not supported by the depot engine (exit 4); use 'steam login <username>' — the engine reads the password from DDM_PASSWORD/DDM_PASSWORD_FILE or its saved refresh token.",
+            "{\"command\":\"steam login\",\"ported\":false}")
+    }
+    if options.positional.len() < 1 {
+        return failure(json, command, "missing_argument",
+            "steam login needs <username>.", "null")
+    }
+    let username = options.positional[0].trim().clone()
+    if !valid_steam_username(username) {
+        return failure(json, command, "invalid_argument",
+            "'${username}' is not a valid Steam username.", "null")
+    }
+    let remember = has_flag(options, "remember")
+    if has_flag(options, "dry-run") {
+        return success(json, command,
+            "{\"steamAccount\":${json_string(username)},\"rememberPassword\":${remember},\"dryRun\":true,\"authenticated\":false}",
+            "Dry run: would run the depot engine '-login-only -username ${username}' to verify the session and save its refresh token, then persist the account; nothing was executed or written.")
+    }
+    if context.settings is .None || context.settings_path is .None {
+        return failure(
+            json, command, "unavailable",
+            "Settings are not available in this host; 'steam login' was not attempted and nothing was persisted.",
+            "{\"steamAccount\":${json_string(username)},\"authenticated\":false,\"persisted\":false}")
+    }
+    let program = match steam_engine_program(context) {
+        .Some(path) => path
+        .None => return failure(
+            json, command, "engine_unavailable",
+            "${steam_engine_missing_note(context)} 'steam login' was not authenticated and nothing was persisted; configure the account without authenticating via 'settings set steam-account ${username}'.",
+            "{\"steamAccount\":${json_string(username)},\"authenticated\":false,\"persisted\":false}")
+    }
+    let result = bluestar.downloads.depot_sidecar.run_engine_auth(
+        program, "login", .Some(username.clone()), remember,
+        context.depot_env, context.depot_timeout_ms)
+    let exit_json = opt_u64_json(result.exit_code)
+    if result.spawn_error is .Some(message) {
+        return failure(
+            json, command, "engine_unavailable",
+            "${message} 'steam login' was not authenticated and nothing was persisted.",
+            "{\"steamAccount\":${json_string(username)},\"authenticated\":false,\"persisted\":false}")
+    }
+    if result.exit_code == .Some(0) && result.event == "login" {
+        let confirmed_account = result.account ?? username.clone()
+        if std.text.ascii_lower_str(confirmed_account)
+            != std.text.ascii_lower_str(username) {
+            return failure(
+                json, command, "engine_protocol_error",
+                "The depot engine confirmed a login for '${confirmed_account}', not '${username}'; nothing was persisted.",
+                "{\"steamAccount\":${json_string(username)},\"authenticated\":false,\"persisted\":false,\"engineExitCode\":0}")
+        }
+        if !result.token_saved {
+            return failure(
+                json, command, "engine_auth_partial",
+                "The depot engine authenticated '${username}' but did not save its refresh token; nothing was persisted locally.",
+                "{\"steamAccount\":${json_string(username)},\"authenticated\":true,\"tokenSaved\":false,\"persisted\":false,\"engineExitCode\":0}")
+        }
+        let settings = context.settings ?? bluestar.storage.default_settings()
+        let updated = settings.clone()
+        updated.steam_account = .Some(username.clone())
+        updated.steam_remember_password = remember
+        if persist_steam_settings_error(context, updated) is .Some(problem) {
+            return failure(
+                json, command, problem.0,
+                "The depot engine authenticated '${username}' and saved its refresh token, but the local account could not be persisted: ${problem.1}",
+                "{\"steamAccount\":${json_string(username)},\"authenticated\":true,\"tokenSaved\":true,\"persisted\":false,\"engineExitCode\":0}")
+        }
+        let via_note = if result.via.len() > 0 {
+            " (via ${result.via})"
+        } else {
+            ""
+        }
+        return success(json, command,
+            "{\"steamAccount\":${json_string(username)},\"rememberPassword\":${remember},\"authenticated\":true,\"tokenSaved\":true,\"via\":${json_string(result.via)},\"steamId\":${opt_u64_json(result.steam_id)},\"engineExitCode\":0}",
+            "Steam account '${username}' authenticated by the depot engine${via_note}; its refresh token is saved in the engine session store and the account is configured for depot/Workshop downloads.")
+    }
+    let tail_note = if result.stderr_tail.len() > 0 {
+        " Engine said: ${result.stderr_tail}"
+    } else {
+        ""
+    }
+    if result.exit_code == .Some(0) {
+        return failure(
+            json, command, "engine_protocol_error",
+            "The depot engine exited 0 without a login confirmation event; authentication is not confirmed and nothing was persisted.${tail_note}",
+            "{\"steamAccount\":${json_string(username)},\"authenticated\":false,\"persisted\":false,\"engineExitCode\":0}")
+    }
+    if result.exit_code == .Some(5) {
+        return failure(
+            json, command, "steam_auth_failed",
+            "Steam account authentication failed in the depot engine (exit 5: credentials, Steam Guard, rate limit, or a captcha this path cannot answer; sidecar login needs a saved refresh token or DDM_PASSWORD/DDM_PASSWORD_FILE, plus DDM_GUARD_CODE when Steam asks). Nothing was persisted.${tail_note}",
+            "{\"steamAccount\":${json_string(username)},\"authenticated\":false,\"persisted\":false,\"engineExitCode\":5}")
+    }
+    if result.exit_code == .Some(4) {
+        return failure(
+            json, command, "not_ported",
+            "The depot engine build cannot run login-only (exit 4, not implemented in this build, e.g. without CM); authentication did not happen and nothing was persisted.${tail_note}",
+            "{\"command\":\"steam login\",\"ported\":false,\"authenticated\":false,\"persisted\":false,\"engineExitCode\":4}")
+    }
+    if result.exit_code == .Some(2) {
+        return failure(
+            json, command, "engine_rejected",
+            "The depot engine rejected '-login-only' (exit 2: an old engine without standalone auth, or a configuration error); update the engine. Authentication did not happen and nothing was persisted.${tail_note}",
+            "{\"steamAccount\":${json_string(username)},\"authenticated\":false,\"persisted\":false,\"engineExitCode\":2}")
+    }
+    failure(
+        json, command, "engine_auth_failed",
+        "The depot engine login failed (exit ${exit_json}); authentication did not happen and nothing was persisted.${tail_note}",
+        "{\"steamAccount\":${json_string(username)},\"authenticated\":false,\"persisted\":false,\"engineExitCode\":${exit_json}}")
+}
+
+priv fn steam_logout_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let command = "steam logout"
+    let options = parse_options(tail)
+    let previous = effective_steam_account(context)
+    let settings = context.settings ?? bluestar.storage.default_settings()
+    let updated = settings.clone()
+    updated.steam_account = .None
+    updated.steam_remember_password = false
+    if has_flag(options, "dry-run") {
+        let engine_note = match previous {
+            .Some(account) => "would ask the depot engine '-logout -username ${account}' to delete its saved refresh token and guard data, and "
+            .None => ""
+        }
+        return success(json, command,
+            "{\"steamAccount\":null,\"previousAccount\":${opt_json_string(previous)},\"dryRun\":true}",
+            "Dry run: ${engine_note}would clear the configured Steam account (downloads go back to anonymous); nothing was executed or written.")
+    }
+    if previous is .None {
+        if persist_steam_settings_error(context, updated) is .Some(problem) {
+            return failure(json, command, problem.0, problem.1, "null")
+        }
+        return success(json, command,
+            "{\"steamAccount\":null,\"previousAccount\":null,\"engineConfirmed\":false,\"tokenDeleted\":false,\"partial\":false}",
+            "No Steam account was configured; downloads stay anonymous. Engine sessions for other accounts, if any, were not touched.")
+    }
+    let account = previous ?? ""
+    // Engine first, local config second: whichever half fails,
+    // the answer declares the partial state instead of claiming
+    // a clean logout.
+    let program = steam_engine_program(context)
+    let engine_result: Option<bluestar.downloads.depot_sidecar.EngineAuthResult> =
+        match program {
+            .Some(path) => .Some(
+                bluestar.downloads.depot_sidecar.run_engine_auth(
+                    path, "logout", .Some(account.clone()), false,
+                    context.depot_env, context.depot_timeout_ms))
+            .None => .None
+        }
+    let engine_confirmed = match engine_result {
+        .Some(result) => result.exit_code == .Some(0)
+            && result.event == "logout"
+            && result.spawn_error is .None
+        .None => false
+    }
+    let persist_problem = persist_steam_settings_error(context, updated)
+    if engine_confirmed && persist_problem is .None {
+        let result = engine_result
+            ?? bluestar.downloads.depot_sidecar.empty_engine_auth_result()
+        let note = if result.existed {
+            "Steam account '${account}' cleared and the depot engine deleted its saved refresh token and guard data; downloads are anonymous again. Nothing was revoked on Steam's side."
+        } else {
+            "Steam account '${account}' cleared; the depot engine had no saved session for it, so no token remained to delete. Downloads are anonymous again."
+        }
+        return success(json, command,
+            "{\"steamAccount\":null,\"previousAccount\":${json_string(account)},\"engineConfirmed\":true,\"tokenDeleted\":${result.existed},\"hadRefreshToken\":${result.had_refresh_token},\"hadGuardData\":${result.had_guard_data},\"accountsRemoved\":${result.accounts_removed},\"fileRemoved\":${result.file_removed},\"partial\":false}",
+            note)
+    }
+    let local_note = match persist_problem {
+        .Some(problem) => "the local account could not be cleared (${problem.1})"
+        .None => "the local account was cleared and downloads are anonymous again"
+    }
+    if engine_confirmed {
+        let problem = persist_problem ?? ("settings_write_failed", "")
+        return failure(
+            json, command, problem.0,
+            "Partial logout: the depot engine deleted the saved session for '${account}', but ${local_note}.",
+            "{\"steamAccount\":${json_string(account)},\"previousAccount\":${json_string(account)},\"engineConfirmed\":true,\"tokenDeleted\":true,\"partial\":true}")
+    }
+    let (code, engine_note, exit_json) = match engine_result {
+        .None => (
+            "engine_unavailable",
+            "${steam_engine_missing_note(context)} The engine session store was not touched, so a saved refresh token for '${account}' may still exist there.",
+            "null",
+        )
+        .Some(result) => {
+            let tail_note = if result.stderr_tail.len() > 0 {
+                " Engine said: ${result.stderr_tail}"
+            } else {
+                ""
+            }
+            match result.spawn_error {
+                .Some(message) => (
+                    "engine_unavailable",
+                    "${message} The saved refresh token for '${account}' was not deleted.",
+                    "null",
+                )
+                .None => if result.exit_code == .Some(0) {
+                    (
+                        "engine_protocol_error",
+                        "The depot engine exited 0 without a logout confirmation event; token deletion for '${account}' is not confirmed.${tail_note}",
+                        "0",
+                    )
+                } else if result.exit_code == .Some(2) {
+                    (
+                        "engine_rejected",
+                        "The depot engine rejected '-logout' (exit 2: an old engine without standalone auth, or a configuration error); update the engine. The saved refresh token for '${account}' was not deleted.${tail_note}",
+                        "2",
+                    )
+                } else {
+                    (
+                        "engine_auth_failed",
+                        "The depot engine logout failed (exit ${opt_u64_json(result.exit_code)}); the saved refresh token for '${account}' was not deleted.${tail_note}",
+                        opt_u64_json(result.exit_code),
+                    )
+                }
+            }
+        }
+    }
+    let local_cleared = persist_problem is .None
+    failure(
+        json, command, code,
+        "Partial logout: ${local_note}, but ${engine_note}",
+        "{\"steamAccount\":${if local_cleared { "null" } else { json_string(account) }},\"previousAccount\":${json_string(account)},\"localCleared\":${local_cleared},\"engineConfirmed\":false,\"tokenDeleted\":false,\"partial\":true,\"engineExitCode\":${exit_json}}")
+}
+
+priv fn steam_status_outcome(
+    json: bool,
+    context: Context,
+) -> Outcome needs { std.sys.Process } {
+    let command = "steam status"
+    let account = effective_steam_account(context)
+    let remember = effective_steam_remember(context)
+    let program = steam_engine_program(context)
+    let engine = program is .Some(_)
+    let local_human = match account {
+        .Some(name) => "Steam account: ${name}"
+        .None => "Steam account: anonymous (configure one with 'steam login <username>')"
+    }
+    if program is .None {
+        return success(json, command,
+            "{\"steamAccount\":${opt_json_string(account)},\"rememberPassword\":${remember},\"engineConfigured\":false,\"ffiOptIn\":${context.depot_ffi},\"engineAuth\":{\"available\":false,\"error\":${json_string(steam_engine_missing_note(context))}}}",
+            "${local_human}. Engine session status unavailable: ${steam_engine_missing_note(context)}")
+    }
+    let result = bluestar.downloads.depot_sidecar.run_engine_auth(
+        program ?? "", "status", account, false,
+        context.depot_env, context.depot_timeout_ms)
+    let spawn_failed = match result.spawn_error {
+        .Some(_) => true
+        .None => false
+    }
+    if spawn_failed
+        || result.exit_code != .Some(0)
+        || result.event != "auth_status" {
+        let reason = match result.spawn_error {
+            .Some(message) => message.clone()
+            .None => if result.exit_code == .Some(2) {
+                "the depot engine rejected '-auth-status' (exit 2: an old engine without standalone auth, or a configuration error); update the engine"
+            } else if result.exit_code == .Some(0) {
+                "the depot engine exited 0 without an auth-status event"
+            } else {
+                "the depot engine auth-status failed (exit ${opt_u64_json(result.exit_code)})"
+            }
+        }
+        let tail_note = if result.stderr_tail.len() > 0 {
+            " Engine said: ${result.stderr_tail}"
+        } else {
+            ""
+        }
+        return success(json, command,
+            "{\"steamAccount\":${opt_json_string(account)},\"rememberPassword\":${remember},\"engineConfigured\":${engine},\"ffiOptIn\":${context.depot_ffi},\"engineAuth\":{\"available\":false,\"engineExitCode\":${opt_u64_json(result.exit_code)},\"error\":${json_string("${reason}.${tail_note}")}}}",
+            "${local_human}. Engine session status unavailable: ${reason}.${tail_note}")
+    }
+    let rows: Vec<str> = []
+    let saved: Option<bluestar.downloads.depot_sidecar.EngineAuthAccount> = .None
+    for row in result.accounts {
+        rows.push(
+            "{\"account\":${json_string(row.account)},\"hasRefreshToken\":${row.has_refresh_token},\"hasGuardData\":${row.has_guard_data},\"steamId\":${opt_u64_json(row.steam_id)}}")
+        if account is .Some(name)
+            && std.text.ascii_lower_str(row.account)
+                == std.text.ascii_lower_str(name) {
+            saved = .Some(row.clone())
+        }
+    }
+    let (has_token_json, has_guard_json, steam_id_json, session_note) =
+        match saved {
+            .Some(row) => (
+                "${row.has_refresh_token}",
+                "${row.has_guard_data}",
+                opt_u64_json(row.steam_id),
+                if row.has_refresh_token {
+                    "The engine session store holds a saved refresh token for this account (local presence only; not validated against Steam)."
+                } else {
+                    "The engine session store has an entry for this account but no refresh token; the next login needs the password contract."
+                },
+            )
+            .None => (
+                "null",
+                "null",
+                "null",
+                match account {
+                    .Some(name) => "The engine session store holds no saved session for '${name}'; run 'steam login ${name}' to authenticate."
+                    .None => if result.accounts.len() > 0 {
+                        "The engine session store holds saved sessions for ${result.accounts.len()} account(s), but BlueStar is configured anonymous."
+                    } else {
+                        "The engine session store holds no saved sessions."
+                    }
+                },
+            )
+        }
+    success(json, command,
+        "{\"steamAccount\":${opt_json_string(account)},\"rememberPassword\":${remember},\"engineConfigured\":${engine},\"ffiOptIn\":${context.depot_ffi},\"engineAuth\":{\"available\":true,\"sessionFile\":${json_string(result.session_file)},\"accounts\":[${std.text.join(rows, ",")}],\"hasRefreshToken\":${has_token_json},\"hasGuardData\":${has_guard_json},\"steamId\":${steam_id_json}}}",
+        "${local_human}. ${session_note}")
+}
+
 /// Settings whitelist from the .NET CLI: language, directories, content
 /// toggles, and whether an API key is configured — never its value.
 priv fn settings_show_outcome(json: bool, context: Context) -> Outcome {
@@ -1270,9 +1704,14 @@ priv fn settings_show_outcome(json: bool, context: Context) -> Outcome {
         context.home,
         context.separator,
     )
-    let data = "{\"language\":${json_string(language)},\"lastInstallDirectory\":${opt_json_string(settings.last_install_directory)},\"defaultDownloadDirectory\":${json_string(download_directory)},\"deleteDepotsAfterInstall\":${settings.delete_depots_after_install},\"showNsfwContent\":${settings.show_nsfw_content},\"showDrmContent\":${settings.show_drm_content},\"apiKeyConfigured\":${settings.default_api_key_configured}}"
+    let steam_account = bluestar.storage.settings_steam_account(settings)
+    let data = "{\"language\":${json_string(language)},\"lastInstallDirectory\":${opt_json_string(settings.last_install_directory)},\"defaultDownloadDirectory\":${json_string(download_directory)},\"deleteDepotsAfterInstall\":${settings.delete_depots_after_install},\"showNsfwContent\":${settings.show_nsfw_content},\"showDrmContent\":${settings.show_drm_content},\"apiKeyConfigured\":${settings.default_api_key_configured},\"steamAccount\":${opt_json_string(steam_account)}}"
     let configured = if settings.default_api_key_configured { "yes" } else { "no" }
-    let human = "Language: ${language}\nDownload directory: ${download_directory}\nAPI key configured: ${configured}"
+    let account_line = match steam_account {
+        .Some(account) => account
+        .None => "anonymous"
+    }
+    let human = "Language: ${language}\nDownload directory: ${download_directory}\nAPI key configured: ${configured}\nSteam account: ${account_line}"
     success(json, command, data, human)
 }
 
@@ -1298,11 +1737,13 @@ priv fn settings_get_outcome(json: bool, tail: Vec<str>, context: Context) -> Ou
         "show-nsfw" => .Some("${settings.show_nsfw_content}")
         "show-drm" => .Some("${settings.show_drm_content}")
         "explore-grid-view" => .Some("${settings.explore_grid_view}")
+        "steam-account" => .Some(
+            bluestar.storage.settings_steam_account(settings) ?? "anonymous")
         _ => .None
     }
     if value is .None {
         return failure(json, command, "unknown_setting",
-            "Unknown setting '${key}'. Valid: language, download-dir, delete-depots-after-install, show-nsfw, show-drm, explore-grid-view.",
+            "Unknown setting '${key}'. Valid: language, download-dir, delete-depots-after-install, show-nsfw, show-drm, explore-grid-view, steam-account.",
             "null")
     }
     let shown = value ?? ""
@@ -1955,6 +2396,34 @@ priv fn post_steps_json(
     "{\"ok\":${outcome.ok},\"summary\":${json_string(bluestar.services.install_plan_apply.outcome_summary(outcome))},\"disclaimer\":${json_string(outcome.disclaimer)},\"steps\":[${std.text.join(steps, ",")}]}"
 }
 
+/// Effective Steam account username (vía AS): environment
+/// override in the context, else settings `steamAccount`, else
+/// `None` (anonymous CM, the default). Username only.
+priv fn effective_steam_account(context: Context) -> Option<str> {
+    match context.steam_account {
+        .Some(account) => if account.trim().len() > 0 {
+            return .Some(account.trim().clone())
+        }
+        .None => {}
+    }
+    match context.settings {
+        .Some(settings) => bluestar.storage.settings_steam_account(settings)
+        .None => .None
+    }
+}
+
+/// Effective remember-token choice: environment opt-in or the
+/// persisted `steam login --remember` setting.
+priv fn effective_steam_remember(context: Context) -> bool {
+    if context.steam_remember {
+        return true
+    }
+    match context.settings {
+        .Some(settings) => settings.steam_remember_password
+        .None => false
+    }
+}
+
 /// `downloads start`: validation parity with the .NET CLI (dry-run
 /// before depot validation, `--depots` filtering with its exact
 /// errors, `no_depots` when nothing is resolved). Direct-archive
@@ -1964,7 +2433,9 @@ priv fn post_steps_json(
 /// `--wait` only changes the reported shape, not whether the
 /// download finishes. Steam depot instances run through the
 /// bounded Rust sidecar when an engine program is configured in
-/// the context (public depots over anonymous CM; manifest / CDN /
+/// the context (Steam CM, anonymous or with the configured
+/// account; `--branch <name>` pins a branch for this job, its
+/// password via `BLUESTAR_DEPOT_BRANCH_PASSWORD`; manifest / CDN /
 /// key overrides optional); otherwise they answer `not_ported`
 /// instead of pretending a download began. One
 /// deliberate validation divergence: a direct-archive instance with
@@ -1973,8 +2444,10 @@ priv fn post_steps_json(
 ///
 /// Vía AO parity with the GUI pump: installed-manifest pins are
 /// acquired through the providers (cache → ManifestHub → DepotBox
-/// → Hubcap) for the sidecar, a non-public branch fails honestly
-/// instead of silently fetching public/latest, depots of DLCs in
+/// → Hubcap) for the sidecar; vía AS a non-public branch (record,
+/// environment, or `--branch`) reaches both engines with its
+/// per-job password instead of silently fetching public/latest;
+/// depots of DLCs in
 /// a pending install plan download too, and on Completed the
 /// plan's post-steps run (emulator → Import DLCs → fixes →
 /// shortcuts → prerequisites → finalize) with the outcome in
@@ -2153,7 +2626,7 @@ needs {
                 json,
                 command,
                 "not_ported",
-                "Steam depot download needs the Rust depot engine (DepotDownloaderMod beside the executable, BLUESTAR_DEPOT_ENGINE, or BLUESTAR_DEPOT_FFI=1 for the in-process library); with it, public depots resolve over anonymous Steam CM (account auth/QR/Workshop are not ported yet); validation passed for '${instance.name}'.",
+                "Steam depot download needs the Rust depot engine (DepotDownloaderMod beside the executable, BLUESTAR_DEPOT_ENGINE, or BLUESTAR_DEPOT_FFI=1 for the in-process library); with it, depots resolve over Steam CM (anonymous by default, or the configured Steam account); validation passed for '${instance.name}'.",
                 "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
             )
         }
@@ -2177,23 +2650,30 @@ needs {
             .Some(dir) => "${dir}${context.separator}depot-keys"
             .None => ".bluestar-depot-keys"
         }
-        // Branch parity with the pump (vía AO): environment pin,
-        // else the record's active branch. The sidecar cannot
-        // carry a branch, so a non-public one fails honestly
-        // instead of silently fetching public/latest.
-        let branch = match context.depot_branch {
-            .Some(value) => value.trim().clone()
-            .None => (instance.active_branch.clone() ?? "public").trim().clone()
+        // Branch for this job (vía AS): `--branch` flag, else the
+        // environment pin, else the record's active branch. Both
+        // engines carry it; the branch password is per-job
+        // environment (`BLUESTAR_DEPOT_BRANCH_PASSWORD`), never
+        // argv. A blank flag is a usage error, not a silent public.
+        let branch = match option_value(options, "branch") {
+            .Some(value) => {
+                if value.trim().len() == 0 {
+                    return failure(
+                        json,
+                        command,
+                        "usage",
+                        "--branch needs a branch name (e.g. --branch beta).",
+                        "null",
+                    )
+                }
+                value.trim().clone()
+            }
+            .None => match context.depot_branch {
+                .Some(value) => value.trim().clone()
+                .None => (instance.active_branch.clone() ?? "public").trim().clone()
+            }
         }
-        if !context.depot_ffi && branch.len() > 0 && branch != "public" {
-            return failure(
-                json,
-                command,
-                "not_ported",
-                "This download pins branch '${branch}', which needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the sidecar would silently fetch the public/latest build.",
-                "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
-            )
-        }
+        let steam_account = effective_steam_account(context)
         // One registry for the whole command: provider circuit
         // breakers persist across depots.
         let manifest_registry = bluestar.downloads.manifests.RegistryState.new()
@@ -2304,6 +2784,10 @@ needs {
                 cancel_after_ms: context.depot_cancel_after_ms,
                 cancel_grace_ms: context.depot_cancel_grace_ms,
                 max_downloads: 8,
+                steam_account: steam_account.clone(),
+                remember_password: effective_steam_remember(context),
+                branch: .Some(branch.clone()),
+                branch_password: context.depot_branch_password.clone(),
             },
             if context.depot_ffi {
                 .Some(bluestar.downloads.depot_ffi.DepotFfiConfig {
@@ -2320,6 +2804,8 @@ needs {
                     cdn_base: context.depot_cdn_base.clone(),
                     depot_key_hex: depot_key.clone(),
                     branch_password: context.depot_branch_password.clone(),
+                    username: steam_account.clone(),
+                    remember_password: effective_steam_remember(context),
                     timeout_ms: context.depot_timeout_ms,
                     cancel_after_ms: context.depot_cancel_after_ms,
                     max_concurrent: 8,
@@ -3918,6 +4404,10 @@ priv fn mods_context(
         install_path: instance.install_path.clone(),
         now_unix: context.now_unix,
         extractor_override: context.archive_extractor.clone(),
+        depot_engine_path: context.depot_engine_path.clone(),
+        depot_env: context.depot_env.clone(),
+        steam_account: effective_steam_account(context),
+        steam_remember: effective_steam_remember(context),
     }
 }
 
@@ -4601,6 +5091,9 @@ priv fn shortcuts_add_outcome(
     let shortcut_app_id: u64 = 0
     let via_bluestar = false
     let artwork_files: u64 = 0
+    let artwork_sources: Vec<str> = []
+    let artwork_skipped: Vec<str> = []
+    let artwork_pics = false
     for destination in destinations {
         if destination is .Steam {
             let name = bluestar.services.shortcuts.clean_steam_name(instance.name)
@@ -4639,15 +5132,19 @@ priv fn shortcuts_add_outcome(
                         paths.push(profile.vdf_path.clone())
                     }
                 }
-                // AN2: deploy already-local artwork (custom
-                // grid/banner/icon) into each profile's grid
-                // folder. AQ: slots still missing download from
-                // the Steam CDN into the cache and deploy too;
-                // whatever Steam does not serve stays skipped.
+                // AU: one artwork orchestration for every
+                // shortcut path -- custom, canonical
+                // per-instance cache, legacy cache, then
+                // PICS/CDN download (5 hosts, _2x, icon hash).
+                let app_data = app_data_or_none(context) ?? ""
                 let artwork = bluestar.services.shortcuts
-                    .deploy_artwork_to_steam_grid(
+                    .deploy_shortcut_artwork(
                         context.steam_root,
                         shortcut_app_id,
+                        instance.app_id,
+                        instance.id,
+                        app_data,
+                        context.separator,
                         [
                             (.Header, instance.custom_grid_banner_path.clone()),
                             (.Hero, instance.custom_banner_path.clone()),
@@ -4656,49 +5153,16 @@ priv fn shortcuts_add_outcome(
                         false,
                     )
                 artwork_files = artwork.deployed_files.len()
+                artwork_sources = artwork.sources
+                artwork_skipped = artwork.skipped_slots
+                artwork_pics = artwork.pics_fetched
                 for path in artwork.deployed_files {
                     paths.push(path.clone())
                 }
-                if instance.app_id > 0 {
-                    let cache_dir = match app_data_or_none(context) {
-                        .Some(dir) => join_sep(context, dir, "cache")
-                        .None => ""
-                    }
-                    if cache_dir.len() > 0 {
-                        let downloaded = bluestar.services.shortcuts
-                            .download_artwork_to_cache(
-                                instance.app_id, cache_dir,
-                                context.separator)
-                        let cdn_slots: Vec<(bluestar.services.shortcuts.ArtworkSlot, Option<str>)> = []
-                        for entry in downloaded {
-                            let local_missing = match entry.0 {
-                                .Header => instance.custom_grid_banner_path is .None
-                                .Hero => instance.custom_banner_path is .None
-                                _ => true
-                            }
-                            if local_missing {
-                                cdn_slots.push(entry.clone())
-                            }
-                        }
-                        if cdn_slots.len() > 0 {
-                            let cdn = bluestar.services.shortcuts
-                                .deploy_artwork_to_steam_grid(
-                                    context.steam_root,
-                                    shortcut_app_id,
-                                    cdn_slots,
-                                    false,
-                                )
-                            artwork_files += cdn.deployed_files.len()
-                            for path in cdn.deployed_files {
-                                paths.push(path.clone())
-                            }
-                        }
-                    }
-                }
                 message = if artwork_files > 0 {
-                    "Steam shortcut added to ${result.updated_profiles} user profile(s) with ${artwork_files} artwork file(s) deployed to the Steam grid; restart Steam if the shortcut does not appear."
+                    "Steam shortcut added to ${result.updated_profiles} user profile(s) with ${artwork_files} artwork file(s) deployed to the Steam grid (${std.text.join(artwork_sources, ", ")}); restart Steam if the shortcut does not appear."
                 } else {
-                    "Steam shortcut added to ${result.updated_profiles} user profile(s) (no artwork available locally or from the Steam CDN; restart Steam if the shortcut does not appear)."
+                    "Steam shortcut added to ${result.updated_profiles} user profile(s) (no artwork available locally, in cache or from PICS/CDN; restart Steam if the shortcut does not appear)."
                 }
             } else {
                 let code = match result.error {
@@ -4742,7 +5206,7 @@ priv fn shortcuts_add_outcome(
     if failure_lines.len() > 0 {
         human = "${human}\n${std.text.join(failure_lines, "\n")}"
     }
-    let data = "{\"created\":true,\"instance\":${instance_summary_json(instance)},\"destinations\":${json_string_array(created)},\"paths\":${json_string_array(paths)},\"failures\":[${std.text.join(failures, ",")}],\"shortcutAppId\":${shortcut_app_id},\"viaBlueStar\":${via_bluestar},\"artworkPorted\":true,\"artworkFiles\":${artwork_files},\"message\":${json_string(message)}}"
+    let data = "{\"created\":true,\"instance\":${instance_summary_json(instance)},\"destinations\":${json_string_array(created)},\"paths\":${json_string_array(paths)},\"failures\":[${std.text.join(failures, ",")}],\"shortcutAppId\":${shortcut_app_id},\"viaBlueStar\":${via_bluestar},\"artworkPorted\":true,\"artworkFiles\":${artwork_files},\"artworkSources\":${json_string_array(artwork_sources)},\"artworkSkipped\":${json_string_array(artwork_skipped)},\"artworkPicsFetched\":${artwork_pics},\"message\":${json_string(message)}}"
     success(json, command, data, human)
 }
 
@@ -6619,7 +7083,7 @@ priv fn mods_install_online_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Process } {
+) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let command = "mods install-online"
     let options = parse_options(tail)
     if options.positional.len() == 0 {
@@ -6675,7 +7139,7 @@ priv fn mods_manual_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let command = "mods manual"
     let options = parse_options(tail)
     if options.positional.len() == 0 {
@@ -7232,6 +7696,52 @@ priv fn refix_profile_create_outcome(
     success(
         json, command, data,
         "Created ReFix profile '${profile.name}' (${profile.id}).",
+    )
+}
+
+/// `refix profile-rename <profileId> --name <name> [--dry-run]`
+/// (vía AU, GUI parity): patches only `Name` in the profile's
+/// `profile.ini`; id, saves and pointers are untouched, so the
+/// active profile can be renamed safely.
+priv fn refix_profile_rename_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix profile-rename"
+    let options = parse_options(tail)
+    let name = (option_value(options, "name") ?? "").trim()
+    if options.positional.len() == 0 || name.len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "refix profile-rename needs <profileId> --name <name>.", "null",
+        )
+    }
+    let profile_id = options.positional[0].clone()
+    let root = refix_root_for_context(context)
+    if root.len() == 0 {
+        return failure(
+            json, command, "unavailable",
+            "No app data directory to derive the ReFix profile root from.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"renamed\":false,\"root\":${json_string(root)},\"profileId\":${json_string(profile_id)},\"name\":${json_string(name)}}"
+        return success(
+            json, command, data,
+            "Dry run: would rename ReFix profile ${profile_id} to '${name}'.",
+        )
+    }
+    match (try bluestar.services.emulator_dlc.rename_profile(
+        context.separator, root, profile_id, name)) {
+        .Ok(_) => {}
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let data = "{\"renamed\":true,\"root\":${json_string(root)},\"profileId\":${json_string(profile_id)},\"name\":${json_string(name)}}"
+    success(
+        json, command, data,
+        "Renamed ReFix profile ${profile_id} to '${name}'.",
     )
 }
 
@@ -8585,6 +9095,9 @@ needs {
                     "fixes uninstall" => return fixes_uninstall_outcome(json, tail, context)
                     "mods search" => return mods_search_outcome(json, tail, context)
                     "mods communities" => return mods_communities_outcome(json, tail, context)
+                    "steam login" => return steam_login_outcome(json, tail, context)
+                    "steam logout" => return steam_logout_outcome(json, tail, context)
+                    "steam status" => return steam_status_outcome(json, context)
                     "workshop info" => return workshop_info_outcome(json, tail, context)
                     "workshop support" => return workshop_support_outcome(json, tail, context)
                     "blu status" => return blu_status_outcome(json, context)
@@ -8622,6 +9135,7 @@ needs {
                     "mods loader-toggle" => return mods_loader_toggle_outcome(json, tail, context)
                     "refix profiles" => return refix_profiles_outcome(json, tail, context)
                     "refix profile-create" => return refix_profile_create_outcome(json, tail, context)
+                    "refix profile-rename" => return refix_profile_rename_outcome(json, tail, context)
                     "refix profile-activate" => return refix_profile_activate_outcome(json, tail, context)
                     "refix profile-import" => return refix_profile_import_outcome(json, tail, context)
                     "refix profile-progress" => return refix_profile_progress_outcome(json, tail, context)
@@ -8695,6 +9209,125 @@ priv fn fixture_context() -> Context fails { bluestar.storage.StorageError } {
     }
 }
 
+/// Fake depot engine for the steam auth delegation tests: the
+/// program name picks the behaviour (`engine-ok` confirms
+/// login/logout/status with the engine JSON contract,
+/// `engine-old` rejects the auth modes like a pre-auth build,
+/// `engine-authfail` exits 5 echoing the fake password so
+/// redaction is proven, `engine-silent` exits 0 with no event).
+/// It also fails loudly (exit 9) if a password ever rides in
+/// argv or reaches a logout/status child environment.
+priv fn fake_arg_after(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv layer FakeAuthEngine: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output
+        fails { std.sys.IoError } {
+        let env: Vec<str> = match cmd.env {
+            .Some(entries) => entries.clone()
+            .None => []
+        }
+        for arg in cmd.args {
+            if arg.contains("fake-pw-123") {
+                return std.sys.Output {
+                    status: .Code { code: 9 },
+                    stdout: "",
+                    stderr: "password in argv",
+                }
+            }
+        }
+        if cmd.program == "/tools/engine-old" {
+            return std.sys.Output {
+                status: .Code { code: 2 },
+                stdout: "",
+                stderr: "error: opcion desconocida",
+            }
+        }
+        if cmd.program == "/tools/engine-authfail" {
+            return std.sys.Output {
+                status: .Code { code: 5 },
+                stdout: "",
+                stderr: "error: credenciales rechazadas fake-pw-123",
+            }
+        }
+        if cmd.program == "/tools/engine-silent" {
+            return std.sys.Output {
+                status: .Code { code: 0 },
+                stdout: "",
+                stderr: "",
+            }
+        }
+        if cmd.program != "/tools/engine-ok" {
+            fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
+        }
+        let account = fake_arg_after(cmd.args, "-username") ?? ""
+        if cmd.args.contains("-login-only") {
+            let via = if env.contains("DDM_PASSWORD=fake-pw-123") {
+                "password"
+            } else {
+                "refresh_token"
+            }
+            return std.sys.Output {
+                status: .Code { code: 0 },
+                stdout: "{\"event\":\"login\",\"account\":\"${account}\",\"steam_id\":12345,\"via\":\"${via}\",\"token_saved\":true,\"session_file\":\"/data/session.json\"}",
+                stderr: "",
+            }
+        }
+        if env.contains("DDM_PASSWORD=fake-pw-123")
+            || env.contains("DDM_GUARD_CODE=ABCDE") {
+            return std.sys.Output {
+                status: .Code { code: 9 },
+                stdout: "",
+                stderr: "account secret reached a local auth mode",
+            }
+        }
+        if cmd.args.contains("-logout") {
+            return std.sys.Output {
+                status: .Code { code: 0 },
+                stdout: "{\"event\":\"logout\",\"account\":\"${account}\",\"existed\":true,\"had_refresh_token\":true,\"had_guard_data\":true,\"accounts_removed\":1,\"file_removed\":true}",
+                stderr: "",
+            }
+        }
+        if cmd.args.contains("-auth-status") {
+            let accounts = if account.len() > 0 {
+                "[{\"account\":\"${account}\",\"has_refresh_token\":true,\"has_guard_data\":true,\"steam_id\":12345}]"
+            } else {
+                "[]"
+            }
+            return std.sys.Output {
+                status: .Code { code: 0 },
+                stdout: "{\"event\":\"auth_status\",\"session_file\":\"/data/session.json\",\"accounts\":${accounts}}",
+                stderr: "",
+            }
+        }
+        std.sys.Output {
+            status: .Code { code: 2 },
+            stdout: "",
+            stderr: "error: modo desconocido",
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "")
+    }
+    fn pid() -> u32 { 4242 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: 1 }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
 /// Dispatch under an in-memory filesystem for tests: catalog
 /// commands see no catalog file unless a test creates one.
 priv fn dispatch_test(args: Vec<str>, context: Context) -> Outcome {
@@ -8751,7 +9384,7 @@ test "help lists every group" {
     let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 82
+    assert known_commands().len() == 86
 }
 
 test "updates install requires confirmation, dry-run stays honest" {
@@ -8979,10 +9612,10 @@ test "settings show redacts secrets" {
     let context = fixture_context()?
     let json = dispatch_test(["settings", "show", "--json"], context)
     assert json.exit_code == 0
-    assert json.stdout == "{\"ok\":true,\"command\":\"settings show\",\"data\":{\"language\":\"es\",\"lastInstallDirectory\":\"/home/fixture/Games\",\"defaultDownloadDirectory\":\"/home/fixture/Games\",\"deleteDepotsAfterInstall\":false,\"showNsfwContent\":true,\"showDrmContent\":false,\"apiKeyConfigured\":true}}"
+    assert json.stdout == "{\"ok\":true,\"command\":\"settings show\",\"data\":{\"language\":\"es\",\"lastInstallDirectory\":\"/home/fixture/Games\",\"defaultDownloadDirectory\":\"/home/fixture/Games\",\"deleteDepotsAfterInstall\":false,\"showNsfwContent\":true,\"showDrmContent\":false,\"apiKeyConfigured\":true,\"steamAccount\":null}}"
     assert !json.stdout.contains("FIXTURE-FAKE")
     let human = dispatch_test(["settings", "show"], context)
-    assert human.stdout == "Language: es\nDownload directory: /home/fixture/Games\nAPI key configured: yes"
+    assert human.stdout == "Language: es\nDownload directory: /home/fixture/Games\nAPI key configured: yes\nSteam account: anonymous"
     assert !human.stdout.contains("FIXTURE-FAKE")
     let doctor = dispatch_test(["doctor", "--json"], context)
     assert doctor.stdout.contains("\"instanceCount\":3")
@@ -9098,7 +9731,7 @@ test "downloads start validates like dotnet before the engine gate" {
     assert valid.exit_code == 1
     assert valid.stderr.contains("\"code\":\"not_ported\"")
     assert valid.stderr.contains("BLUESTAR_DEPOT_ENGINE")
-    assert valid.stderr.contains("anonymous Steam CM")
+    assert valid.stderr.contains("anonymous by default, or the configured Steam account")
     assert valid.stderr.contains("validation passed")
 }
 
@@ -10307,7 +10940,7 @@ test "loader and refix profile surfaces gate and round-trip" {
             active_blu_context(),
         )
         assert no_switch.exit_code != 0
-        assert known_commands().len() == 82
+        assert known_commands().len() == 86
         // ReFix profiles: create, list, activate preview.
         let created = dispatch(
             ["refix", "profile-create", "--name", "AI Profile", "--json"],
@@ -10548,7 +11181,7 @@ test "downloads start runs pending post-steps on completion (vía AO)" {
     }
 }
 
-test "downloads start acquires installed manifest pins and rejects branch sidecar (vía AO)" {
+test "downloads start acquires installed manifest pins, branch reaches sidecar (vía AO+AS)" {
     let instance = slice10_instance()
     instance.status_code = 0
     instance.depots = [bluestar.storage.DepotRecord {
@@ -10569,17 +11202,216 @@ test "downloads start acquires installed manifest pins and rejects branch sideca
         ["downloads", "start", "Slice Game", "--json"], context)
     assert pinned.exit_code == 1
     assert pinned.stderr.contains("\"code\":\"manifest_unavailable\"")
-    // Non-public branch + sidecar rejects instead of public/latest.
+    // Vía AS: a non-public branch no longer rejects on the
+    // sidecar; it reaches the engine (NoProcess settles the run
+    // as a download failure, never not_ported/public-latest).
     let branched = slice10_instance()
     branched.depots = instance.depots.clone()
     branched.active_branch = .Some("beta")
     let branch_context = test_context()
     branch_context.instances = .Some([branched])
     branch_context.depot_engine_path = .Some("/tools/DepotDownloaderMod")
-    let rejected = dispatch_test(
+    let attempted = dispatch_test(
         ["downloads", "start", "Slice Game", "--json"], branch_context)
-    assert rejected.exit_code == 1
-    assert rejected.stderr.contains("pins branch 'beta'")
+    assert attempted.exit_code == 1
+    assert !attempted.stderr.contains("pins branch")
+    assert !attempted.stderr.contains("\"code\":\"not_ported\"")
+    // --branch pins for this job; blank is a usage error.
+    let flagged = dispatch_test(
+        ["downloads", "start", "Slice Game", "--branch", "beta", "--json"],
+        branch_context)
+    assert flagged.exit_code == 1
+    assert !flagged.stderr.contains("\"code\":\"not_ported\"")
+    let blank = dispatch_test(
+        ["downloads", "start", "Slice Game", "--branch=", "--json"],
+        branch_context)
+    assert blank.exit_code == 2
+    assert blank.stderr.contains("--branch needs a branch name")
+}
+
+test "steam login logout status delegate to engine auth modes" {
+    let context = test_context()
+    context.settings_path = .Some("/home/valen/.config/BlueStar/settings.json")
+    context.depot_engine_path = .Some("/tools/engine-ok")
+    context.depot_env = [
+        "PATH=/usr/bin",
+        "DDM_PASSWORD=fake-pw-123",
+        "DDM_GUARD_CODE=ABCDE",
+        "DDM_SESSION_FILE=/data/session.json",
+    ]
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        FakeAuthEngine,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        std.sys.Fs.make_dir_all("/home/valen/.config/BlueStar")?
+        // Anonymous status combines local config + engine store.
+        let status = dispatch(["steam", "status", "--json"], context)
+        assert status.exit_code == 0
+        assert status.stdout.contains("\"steamAccount\":null")
+        assert status.stdout.contains("\"available\":true")
+        assert status.stdout.contains("\"hasRefreshToken\":null")
+        // Login delegates -login-only; only then username/remember
+        // persist, and the password never lands in settings/output.
+        let login = dispatch(
+            ["steam", "login", "someuser", "--remember", "--json"], context)
+        assert login.exit_code == 0
+        assert login.stdout.contains("\"steamAccount\":\"someuser\"")
+        assert login.stdout.contains("\"authenticated\":true")
+        assert login.stdout.contains("\"tokenSaved\":true")
+        assert login.stdout.contains("\"via\":\"password\"")
+        assert !login.stdout.contains("fake-pw-123")
+        let saved = std.sys.Fs.read_text(
+            "/home/valen/.config/BlueStar/settings.json")?
+        assert saved.contains("\"steamAccount\": \"someuser\"")
+        assert saved.contains("\"steamRememberPassword\": true")
+        assert !saved.contains("fake-pw-123")
+        // Status now reports the saved-token presence (local only).
+        let settings = bluestar.storage.default_settings()
+        settings.steam_account = .Some("someuser")
+        settings.steam_remember_password = true
+        context.settings = .Some(settings)
+        let logged_status = dispatch(["steam", "status", "--json"], context)
+        assert logged_status.exit_code == 0
+        assert logged_status.stdout.contains("\"hasRefreshToken\":true")
+        assert logged_status.stdout.contains("\"steamId\":12345")
+        // QR is honest not_ported; bad usernames are usage errors.
+        let qr = dispatch(["steam", "login", "--qr", "--json"], context)
+        assert qr.exit_code == 1
+        assert qr.stderr.contains("QR login is not supported")
+        let bad = dispatch(["steam", "login", "two words", "--json"], context)
+        assert bad.exit_code == 2
+        // Dry-run executes nothing and writes nothing.
+        let dry = dispatch(
+            ["steam", "login", "otheruser", "--dry-run", "--json"], context)
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"dryRun\":true")
+        assert std.sys.Fs.read_text(
+            "/home/valen/.config/BlueStar/settings.json")?
+            .contains("someuser")
+        // Logout delegates -logout (fake fails if the password
+        // env leaks into it) and clears back to anonymous.
+        let logout = dispatch(["steam", "logout", "--json"], context)
+        assert logout.exit_code == 0
+        assert logout.stdout.contains("\"previousAccount\":\"someuser\"")
+        assert logout.stdout.contains("\"engineConfirmed\":true")
+        assert logout.stdout.contains("\"tokenDeleted\":true")
+        assert logout.stdout.contains("\"partial\":false")
+        let cleared = std.sys.Fs.read_text(
+            "/home/valen/.config/BlueStar/settings.json")?
+        assert cleared.contains("\"steamAccount\": null")
+        // settings get/set surface the account too (fresh
+        // snapshot, as a new process would load it).
+        context.settings = .Some(bluestar.storage.default_settings())
+        let got = dispatch(["settings", "get", "steam-account", "--json"], context)
+        assert got.exit_code == 0
+        assert got.stdout.contains("anonymous")
+    }
+}
+
+test "steam auth without engine or old engine is honest, never fake" {
+    let context = test_context()
+    context.settings_path = .Some("/home/valen/.config/BlueStar/settings.json")
+    context.depot_env = [
+        "PATH=/usr/bin",
+        "DDM_PASSWORD=fake-pw-123",
+        "DDM_SESSION_FILE=/data/session.json",
+    ]
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        FakeAuthEngine,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        std.sys.Fs.make_dir_all("/home/valen/.config/BlueStar")?
+        // No engine: login errors, claims nothing, persists nothing.
+        let login = dispatch(
+            ["steam", "login", "someuser", "--json"], context)
+        assert login.exit_code == 1
+        assert login.stderr.contains("\"code\":\"engine_unavailable\"")
+        assert login.stderr.contains("\"authenticated\":false")
+        assert !(std.sys.Fs.exists(
+            "/home/valen/.config/BlueStar/settings.json")?)
+        // No engine: status still answers local config honestly.
+        let status = dispatch(["steam", "status", "--json"], context)
+        assert status.exit_code == 0
+        assert status.stdout.contains("\"available\":false")
+        // Dry-run needs no engine and executes nothing.
+        let dry = dispatch(
+            ["steam", "login", "someuser", "--dry-run", "--json"], context)
+        assert dry.exit_code == 0
+        assert !(std.sys.Fs.exists(
+            "/home/valen/.config/BlueStar/settings.json")?)
+        // No engine logout: local clears, partial declared, exit 1.
+        let settings = bluestar.storage.default_settings()
+        settings.steam_account = .Some("someuser")
+        settings.steam_remember_password = true
+        context.settings = .Some(settings)
+        let logout = dispatch(["steam", "logout", "--json"], context)
+        assert logout.exit_code == 1
+        assert logout.stderr.contains("\"partial\":true")
+        assert logout.stderr.contains("\"tokenDeleted\":false")
+        assert std.sys.Fs.read_text(
+            "/home/valen/.config/BlueStar/settings.json")?
+            .contains("\"steamAccount\": null")
+        // Old engine rejects the modes: login/logout honest
+        // partial/rejected, status degrades to local + reason.
+        context.depot_engine_path = .Some("/tools/engine-old")
+        context.settings = .Some(bluestar.storage.default_settings())
+        let old_login = dispatch(
+            ["steam", "login", "someuser", "--json"], context)
+        assert old_login.exit_code == 1
+        assert old_login.stderr.contains("\"code\":\"engine_rejected\"")
+        assert old_login.stderr.contains("\"authenticated\":false")
+        assert !std.sys.Fs.read_text(
+            "/home/valen/.config/BlueStar/settings.json")?
+            .contains("someuser")
+        let old_status = dispatch(["steam", "status", "--json"], context)
+        assert old_status.exit_code == 0
+        assert old_status.stdout.contains("\"available\":false")
+        assert old_status.stdout.contains("\"engineExitCode\":2")
+        let old_settings = bluestar.storage.default_settings()
+        old_settings.steam_account = .Some("someuser")
+        context.settings = .Some(old_settings)
+        let dry_logout = dispatch(
+            ["steam", "logout", "--dry-run", "--json"], context)
+        assert dry_logout.exit_code == 0
+        let old_logout = dispatch(["steam", "logout", "--json"], context)
+        assert old_logout.exit_code == 1
+        assert old_logout.stderr.contains("\"partial\":true")
+        assert std.sys.Fs.read_text(
+            "/home/valen/.config/BlueStar/settings.json")?
+            .contains("\"steamAccount\": null")
+        // Auth failure exit 5: password echoed by the engine is
+        // redacted before it reaches our output.
+        context.depot_engine_path = .Some("/tools/engine-authfail")
+        context.settings = .Some(bluestar.storage.default_settings())
+        let failed = dispatch(
+            ["steam", "login", "someuser", "--json"], context)
+        assert failed.exit_code == 1
+        assert failed.stderr.contains("\"code\":\"steam_auth_failed\"")
+        assert !failed.stderr.contains("fake-pw-123")
+        assert failed.stderr.contains("<redacted>")
+        // Exit 0 without an event confirms nothing.
+        context.depot_engine_path = .Some("/tools/engine-silent")
+        let silent = dispatch(
+            ["steam", "login", "someuser", "--json"], context)
+        assert silent.exit_code == 1
+        assert silent.stderr.contains("\"code\":\"engine_protocol_error\"")
+        assert silent.stderr.contains("\"authenticated\":false")
+        // Engine program that cannot start: unavailable, honest.
+        context.depot_engine_path = .Some("/tools/engine-missing")
+        let missing = dispatch(
+            ["steam", "login", "someuser", "--json"], context)
+        assert missing.exit_code == 1
+        assert missing.stderr.contains("\"code\":\"engine_unavailable\"")
+        assert missing.stderr.contains("\"authenticated\":false")
+    }
 }
 
 test "instances create resolves depots via providers, offline still creates (vía AO)" {

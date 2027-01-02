@@ -2145,7 +2145,7 @@ pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
     let style = v.style(ui.Style {
         radius: 12.0 * s.theme.radius,
         bg: .Some(theme.surface),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(theme.accent),
         pad: ui.Insets.all(12.0),
     })
@@ -2229,7 +2229,7 @@ pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
                 let card = v.style(ui.Style {
                     radius: 12.0 * s.theme.radius,
                     bg: .Some(theme.bg),
-                    border_w: if is_active { 1.0 } else { 0.0 },
+                    border_w: if is_active { bluestar.gui.library.card_border_w(s.theme) } else { 0.0 },
                     border: .Some(theme.accent),
                     pad: ui.Insets.all(10.0),
                 })
@@ -2342,7 +2342,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             let card = v.style(ui.Style {
                 radius: 12.0 * s.theme.radius,
                 bg: .Some(theme.surface),
-                border_w: 1.0,
+                border_w: bluestar.gui.library.card_border_w(s.theme),
                 border: .Some(theme.accent),
                 pad: ui.Insets.all(16.0),
             })

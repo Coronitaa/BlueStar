@@ -51,14 +51,16 @@
 ///   descargarlos es vía AB, no se duplica acá. Sin payload y sin
 ///   vía ini, el paso DLC falla `payload_unavailable` sin tocar
 ///   nada, como el CLI.
-/// - La spec de descarga lleva rama y `manifest_id` por depot,
-///   pero `DepotSidecarConfig` hoy no puede transportarlos (solo
-///   `manifest_file`); `DepotFfiConfig` sí. `DownloadJobSpec.
-///   requires_ffi` lo dice explícito para que el pump no pierda el
-///   pin en silencio usando el sidecar.
-/// - Sin secretos: este módulo no recibe código BLU ni claves de
-///   depot; los mensajes nombran ids/rutas, nunca valores de
-///   identidad más allá de lo que el propio plan ya persiste.
+/// - La spec de descarga lleva rama, password de rama por job y
+///   `manifest_id` por depot; desde vía AS ambos motores
+///   transportan rama/cuenta/password (sidecar por argv+entorno,
+///   FFI por JSON en proceso). `DownloadJobSpec.requires_ffi`
+///   solo queda para un pin de manifiesto explícito sin archivo
+///   en la conversión pura a configs (el pump lo adquiere por
+///   providers antes del sidecar).
+/// - Secretos: solo la password de rama del plan, en memoria;
+///   nunca se persiste en el record ni aparece en mensajes. Sin
+///   código BLU ni claves de depot en este módulo.
 namespace bluestar.services.install_plan_apply
 
 /// Falla estructurada de preparación/persistencia. `code` estable
@@ -107,14 +109,17 @@ pub struct DepotJob {
 
 /// Spec de job de descarga para el pump: todo lo que el runner
 /// necesita por depot más el pin de versión. `requires_ffi` es
-/// true cuando rama no pública o algún `manifest_id` sin archivo
-/// exigen `DepotFfiConfig` (el sidecar los perdería).
+/// true solo cuando un `manifest_id` explícito sin archivo exige
+/// `DepotFfiConfig` en la conversión pura (la rama ya viaja en
+/// ambos motores, vía AS). `branch_password` es secreto en
+/// memoria, jamás persistido.
 pub struct DownloadJobSpec {
     pub instance_id: str
     pub app_id: u64
     pub game_name: str
     pub install_path: str
     pub branch: str
+    pub branch_password: str = ""
     pub build_id: str
     pub version_mode: str
     pub pin_build: bool
@@ -417,8 +422,7 @@ pub fn download_job_spec(
     let depots: Vec<DepotJob> = []
     let total_size: i64 = 0
     let total_download: i64 = 0
-    let requires_ffi = plan.branch.trim().len() > 0
-        && plan.branch.trim() != "public"
+    let requires_ffi = false
     for depot_id in download_depot_ids(record, plan) {
         let known = find_depot(record, depot_id)
         let manifest_id: Option<u64> = .None
@@ -478,6 +482,7 @@ pub fn download_job_spec(
         } else {
             plan.branch.trim().clone()
         },
+        branch_password: plan.branch_password.clone(),
         build_id: plan.build_id.trim().clone(),
         version_mode: if plan.version_mode.trim().len() == 0 {
             "latest"
@@ -978,6 +983,12 @@ pub struct EngineParams {
     pub cancel_after_ms: u64
     pub cancel_grace_ms: u64
     pub max_downloads: u64
+    /// Steam account username (vía AS); `None` = anonymous.
+    pub steam_account: Option<str> = .None
+    pub steam_remember: bool = false
+    /// Host environment branch password fallback; the plan's
+    /// per-job password wins when present. Secret, memory only.
+    pub branch_password: Option<str> = .None
 }
 
 pub fn default_engine_params(program: str, secret_dir: str) -> EngineParams {
@@ -994,10 +1005,11 @@ pub fn default_engine_params(program: str, secret_dir: str) -> EngineParams {
     }
 }
 
-/// Config sidecar para un depot de la spec. Ojo: rama y
-/// `manifest_id` no caben en `DepotSidecarConfig`; si
-/// `spec.requires_ffi`, el pump debe usar `ffi_config_for`
-/// o el pin se pierde (queda dicho en la spec, no en silencio).
+/// Config sidecar para un depot de la spec: rama, password por
+/// job y cuenta viajan desde vía AS. Solo un `manifest_id`
+/// explícito sin archivo no cabe (el pump lo adquiere antes);
+/// si `spec.requires_ffi`, usar `ffi_config_for` o adquirir el
+/// manifiesto, nunca perder el pin en silencio.
 pub fn sidecar_config_for(
     spec: DownloadJobSpec,
     depot: DepotJob,
@@ -1017,6 +1029,14 @@ pub fn sidecar_config_for(
         cancel_after_ms: engine.cancel_after_ms,
         cancel_grace_ms: engine.cancel_grace_ms,
         max_downloads: engine.max_downloads,
+        steam_account: engine.steam_account.clone(),
+        remember_password: engine.steam_remember,
+        branch: .Some(spec.branch.clone()),
+        branch_password: if spec.branch_password.trim().len() > 0 {
+            .Some(spec.branch_password.clone())
+        } else {
+            engine.branch_password.clone()
+        },
     }
 }
 
@@ -1035,7 +1055,13 @@ pub fn ffi_config_for(
         install_path: spec.install_path.clone(),
         cdn_base: engine.cdn_base.clone(),
         depot_key_hex: engine.depot_key_hex.clone(),
-        branch_password: .None,
+        branch_password: if spec.branch_password.trim().len() > 0 {
+            .Some(spec.branch_password.clone())
+        } else {
+            engine.branch_password.clone()
+        },
+        username: engine.steam_account.clone(),
+        remember_password: engine.steam_remember,
         timeout_ms: engine.timeout_ms,
         cancel_after_ms: engine.cancel_after_ms,
         max_concurrent: engine.max_downloads,
@@ -1515,7 +1541,7 @@ priv fn desktop_shortcut_step(
 priv fn steam_shortcut_step(
     prepared: PreparedInstall,
     context: PostStepsContext,
-) -> PostStepResult needs { std.sys.Fs } {
+) -> PostStepResult needs { std.sys.Fs, http.Client } {
     if !prepared.plan.shortcut_steam {
         return step_skipped(.ShortcutSteam, "Steam shortcut not requested.")
     }
@@ -1566,6 +1592,39 @@ priv fn steam_shortcut_step(
         false,
     )
     let actions: Vec<str> = []
+    let message = result.message.clone()
+    if result.success {
+        // AU: install post-step deploys artwork through the
+        // same orchestration as CLI/GUI (custom, canonical
+        // cache, PICS/CDN). URLs are fixed HTTPS Steam hosts;
+        // the reactor policy is the caller's, never relaxed.
+        let artwork = bluestar.services.shortcuts
+            .deploy_shortcut_artwork(
+                context.steam_root,
+                target.shortcut_app_id,
+                prepared.record.app_id,
+                prepared.record.id,
+                context.app_data,
+                context.separator,
+                [
+                    (.Header, prepared.record.custom_grid_banner_path.clone()),
+                    (.Hero, prepared.record.custom_banner_path.clone()),
+                    (.Icon, icon_candidate.clone()),
+                ],
+                false,
+            )
+        for source in artwork.sources {
+            actions.push("artwork:${source}")
+        }
+        for skipped in artwork.skipped_slots {
+            actions.push("artwork-skipped:${skipped}")
+        }
+        if artwork.deployed_files.len() > 0 {
+            message = "${message} Artwork: ${artwork.deployed_files.len()} grid file(s) deployed."
+        } else {
+            message = "${message} Artwork: none available locally, in cache or from PICS/CDN."
+        }
+    }
     for profile in result.profiles {
         if profile.error is .Some(error) {
             actions.push("profile:${profile.profile_id}:failed:${error.code}")
@@ -1574,13 +1633,13 @@ priv fn steam_shortcut_step(
         }
     }
     if result.success && result.updated_profiles >= result.profiles.len() {
-        step_result(.ShortcutSteam, "done", "ok", result.message, actions)
+        step_result(.ShortcutSteam, "done", "ok", message, actions)
     } else if result.success {
         step_result(
             .ShortcutSteam,
             "partial",
             "partial",
-            result.message,
+            message,
             actions,
         )
     } else {
@@ -2200,7 +2259,8 @@ test "prepare builds download spec with dlc depots and pinned manifest" {
     assert prepared.download.branch == "beta"
     assert prepared.download.build_id == "4242"
     assert prepared.download.pin_build
-    // Rama no pública + manifiesto pineado: el sidecar no los lleva.
+    // Manifiesto pineado explícito sin archivo: requires_ffi en
+    // la conversión pura (la rama ya viaja en ambos motores).
     assert prepared.download.requires_ffi
     assert prepared.record.install_path == "/games/fixture"
     assert prepared.record.status_code == 0
@@ -2504,7 +2564,7 @@ test "post steps report partial failure honestly" {
     }
 }
 
-test "engine configs carry branch and manifest only where supported" {
+test "engine configs carry branch account and manifest (via AS)" {
     let latest = fixture_plan()
     latest.version_mode = "latest"
     latest.branch = "public"
@@ -2530,6 +2590,25 @@ test "engine configs carry branch and manifest only where supported" {
     assert ffi.branch == "beta"
     assert ffi.manifest_id == .Some(987654321)
     assert ffi.depot_id == 999001
+    // Vía AS: branch + per-job password + account reach the
+    // sidecar config too; branch alone no longer requires FFI.
+    let branch_plan = fixture_plan()
+    branch_plan.manifest_map = []
+    branch_plan.branch_password = "branch-secret-1"
+    let branched = prepare_install(fixture_record(), branch_plan, false)?
+    assert !branched.download.requires_ffi
+    assert branched.download.branch_password == "branch-secret-1"
+    let account_engine = default_engine_params("/tools/engine", "/appdata/depot-keys")
+    account_engine.steam_account = .Some("someuser")
+    let branch_sidecar = sidecar_config_for(
+        branched.download, branched.download.depots[0], account_engine)
+    assert branch_sidecar.branch == .Some("beta")
+    assert branch_sidecar.branch_password == .Some("branch-secret-1")
+    assert branch_sidecar.steam_account == .Some("someuser")
+    let branch_ffi = ffi_config_for(
+        branched.download, branched.download.depots[0], account_engine)
+    assert branch_ffi.username == .Some("someuser")
+    assert branch_ffi.branch_password == .Some("branch-secret-1")
 }
 
 test "prepared_from_record rebuilds pending intention (vía AO)" {

@@ -459,6 +459,7 @@ pub fn refresh(
     let before_layout = s.theme.layout_id.clone()
     let before_primary = s.theme.primary.clone()
     let before_secondary = s.theme.secondary.clone()
+    let before_animations = s.theme.animations
     s.settings = settings.clone()
     s.member = member
     s.language = bluestar.i18n.localization.normalize_language(
@@ -467,7 +468,8 @@ pub fn refresh(
     refresh_theme(mut s)
     clamp_focus(mut s)
     if s.theme.style_id != before_style || s.theme.layout_id != before_layout
-        || s.theme.primary != before_primary || s.theme.secondary != before_secondary {
+        || s.theme.primary != before_primary || s.theme.secondary != before_secondary
+        || s.theme.animations != before_animations {
         return emit(mut s, [theme_effect(s)])
     }
     []
@@ -1124,6 +1126,13 @@ priv fn set_style_colours(
 priv fn apply_toggle(mut s: State, toggle: Toggle) -> Vec<Effect> {
     set_toggle(mut s, toggle, !toggle_value(s, toggle))
     s.notice = ""
+    if toggle == .Animations {
+        // Vía AT: animations ride the theme, so the toggle must
+        // refresh + broadcast ThemeChanged for the shell to pick
+        // it up live (it used to persist only, doing nothing).
+        refresh_theme(mut s)
+        return appearance_effects(s, toggle.id())
+    }
     [persist_effect(s, toggle.id())]
 }
 
@@ -1672,9 +1681,17 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
     let style = v.style(ui.Style {
         radius: 12.0 * s.theme.radius,
         bg: .Some(theme.surface),
-        border_w: if focused { 1.0 } else { 0.0 },
+        hover_bg: .Some(ui.Color.mix_srgb(theme.surface, theme.accent, 0.10)),
+        pressed_bg: .Some(ui.Color.mix_srgb(theme.surface, theme.accent, 0.18)),
+        inherit_hover: true,
+        border_w: if focused { bluestar.gui.library.card_border_w(s.theme) } else { 0.0 },
         border: .Some(theme.accent),
+        hover_border: .Some(theme.accent),
         pad: ui.Insets.all(10.0),
+        glass: bluestar.gui.library.skin_glass(s.theme),
+        animate: s.theme.animations,
+        fade_enter: s.theme.animations,
+        transition: if s.theme.animations { .Inherit } else { .Snap },
     })
     v.row("control-${control.id()}", ui.Box { align: .Center, gap: 10.0, style: style }) {
         mut v =>
@@ -1697,7 +1714,7 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
                     style: v.style(ui.Style {
                         radius: 19.0,
                         bg: .Some(swatch),
-                        border_w: 1.0,
+                        border_w: bluestar.gui.library.card_border_w(s.theme),
                         border: .Some(theme.border),
                     }),
                 },
@@ -1706,15 +1723,25 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
         if locked {
             ui.kit.badge(mut v, "blu-lock", "🔒 ${t(s, "String_BluBadge")}", .Warn, .Dark)
         }
-        v.text(
-            "value",
-            control_value(s, control),
-            v.style(ui.Style { color: .Some(theme.muted) }),
-        )
-        v.button(
-            "activate",
+        // Visual toggle (vía AT): switch leaf for toggle rows,
+        // value text for cycles/actions.
+        let toggle = toggle_of(control)
+        if toggle is .Some(found) && !locked {
+            ui.kit.switch_compact(
+                mut v, "switch", "", toggle_value(s, found),
+                .Toggle(found), .Dark,
+            )
+        } else {
+            v.text(
+                "value",
+                control_value(s, control),
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "activate",
             if locked { "🔒" } else { "›" },
-            control_msg(control, false),
+            .Neutral, control_msg(control, false),
         )
     }
 }
@@ -1742,7 +1769,7 @@ priv fn personal_key_editor(mut v: ui.View<Msg>, s: State) {
             style: v.style(ui.Style {
                 radius: 12.0 * s.theme.radius,
                 bg: .Some(theme.surface),
-                border_w: 1.0,
+                border_w: bluestar.gui.library.card_border_w(s.theme),
                 border: .Some(theme.accent),
                 pad: ui.Insets.all(12.0),
             }),
@@ -2383,4 +2410,17 @@ test "settings gui personal api keys show status only and emit host effects" {
             .child("section-scroll").child("section-advanced")
             .child("personal-key-editor").child("personal-key-status"),
     ).contains("Configurada")
+}
+
+test "settings animations toggle refreshes theme live (vía AT)" {
+    let s = fixture_state("en", false)
+    assert s.theme.animations
+    let effects = on(mut s, .Toggle(.Animations))
+    assert !s.settings.animations_enabled
+    assert !s.theme.animations
+    assert has_kind(effects, "persist_settings")
+    assert has_kind(effects, "theme_changed")
+    let back = on(mut s, .Toggle(.Animations))
+    assert s.theme.animations
+    assert has_kind(back, "theme_changed")
 }

@@ -1012,7 +1012,7 @@ priv fn draw_palette(s: State, mut v: ui.View<Msg>) {
         blocks_input: true,
         radius: 12.0 * s.theme.radius,
         bg: .Some(p.surface),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(16.0),
     })
@@ -1105,7 +1105,7 @@ priv fn draw_menu(s: State, mut v: ui.View<Msg>) {
         blocks_input: true,
         radius: 12.0 * s.theme.radius,
         bg: .Some(p.elevated),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(10.0),
     })
@@ -1187,7 +1187,7 @@ priv fn draw_tasks(s: State, mut v: ui.View<Msg>) {
         blocks_input: true,
         radius: 12.0 * s.theme.radius,
         bg: .Some(p.elevated),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(14.0),
     })
@@ -1311,7 +1311,7 @@ priv fn draw_group_draft(s: State, mut v: ui.View<Msg>) {
         blocks_input: true,
         radius: 12.0 * s.theme.radius,
         bg: .Some(p.surface),
-        border_w: 1.0,
+        border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
         pad: ui.Insets.all(18.0),
     })
@@ -1441,7 +1441,7 @@ pub fn draw_banner(s: State, mut v: ui.View<Msg>) {
         let card = v.style(ui.Style {
             radius: 12.0 * s.theme.radius,
             bg: .Some(p.elevated),
-            border_w: 1.0,
+            border_w: bluestar.gui.library.card_border_w(s.theme),
             border: .Some(p.warning),
             pad: ui.Insets.all(12.0),
         })

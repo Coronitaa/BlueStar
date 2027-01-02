@@ -176,6 +176,10 @@ pub enum Msg {
     CreateProfile
     ActivateProfile(str)
     ImportProfile(str)
+    StartRenameProfile(str)
+    RenameProfileNameChanged { value: str }
+    ConfirmRenameProfile
+    CancelRenameProfile
     RefreshProfiles
     UninstallEmulator
     RemoveFixLayer(str)
@@ -247,6 +251,10 @@ pub struct State {
     pub profiles: Vec<ProfileItem> = []
     pub profiles_loaded: bool = false
     pub profile_name_input: str = ""
+    /// Rename draft (vía AU): id being renamed ("" = none) and
+    /// its edited name, seeded from the snapshot row.
+    pub profile_rename_id: str = ""
+    pub profile_rename_input: str = ""
     pub logs: Vec<str> = []
     pub effects: Vec<Effect> = []
     pub notice: str = ""
@@ -1717,6 +1725,18 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         .SetProfiles { items } => {
             s.profiles = items.clone()
             s.profiles_loaded = true
+            if s.profile_rename_id.len() > 0 {
+                let still_there = false
+                for item in s.profiles {
+                    if item.id == s.profile_rename_id {
+                        still_there = true
+                    }
+                }
+                if !still_there {
+                    s.profile_rename_id = ""
+                    s.profile_rename_input = ""
+                }
+            }
             record_effect(
                 mut s,
                 "profile_list",
@@ -1760,6 +1780,44 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         }
         .ImportProfile(id) => {
             profile_host_effect(mut s, "profile_import", id.clone())
+        }
+        .StartRenameProfile(id) => {
+            // Metadata-only write: allowed for the active
+            // profile and while the game runs (create/import
+            // precedent); only the save swap is blocked live.
+            s.profile_rename_id = id.clone()
+            s.profile_rename_input = ""
+            for item in s.profiles {
+                if item.id == id {
+                    s.profile_rename_input = item.name.clone()
+                }
+            }
+        }
+        .RenameProfileNameChanged { value } => {
+            s.profile_rename_input = value.clone()
+        }
+        .ConfirmRenameProfile => {
+            let name = s.profile_rename_input.trim().clone()
+            if s.profile_rename_id.len() == 0 {
+                // Nothing being renamed; ignore.
+            } else if name.len() == 0 {
+                record_effect(
+                    mut s,
+                    "profile_rename",
+                    false,
+                    "profile_name_required",
+                    t_or(s, "String_ReFixRenameProfilePlaceholder", "Profile name..."),
+                )
+            } else {
+                profile_rename_host_effect(
+                    mut s, s.profile_rename_id.clone(), name)
+                s.profile_rename_id = ""
+                s.profile_rename_input = ""
+            }
+        }
+        .CancelRenameProfile => {
+            s.profile_rename_id = ""
+            s.profile_rename_input = ""
         }
         .RefreshProfiles => {
             request_profiles(mut s)
@@ -1965,7 +2023,7 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
     v.col("detail-header", ui.Box { gap: 10.0 }) { mut v =>
         v.row("breadcrumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.button("back", t(s, "String_BackToInstances"), .Back)
+            bluestar.gui.library.themed_button(mut v, s.theme, "back", t(s, "String_BackToInstances"), .Neutral, .Back)
             v.text(
                 "crumb",
                 "${s.record.name} › ${t(s, s.tab.label_key())}",
@@ -2021,23 +2079,18 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
                     .Dark,
                 )
                 v.row("hero-actions", ui.Box { gap: 10.0 }) { mut v =>
-                    ui.kit.button(
-                        mut v,
-                        "primary",
-                        primary_label(s),
-                        ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
-                        .Dark,
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "primary", primary_label(s),
+                        if is_running(s) { .Danger }
+                        else if status(s) == .Ready { .Play }
+                        else { .Primary },
                         .PrimaryAction,
                     )
                     if is_running(s) && s.record.emulator_enabled {
-                        v.button("launch-additional", "+", .LaunchAdditional)
+                        bluestar.gui.library.themed_button(mut v, s.theme, "launch-additional", "+", .Neutral, .LaunchAdditional)
                     }
-                    v.button("open-folder", t(s, "String_ArtworkOpenFolderBtn"), .OpenFolder)
-                    v.button(
-                        "shortcuts",
-                        t(s, "String_CreateShortcutsTooltip"),
-                        .CreateShortcuts,
-                    )
+                    bluestar.gui.library.themed_button(mut v, s.theme, "open-folder", t(s, "String_ArtworkOpenFolderBtn"), .Neutral, .OpenFolder)
+                    bluestar.gui.library.themed_button(mut v, s.theme, "shortcuts", t(s, "String_CreateShortcutsTooltip"), .Neutral, .CreateShortcuts)
                 }
                 if s.notice.len() > 0 {
                     v.text(
@@ -2080,13 +2133,13 @@ priv fn download_card(mut v: ui.View<Msg>, s: State) {
                 )
                 v.row("download-actions", ui.Box { gap: 8.0 }) { mut v =>
                     if found.status.can_pause() && !found.is_canceling {
-                        v.button("dl-pause", t(s, "String_Pause"), .DownloadPause)
+                        bluestar.gui.library.themed_button(mut v, s.theme, "dl-pause", t(s, "String_Pause"), .Neutral, .DownloadPause)
                     }
                     if found.status.can_resume() && !found.is_canceling {
-                        v.button("dl-resume", t(s, "String_Resume"), .DownloadResume)
+                        bluestar.gui.library.themed_button(mut v, s.theme, "dl-resume", t(s, "String_Resume"), .Primary, .DownloadResume)
                     }
                     if found.status.can_cancel() && !found.is_canceling {
-                        v.button("dl-cancel", t(s, "String_Cancel"), .DownloadCancel)
+                        bluestar.gui.library.themed_button(mut v, s.theme, "dl-cancel", t(s, "String_Cancel"), .Danger, .DownloadCancel)
                     }
                     if found.status.can_retry() && !found.is_canceling {
                         v.button(
@@ -2107,8 +2160,9 @@ priv fn rail(mut v: ui.View<Msg>, s: State) {
     v.col("rail", ui.Box { w: .Fixed { pt: 150.0 }, h: .Fill, gap: 8.0, style: style }) { mut v =>
         for tab in visible_tabs(s) {
             let label = t(s, tab.label_key())
-            let marked = if tab == s.tab { "● ${label}" } else { label }
-            v.button("tab-${tab.id()}", marked, .SwitchTab(tab))
+            bluestar.gui.library.nav_button(
+                mut v, s.theme, "tab-${tab.id()}", label, tab == s.tab, .SwitchTab(tab),
+            )
             if tab == .Files && s.record.has_update_available {
                 v.text(
                     "update-dot",
@@ -2297,8 +2351,8 @@ priv fn overview_tab(mut v: ui.View<Msg>, s: State) {
             fact_row(mut v, "Executable", exe)
         }
         v.row("overview-actions", ui.Box { gap: 10.0 }) { mut v =>
-            v.button("store-page", t(s, "String_OverviewStorePageBtn"), .OpenStorePage)
-            v.button("similar", t(s, "String_SimilarGames"), .FindSimilar)
+            bluestar.gui.library.themed_button(mut v, s.theme, "store-page", t(s, "String_OverviewStorePageBtn"), .Neutral, .OpenStorePage)
+            bluestar.gui.library.themed_button(mut v, s.theme, "similar", t(s, "String_SimilarGames"), .Neutral, .FindSimilar)
         }
     }
 }
@@ -2462,6 +2516,35 @@ priv fn profile_host_effect(mut s: State, kind: str, value: str) {
         false,
         "host_required",
         "${value}: ${t_or(s, "String_NotPortedYet", "not executed by the GUI yet; host step required")}",
+    )
+}
+
+/// Efecto host de rename: `value` lleva el nombre nuevo y
+/// `selected[0]` el id (el nombre puede contener cualquier
+/// separador, por eso no se codifica en un solo string).
+priv fn profile_rename_host_effect(
+    mut s: State,
+    profile_id: str,
+    name: str,
+) {
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: "profile_rename",
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: name.clone(),
+        value: name.clone(),
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: [profile_id.clone()],
+    })
+    record_effect(
+        mut s,
+        "profile_rename",
+        false,
+        "host_required",
+        "${name}: ${t_or(s, "String_NotPortedYet", "not executed by the GUI yet; host step required")}",
     )
 }
 
@@ -2708,6 +2791,31 @@ priv fn profiles_section(mut v: ui.View<Msg>, s: State) {
                     }
                     v.text("profile-name-${item.id}", label, v.style(ui.Style {}))
                     v.space()
+                    if s.profile_rename_id == item.id {
+                        v.field(
+                            "profile-rename-name-${item.id}",
+                            t_or(s, "String_ReFixRenameProfilePlaceholder", "Profile name..."),
+                            s.profile_rename_input,
+                            ui.FieldSpec { w: .Fixed { pt: 220.0 } },
+                            |move value| .RenameProfileNameChanged { value: move value },
+                        )
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "profile-rename-save-${item.id}",
+                            t_or(s, "String_Save", "Save"), .Primary,
+                            .ConfirmRenameProfile,
+                        )
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "profile-rename-cancel-${item.id}",
+                            t_or(s, "String_Cancel", "Cancel"), .Neutral,
+                            .CancelRenameProfile,
+                        )
+                    } else {
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "profile-rename-${item.id}",
+                            t_or(s, "String_ReFixRenameProfileBtn", "Rename"), .Neutral,
+                            .StartRenameProfile(item.id.clone()),
+                        )
+                    }
                     if item.importable {
                         v.button(
                             "profile-import-${item.id}",
@@ -2913,7 +3021,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
     ) { mut v =>
         if !s.present {
             v.text("detail-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
-            v.button("back", t(s, "String_BackToInstances"), .Back)
+            bluestar.gui.library.themed_button(mut v, s.theme, "back", t(s, "String_BackToInstances"), .Neutral, .Back)
         } else {
             header(mut v, s)
             if s.webview_open {
@@ -3458,4 +3566,28 @@ test "detail profiles section snapshot and host effects" {
     let sent_create = s.host_effects[s.host_effects.len() - 1].clone()
     assert sent_create.kind == "profile_create" && sent_create.value == "Nuevo"
     assert s.profile_name_input == ""
+    // Rename (vía AU): draft sembrado con el nombre actual,
+    // también en el activo; cancelar no emite efecto.
+    let _ = on(mut s, .StartRenameProfile("p1"))
+    assert s.profile_rename_id == "p1"
+    assert s.profile_rename_input == "Main"
+    let before_cancel = s.host_effects.len()
+    let _ = on(mut s, .CancelRenameProfile)
+    assert s.profile_rename_id == "" && s.host_effects.len() == before_cancel
+    // Confirmar vacío rechaza sin efecto y conserva el draft.
+    let _ = on(mut s, .StartRenameProfile("p2"))
+    let _ = on(mut s, .RenameProfileNameChanged { value: "   " })
+    let refused_rename = on(mut s, .ConfirmRenameProfile)
+    assert !refused_rename.ok
+        && refused_rename.code == "profile_name_required"
+    assert s.host_effects.len() == before_cancel
+    assert s.profile_rename_id == "p2"
+    // Confirmar con nombre emite id en selected y nombre en value.
+    let _ = on(mut s, .RenameProfileNameChanged { value: "Alt | Uno" })
+    let _ = on(mut s, .ConfirmRenameProfile)
+    let sent_rename = s.host_effects[s.host_effects.len() - 1].clone()
+    assert sent_rename.kind == "profile_rename"
+    assert sent_rename.value == "Alt | Uno"
+    assert sent_rename.selected == ["p2"]
+    assert s.profile_rename_id == "" && s.profile_rename_input == ""
 }

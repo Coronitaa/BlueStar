@@ -282,6 +282,12 @@ pub struct Theme {
     pub primary: ui.Color
     pub secondary: ui.Color
     pub radius: f64
+    /// Card border in points (style border factor x2, vía AT)
+    /// and the shell animations flag, synced from Home's theme.
+    pub border_w: f32 = 1.0
+    pub animations: bool = true
+    pub skin_fill: str = "Solid"
+    pub skin_shadow: str = "None"
 }
 
 priv fn hex_digit(raw: u8) -> u64 {
@@ -337,6 +343,10 @@ pub fn resolve_theme(saved_style_id: str, member: bool) -> Theme {
             primary: hex_color(found.primary),
             secondary: hex_color(found.secondary),
             radius: found.radius_tenths.to_f64() / 10.0,
+            border_w: found.border_tenths.to_f32() / 5.0,
+            animations: true,
+            skin_fill: found.skin.fill.clone(),
+            skin_shadow: found.skin.shadow.clone(),
         }
     }
     // Unreachable while classic is in the catalog; keep a sane theme
@@ -352,6 +362,10 @@ pub fn resolve_theme(saved_style_id: str, member: bool) -> Theme {
         primary: hex_color("#1B90FF"),
         secondary: hex_color("#14B8A6"),
         radius: 1.0,
+        border_w: 1.0,
+        animations: true,
+        skin_fill: "Solid",
+        skin_shadow: "None",
     }
 }
 
@@ -1343,7 +1357,7 @@ priv fn tile(
     let focused = s.zone == zone && focus_of(s, zone).index == index
     let style = v.style(ui.Style {
         radius: card_radius(s), bg: .Some(s.theme.surface)
-        border_w: if focused { 3.0 } else { 1.0 }
+        border_w: if focused { 3.0 } else { s.theme.border_w }
         border: .Some(if focused { s.theme.primary } else { t.border })
         pad: ui.Insets.all(8.0), clip_children: true
     })
@@ -1401,9 +1415,27 @@ priv fn hero(mut v: ui.View<Msg>, s: State, height: f32) {
             } else {
                 text(s, "String_BigPicturePlayBtn")
             }
-            ui.kit.button(
-                mut v, "hero-play", label,
-                ui.kit.ButtonStyle { kind: .Primary, size: .Lg }, .Dark,
+            let hero_fill = if s.zone.is_catalog() || game.status == .NotInstalled {
+                s.theme.primary
+            } else {
+                s.theme.secondary
+            }
+            v.button_styled(
+                "hero-play", label,
+                v.style(ui.Style {
+                    radius: card_radius(s),
+                    bg: .Some(hero_fill),
+                    hover_bg: .Some(ui.Color.mix_srgb(hero_fill, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.18)),
+                    pressed_bg: .Some(ui.Color.mix_srgb(hero_fill, s.theme.bg, 0.25)),
+                    color: .Some(ui.Color.srgb(10u8, 18u8, 16u8, 1.0)),
+                    hover_color: .Some(ui.Color.srgb(10u8, 18u8, 16u8, 1.0)),
+                    border_w: s.theme.border_w,
+                    border: .Some(hero_fill),
+                    pad: ui.Insets.xy(20.0, 12.0),
+                    font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD),
+                    animate: s.theme.animations,
+                    transition: if s.theme.animations { .Inherit } else { .Snap },
+                }),
                 .Nav(.Confirm),
             )
         }
@@ -1419,7 +1451,7 @@ priv fn top_tabs(mut v: ui.View<Msg>, s: State) {
             let style = v.style(ui.Style {
                 radius: card_radius(s)
                 bg: .Some(if active { s.theme.surface } else { s.theme.bg })
-                border_w: if active { 2.0 } else { 1.0 }
+                border_w: if active { 2.0 } else { s.theme.border_w }
                 border: .Some(if active { s.theme.primary } else { t.border })
                 pad: ui.Insets.all(10.0)
             })
@@ -1442,7 +1474,7 @@ priv fn action_row(mut v: ui.View<Msg>, s: State, index: u64, label: str, desc: 
     let t = ui.Theme.dark()
     let style = v.style(ui.Style {
         radius: card_radius(s), bg: .Some(s.theme.surface)
-        border_w: if focused { 3.0 } else { 1.0 }
+        border_w: if focused { 3.0 } else { s.theme.border_w }
         border: .Some(if focused { s.theme.primary } else { t.border })
         pad: ui.Insets.all(12.0)
     })
@@ -1459,7 +1491,7 @@ priv fn overlay_content(mut v: ui.View<Msg>, s: State) {
     let t = ui.Theme.dark()
     let panel = v.style(ui.Style {
         radius: card_radius(s) * 1.33, bg: .Some(s.theme.surface)
-        border_w: 1.0, border: .Some(t.border)
+        border_w: s.theme.border_w, border: .Some(t.border)
         pad: ui.Insets.all(20.0)
     })
     v.col("overlay", ui.Box { gap: 12.0, style: panel }) { mut v =>
@@ -1504,7 +1536,7 @@ priv fn overlay_content(mut v: ui.View<Msg>, s: State) {
                             let key_style = v.style(ui.Style {
                                 radius: card_radius(s)
                                 bg: .Some(if focused { s.theme.primary } else { s.theme.bg })
-                                border_w: if focused { 3.0 } else { 1.0 }
+                                border_w: if focused { 3.0 } else { s.theme.border_w }
                                 border: .Some(if focused { s.theme.secondary } else { t.border })
                                 pad: ui.Insets.all(10.0)
                             })
@@ -1574,7 +1606,7 @@ priv fn layout_body(mut v: ui.View<Msg>, s: State) {
                         let focused = focus_of(s, s.zone).index == i
                         let style = v.style(ui.Style {
                             radius: card_radius(s), bg: .Some(s.theme.surface)
-                            border_w: if focused { 3.0 } else { 1.0 }
+                            border_w: if focused { 3.0 } else { s.theme.border_w }
                             border: .Some(if focused { s.theme.primary } else { t.border })
                             pad: ui.Insets.all(10.0)
                         })
@@ -1632,7 +1664,7 @@ priv fn layout_body(mut v: ui.View<Msg>, s: State) {
                 v.space()
                 let dock_style = v.style(ui.Style {
                     radius: card_radius(s) * 1.33, bg: .Some(s.theme.surface)
-                    border_w: 1.0, border: .Some(t.border)
+                    border_w: s.theme.border_w, border: .Some(t.border)
                     pad: ui.Insets.all(14.0)
                 })
                 v.row("dock", ui.Box { gap: 12.0, style: dock_style }) { mut v =>
@@ -1699,7 +1731,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.activity_open {
             let style = v.style(ui.Style {
                 radius: card_radius(s), bg: .Some(s.theme.surface)
-                border_w: 1.0, border: .Some(t.border)
+                border_w: s.theme.border_w, border: .Some(t.border)
                 pad: ui.Insets.all(14.0)
             })
             v.col("activity", ui.Box { gap: 6.0, style: style }) { mut v =>

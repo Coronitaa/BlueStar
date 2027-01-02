@@ -51,21 +51,27 @@
 /// Depot downloads run through the bounded Rust sidecar when
 /// `BLUESTAR_DEPOT_ENGINE` (engine program) is set, or when the
 /// `DepotDownloaderMod[.exe]` sidecar staged beside this
-/// executable exists (the env var always wins): public depots
-/// resolve over the engine's anonymous Steam CM session (PICS, key,
-/// request code, CDN). `BLUESTAR_DEPOT_MANIFEST_FILE` (local
-/// manifest), `DDM_CDN_BASE` (chunk CDN base) and `DDM_DEPOT_KEY`
-/// (depot key) are optional overrides for fixture/LanCache runs.
-/// The key is read here and handed to the supervisor, which puts it
-/// in a 0600 file for the child; it never reaches argv, the child
+/// executable exists (the env var always wins): depots resolve
+/// over the engine's Steam CM session (PICS, key, request code,
+/// CDN), anonymous by default or with the configured account
+/// (settings `steamAccount` / `BLUESTAR_STEAM_ACCOUNT`, username
+/// only; the engine owns password/token/Guard, QR login stays
+/// unimplemented there). `steam login|logout|status` delegate
+/// to the same engine program (`-login-only`/`-logout`/
+/// `-auth-status`); without it they answer honest errors and
+/// never claim authentication or token deletion. Workshop
+/// pubfile downloads share the sidecar. `BLUESTAR_DEPOT_MANIFEST_FILE` (local manifest),
+/// `DDM_CDN_BASE` (chunk CDN base) and `DDM_DEPOT_KEY` (depot
+/// key) are optional overrides for fixture/LanCache runs. The key
+/// is read here and handed to the supervisor, which puts it in a
+/// 0600 file for the child; it never reaches argv, the child
 /// environment or any output. Without an engine program depot
-/// downloads answer `not_ported`; account auth (login/QR) and
-/// Workshop are not ported yet. `BLUESTAR_DEPOT_FFI=1` opts into
-/// the in-process FFI engine instead of the sidecar (same CM
-/// resolution, cooperative cancel/timeout, no kill);
+/// downloads answer `not_ported`. `BLUESTAR_DEPOT_FFI=1` opts
+/// into the in-process FFI engine instead of the sidecar (same
+/// CM resolution, cooperative cancel/timeout, no kill);
 /// `BLUESTAR_DEPOT_BRANCH`, `BLUESTAR_DEPOT_BRANCH_PASSWORD`
-/// (secret, FFI request JSON only) and `BLUESTAR_DEPOT_MANIFEST_ID`
-/// refine that path.
+/// (secret, per-job environment / FFI request JSON) and
+/// `BLUESTAR_DEPOT_MANIFEST_ID` refine that path.
 namespace bluestar
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
@@ -101,6 +107,13 @@ priv fn depot_child_env() -> Vec<str> needs { std.sys.Env } {
         "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "no_proxy",
+        // Engine account contract (vía AS): password/guard only
+        // reach the child when an account is configured (the
+        // supervisor drops them otherwise); session store path
+        // and its default locations travel always.
+        "DDM_PASSWORD", "DDM_PASSWORD_FILE", "DDM_GUARD_CODE",
+        "DDM_SESSION_FILE", "DDM_LOGIN_TIMEOUT_SECS",
+        "XDG_DATA_HOME", "APPDATA",
     ] {
         if env_value(name) is .Some(value) {
             env.push("${name}=${value}")
@@ -607,7 +620,7 @@ priv fn protocol_nxm_outcome(
     route: bluestar.services.protocol_links.ProtocolRoute,
     link: str,
     context: bluestar.cli.Context,
-) -> u8 needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> u8 needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let game_domain = ""
     match route {
         .Nxm { game_domain: domain, mod_id: _, file_id: _ } => {
@@ -1038,6 +1051,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             depot_env: depot_child_env(),
             depot_timeout_ms: env_u64("BLUESTAR_DEPOT_TIMEOUT_MS", 0),
             depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
+            steam_account: env_value("BLUESTAR_STEAM_ACCOUNT"),
+            steam_remember: env_flag("BLUESTAR_STEAM_REMEMBER_PASSWORD"),
             launcher_path: launcher_path.clone(),
         }
         // DepotEngine (vía AA): Live solo con FFI opt-in, NoFfi si
@@ -1204,6 +1219,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         depot_branch: env_value("BLUESTAR_DEPOT_BRANCH"),
         depot_branch_password: env_value("BLUESTAR_DEPOT_BRANCH_PASSWORD"),
         depot_manifest_id: env_u64("BLUESTAR_DEPOT_MANIFEST_ID", 0),
+        steam_account: env_value("BLUESTAR_STEAM_ACCOUNT"),
+        steam_remember: env_flag("BLUESTAR_STEAM_REMEMBER_PASSWORD"),
         blu_membership: resolve_blu(blu_config, now_unix),
         blu_config: blu_config.clone(),
         blu_code_env: env_value("BLUESTAR_BLU_CODE"),

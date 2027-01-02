@@ -44,11 +44,11 @@
 /// engine/FFI/branch facts resolve like the CLI; FFI only runs
 /// with the explicit opt-in (Live layer), otherwise NoFfi.
 /// Shutdown cancels the active download before joining the
-/// executor. Honest gaps: manifest providers are not
-/// orchestrated on this path, a manifest pin or non-public
-/// branch requires FFI (sidecar fails asking for it), the active
-/// queue is memory-only, fresh payloads are vía AB, and
-/// prerequisites have no real system scan yet.
+/// executor. Account/branch facts resolve like the CLI (vía AS:
+/// username from settings/env, per-job branch password from the
+/// install dialog, both engines carry them; QR login stays
+/// unimplemented in the engine). Honest gaps: the active queue
+/// is memory-only and prerequisites have no real system scan yet.
 ///
 /// The Detail WebView panel is hosted here too: Detail records
 /// open/command requests in its state, this host drains them
@@ -132,6 +132,10 @@ pub struct HostFacts {
     pub depot_ffi: bool = false
     pub depot_branch: Option<str> = .None
     pub depot_branch_password: Option<str> = .None
+    /// Steam account username override (`BLUESTAR_STEAM_ACCOUNT`);
+    /// settings `steamAccount` fills the pump host otherwise.
+    pub steam_account: Option<str> = .None
+    pub steam_remember: bool = false
     pub depot_cdn_base: Option<str> = .None
     pub depot_manifest_file: Option<str> = .None
     pub depot_key_hex: Option<str> = .None
@@ -219,6 +223,12 @@ priv fn depot_child_env() -> Vec<str> needs { std.sys.Env } {
         "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "no_proxy",
+        // Engine account contract (vía AS): password/guard only
+        // reach the child when an account is configured (the
+        // supervisor drops them otherwise); session store path
+        // and its default locations travel always.
+        "DDM_PASSWORD", "DDM_PASSWORD_FILE", "DDM_GUARD_CODE",
+        "DDM_SESSION_FILE", "XDG_DATA_HOME", "APPDATA",
     ] {
         if env_value(name) is .Some(value) {
             env.push("${name}=${value}")
@@ -1259,6 +1269,11 @@ priv fn job_request_for_prepared(
         } else {
             .None
         },
+        branch_password: if prepared.download.branch_password.trim().len() > 0 {
+            .Some(prepared.download.branch_password.clone())
+        } else {
+            .None
+        },
     }
 }
 
@@ -1351,7 +1366,7 @@ priv fn execute_install_job(
         warnings.push(warning.code.clone())
     }
     let ffi_note = if prepared.download.requires_ffi && !pump_host.use_ffi {
-        " This plan pins a manifest/branch and needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the download will fail honestly instead of fetching public/latest."
+        " This plan pins a manifest; the sidecar acquires it through the manifest providers before downloading."
     } else {
         ""
     }
@@ -3336,7 +3351,7 @@ pub fn host_pump(box_id: u64) -> u64
                 result.has_profiles = true
                 result.ok = true
             }
-            "profile_create" | "profile_activate" | "profile_import" => {
+            "profile_create" | "profile_activate" | "profile_import" | "profile_rename" => {
                 // Vía AQ: crear/activar/importar perfil ReFix por
                 // el servicio (swap transaccional en activate);
                 // siempre refresca el snapshot al volver.
@@ -3386,6 +3401,28 @@ pub fn host_pump(box_id: u64) -> u64
                                 }
                                 .Err(error) => {
                                     result.notice = "Profile activation failed: ${error.message}"
+                                }
+                            }
+                        } else if effect.kind == "profile_rename" {
+                            // AU: value = new name, selected[0] =
+                            // profile id (names may contain any
+                            // separator, so no packed string).
+                            if effect.selected.len() == 0
+                                || effect.selected[0].trim().len() == 0 {
+                                result.notice = "Profile rename refused: no profile id."
+                            } else {
+                                match (try bluestar.services.emulator_dlc
+                                    .rename_profile(
+                                        separator, root_path,
+                                        effect.selected[0],
+                                        effect.value)) {
+                                    .Ok(_) => {
+                                        result.ok = true
+                                        result.notice = "Profile renamed to '${effect.value}'."
+                                    }
+                                    .Err(error) => {
+                                        result.notice = "Profile rename failed: ${error.message}"
+                                    }
                                 }
                             }
                         } else {
@@ -4373,6 +4410,7 @@ priv fn execute_surface_job(
     secret_store: bluestar.services.secrets.SecretStore,
     bundled_curseforge_key: Option<str>,
     bundled_nexus_key: Option<str>,
+    pump_host: bluestar.services.download_pump.PumpHost,
 ) -> SurfaceResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, bluestar.services.secrets.Dpapi } {
     let effect = job.effect
     let record = job.record
@@ -4390,6 +4428,10 @@ priv fn execute_surface_job(
         extractor_override:
             env_from(env_snapshot, "BLUESTAR_ARCHIVE_EXTRACTOR"),
         staging_root: cache_dir.clone(),
+        depot_engine_path: pump_host.engine_program.clone(),
+        depot_env: pump_host.extra_env.clone(),
+        steam_account: pump_host.steam_account.clone(),
+        steam_remember: pump_host.steam_remember,
     }
     match kind {
         "modpack_save" => {
@@ -4667,7 +4709,7 @@ priv fn execute_surface_job(
             }
         }
         "create_shortcuts" => {
-            create_shortcuts_host(effect, record, separator, steam_root, env_snapshot)
+            create_shortcuts_host(effect, record, separator, steam_root, env_snapshot, app_data)
         }
         "restart_steam" => {
             let program = if steam_root.trim().len() > 0 {
@@ -4816,7 +4858,8 @@ priv fn create_shortcuts_host(
     separator: str,
     steam_root: str,
     env_snapshot: Vec<(str, str)>,
-) -> SurfaceResult needs { std.sys.Fs } {
+    app_data: str,
+) -> SurfaceResult needs { std.sys.Fs, http.Client } {
     let exe = effect.value.clone()
     let name = if effect.path.trim().len() > 0 {
         effect.path.clone()
@@ -4827,6 +4870,7 @@ priv fn create_shortcuts_host(
     let home = env_from(env_snapshot, "HOME") ?? ""
     let created: Vec<str> = []
     let failures: Vec<str> = []
+    let artwork_note = ""
     for destination in effect.destinations {
         match destination {
             "desktop" | "start_menu" => {
@@ -4897,6 +4941,33 @@ priv fn create_shortcuts_host(
                 )
                 if result.success {
                     created.push("steam")
+                    // AU: the GUI executor deploys artwork like
+                    // the CLI -- custom, canonical cache, then
+                    // PICS/CDN -- instead of shortcut-only.
+                    let artwork = bluestar.services.shortcuts
+                        .deploy_shortcut_artwork(
+                            if steam_root.trim().len() > 0 {
+                                .Some(steam_root.clone())
+                            } else {
+                                .None
+                            },
+                            target.shortcut_app_id,
+                            record.app_id,
+                            record.id,
+                            app_data,
+                            separator,
+                            [
+                                (.Header, record.custom_grid_banner_path.clone()),
+                                (.Hero, record.custom_banner_path.clone()),
+                                (.Icon, record.custom_icon_path.clone()),
+                            ],
+                            false,
+                        )
+                    artwork_note = if artwork.deployed_files.len() > 0 {
+                        " Artwork: ${artwork.deployed_files.len()} grid file(s) (${std.text.join(artwork.sources, ", ")})."
+                    } else {
+                        " Artwork: none available locally, in cache or from PICS/CDN."
+                    }
                 } else {
                     failures.push("steam: ${result.message}")
                 }
@@ -4907,12 +4978,12 @@ priv fn create_shortcuts_host(
     if created.len() > 0 && failures.len() == 0 {
         surface_result(
             "create_shortcuts", true, "ok",
-            "Shortcuts created: ${std.text.join(created, ", ")}.",
+            "Shortcuts created: ${std.text.join(created, ", ")}.${artwork_note}",
         )
     } else if created.len() > 0 {
         surface_result(
             "create_shortcuts", false, "partial",
-            "Created ${std.text.join(created, ", ")}; failed: ${std.text.join(failures, "; ")}.",
+            "Created ${std.text.join(created, ", ")}; failed: ${std.text.join(failures, "; ")}.${artwork_note}",
         )
     } else {
         surface_result(
@@ -4926,7 +4997,7 @@ pub fn screen_pump(
     box_id: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, bluestar.services.secrets.Dpapi } {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bool, Option<bluestar.services.host_desktop.UpdateBannerInfo>, str, Option<str>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bool, Option<bluestar.services.host_desktop.UpdateBannerInfo>, str, Option<str>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>, bluestar.services.download_pump.PumpHost)>(box_id, { mut box =>
         let records = std.mem.take(mut box.settings_queue)
         let adds = std.mem.take(mut box.add_queue)
         let loads = std.mem.take(mut box.load_queue)
@@ -4953,7 +5024,7 @@ pub fn screen_pump(
             update_install, box.update_retained.clone(),
             box.self_path.clone(), box.appimage_path.clone(),
             box.secret_store.clone(), box.bundled_curseforge_key.clone(),
-            box.bundled_nexus_key.clone())
+            box.bundled_nexus_key.clone(), box.pump_host.clone())
     }) {
         .Some(values) => values
         .None => return 0
@@ -4962,7 +5033,7 @@ pub fn screen_pump(
         separator, fixtures, cooldown_until, surface_jobs, update_queued,
         membership, steam_root, env_snapshot, update_install,
         update_retained, self_path, appimage_path, secret_store,
-        bundled_curseforge_key, bundled_nexus_key) = job
+        bundled_curseforge_key, bundled_nexus_key, pump_host) = job
     let done = records.len() + adds.len()
         + (if loads.len() > 0 { 1 } else { 0 })
         + (if details.len() > 0 { 1 } else { 0 }) + covers.len()
@@ -5101,7 +5172,7 @@ pub fn screen_pump(
         surface_results.push(execute_surface_job(
             surface_job, app_data, cache_dir, separator, membership,
             steam_root, env_snapshot, secret_store,
-            bundled_curseforge_key, bundled_nexus_key,
+            bundled_curseforge_key, bundled_nexus_key, pump_host,
         ))
     }
     // Vía U: real install-channel detection drives the check
@@ -6437,7 +6508,7 @@ priv fn ipc_install_nxm(
     link: str,
     now_unix: i64,
 ) -> str needs {
-    std.sys.Fs, std.sys.Process, http.Client,
+    std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock,
     bluestar.services.secrets.Dpapi,
 } {
     let instances_root = "${app_data}${separator}instances"
@@ -6615,6 +6686,8 @@ pub fn run(
     let host_depot_env = host.depot_env.clone()
     let host_depot_timeout = host.depot_timeout_ms
     let host_depot_grace = host.depot_cancel_grace_ms
+    let host_steam_account = host.steam_account.clone()
+    let host_steam_remember = host.steam_remember
     let host_launcher_path = host.launcher_path.clone()
     let state = initial_state_host(host)
     // IPC de protocolos (vía AP): el entry ya adquirió la
@@ -6704,6 +6777,8 @@ pub fn run(
             extra_env: host_depot_env,
             timeout_ms: host_depot_timeout,
             cancel_grace_ms: host_depot_grace,
+            steam_account: host_steam_account,
+            steam_remember: host_steam_remember,
             depotbox_api_key: depotbox_key.clone(),
             hubcap_api_key: env_value("BLUESTAR_HUBCAP_API_KEY"),
         },
@@ -6874,6 +6949,10 @@ pub fn run(
             true
         })
         let scene = ui.Scene.new<bluestar.gui.home.Msg>(1180.0, 760.0)
+        // Vía AT: animations_enabled as the scene motion
+        // preference (draw also gates animate/fade per style so
+        // toggling it live works without recreating the scene).
+        scene.prefer(bluestar.gui.library.motion_pref(state.theme))
         scope {
             // Executor task: supervised sessions run here, off the
             // UI loop, one at a time. Closing the window asks it to
@@ -7138,6 +7217,8 @@ pub fn main() -> u8 needs {
         depot_env: depot_child_env(),
         depot_timeout_ms: env_u64("BLUESTAR_DEPOT_TIMEOUT_MS", 0),
         depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
+        steam_account: env_value("BLUESTAR_STEAM_ACCOUNT"),
+        steam_remember: env_flag("BLUESTAR_STEAM_REMEMBER_PASSWORD"),
         launcher_path: bluestar.services.shortcuts.resolve_launcher_path(
             bluestar.services.shortcuts.LauncherPathFacts {
                 appimage: appimage.clone(),

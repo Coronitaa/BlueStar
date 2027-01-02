@@ -154,6 +154,11 @@ pub struct InstallState {
     pub advanced: bool = false
     pub version_mode: str = "latest"
     pub branch: str = "public"
+    /// Per-job branch password (vía AS): dialog memory only,
+    /// never persisted, logged or snapshotted. The `ui` kit has
+    /// no masked field, so it is visible while typing, like the
+    /// personal API key fields.
+    pub branch_password: str = ""
     pub build_id: str = ""
     pub manifest_inputs: Vec<ManifestInput> = []
     pub username: str = ""
@@ -196,6 +201,10 @@ pub struct InstallPlan {
     pub disclaimer_accepted: bool = false
     pub version_mode: str = "latest"
     pub branch: str = "public"
+    /// Per-job branch password (vía AS): rides the plan in
+    /// memory to the pump job only; `prepare_install` never
+    /// writes it to the record or any file.
+    pub branch_password: str = ""
     pub build_id: str = ""
     pub manifest_map: Vec<ManifestInput> = []
     pub username: str = ""
@@ -349,8 +358,9 @@ pub enum Msg {
         eta: i64
         phase: str
     }
-    /// Campo de texto del install: `path`/`branch`/`build_id`/
-    /// `username`/`steam_id`/`manifest:<depot_id>`.
+    /// Campo de texto del install: `path`/`branch`/
+    /// `branch_password`/`build_id`/`username`/`steam_id`/
+    /// `manifest:<depot_id>`.
     InstallText { field: str, value: str }
     ToggleAdvanced
     /// SteamID aleatorio determinístico desde semilla del host.
@@ -1173,6 +1183,11 @@ pub fn install_plan_from_dialog(d: Dialog) -> InstallPlan {
         disclaimer_accepted: d.disclaimer_accepted || d.checkbox_checked,
         version_mode: version_mode.clone(),
         branch: branch.clone(),
+        branch_password: if branch != "public" {
+            d.install.branch_password.clone()
+        } else {
+            ""
+        },
         build_id: if version_mode == "custom" || version_mode == "recommended" {
             d.install.build_id.trim()
         } else {
@@ -1384,6 +1399,7 @@ priv fn focus_ids(d: Dialog) -> Vec<str> {
             }
             if d.install.version_mode == "custom" {
                 ids.push("text:branch")
+                ids.push("text:branch_password")
                 ids.push("text:build_id")
                 for input in d.install.manifest_inputs {
                     ids.push("text:manifest:${input.depot_id}")
@@ -2190,6 +2206,8 @@ priv fn install_text(mut s: State, field: str, value: str) {
         s.stack[index].input_value = value.clone()
     } else if field == "branch" {
         s.stack[index].install.branch = value.clone()
+    } else if field == "branch_password" {
+        s.stack[index].install.branch_password = value.clone()
     } else if field == "build_id" {
         s.stack[index].install.build_id = value.clone()
     } else if field == "username" {
@@ -2765,7 +2783,7 @@ priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
                 overlay: true,
                 blocks_input: false,
                 radius: 12.0 * s.theme.radius,
-                border_w: 1.0,
+                border_w: bluestar.gui.library.card_border_w(s.theme),
                 border: .Some(accent),
                 pad: ui.Insets.all(10.0),
             })
@@ -3021,6 +3039,11 @@ priv fn draw_install_body(
                 s, focused, "branch",
                 "String_InstallModalCustomBranchLabel", "Branch",
                 d.install.branch, mut v,
+            )
+            draw_install_field(
+                s, focused, "branch_password",
+                "", "Branch password (protected branches; never saved)",
+                d.install.branch_password, mut v,
             )
             draw_install_field(
                 s, focused, "build_id",
@@ -3672,6 +3695,7 @@ test "dialogs install advanced custom branch build manifest identity shortcuts f
     let custom = item_index(s, "version", "custom")
     let _ = on(mut s, .SelectItem(custom))
     let _ = on(mut s, .InstallText { field: "branch", value: "beta" })
+    let _ = on(mut s, .InstallText { field: "branch_password", value: "branch-secret-1" })
     let _ = on(mut s, .InstallText { field: "build_id", value: "12345" })
     // Manifiesto corto: avisa en render, no bloquea, queda en plan.
     let _ = on(mut s, .InstallText { field: "manifest:100", value: "123" })
@@ -3706,6 +3730,8 @@ test "dialogs install advanced custom branch build manifest identity shortcuts f
         plan = p.clone()
     }
     assert plan.version_mode == "custom" && plan.branch == "beta"
+    // Vía AS: the per-job branch password rides the plan in memory.
+    assert plan.branch_password == "branch-secret-1"
     assert plan.build_id == "12345"
     assert plan.pin_build && plan.disable_update_checks
     assert plan.manifest_map.len() == 3

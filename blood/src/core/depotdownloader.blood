@@ -2,8 +2,11 @@
 /// construction as data. Ported from `ManifestSizeCalculator` and
 /// `DepotInfo` (Infrastructure/Core) and the argument strings built by
 /// `WorkshopService` / `DepotDownloaderHost`. Nothing here executes a
-/// process or speaks the Steam protocol; the download engine itself is not
-/// ported yet, so these values are what a future engine consumes.
+/// process or speaks the Steam protocol; the Rust depot engine
+/// (`depot_sidecar` / `depot_ffi`) consumes these argument shapes.
+/// Secrets never appear here: account and branch passwords travel by
+/// environment/file to the engine child (or in-process FFI JSON),
+/// never as an argument value.
 namespace bluestar.core.depotdownloader
 
 /// One file entry of a depot manifest: uncompressed size plus the
@@ -121,18 +124,35 @@ pub const HOST_SWITCH: str = "--depotdownloader"
 
 /// Arguments for downloading a Workshop published file, as data:
 /// `-app <appId> -pubfile <publishedFileId> -dir <dir>` plus
-/// `-depotkeys <file>` when a depot key file is passed. This is the exact
-/// argument set `WorkshopService` builds today.
+/// `-depotkeys <file>` when a depot key file is passed and
+/// `-username <account>` when a Steam account is configured (vía
+/// AS: the engine resolves the item over that account's CM session;
+/// `None`/blank stays anonymous, the default). The account password
+/// is never an argument: the engine reads it from its environment
+/// (`DDM_PASSWORD` / `DDM_PASSWORD_FILE`), a saved refresh token,
+/// or its own prompt. This is the argument set `WorkshopService`
+/// builds, extended with the account the engine now supports.
 pub fn pubfile_args(
     app_id: u64,
     published_file_id: u64,
     dir: str,
     depot_keys_file: Option<str>,
+    username: Option<str>,
 ) -> Vec<str> {
-    let args: Vec<str> = ["-app", "${app_id}", "-pubfile", "${published_file_id}", "-dir", dir.clone()]
+    // app_id 0 omits `-app`: the engine takes the consumer app
+    // from the item itself.
+    let args: Vec<str> = if app_id > 0 {
+        ["-app", "${app_id}", "-pubfile", "${published_file_id}", "-dir", dir.clone()]
+    } else {
+        ["-pubfile", "${published_file_id}", "-dir", dir.clone()]
+    }
     if depot_keys_file is .Some(file) {
         args.push("-depotkeys")
         args.push(file.clone())
+    }
+    if username is .Some(account) && account.trim().len() > 0 {
+        args.push("-username")
+        args.push(account.trim().clone())
     }
     move args
 }
@@ -147,11 +167,14 @@ pub struct DepotRequest {
     pub dir: str
     pub depot_keys_file: Option<str>
     pub username: Option<str>
+    /// Branch name; `None`/blank/`public` is the engine default.
+    /// The branch password is not a field (see above).
+    pub branch: Option<str> = .None
 }
 
 /// Arguments for a depot download, as data, in the upstream
 /// DepotDownloader flag spelling (`-app`, `-depot`, `-manifest`, `-dir`,
-/// `-depotkeys`, `-username`). BlueStar currently downloads depots through
+/// `-depotkeys`, `-username`, `-branch`). BlueStar downloads depots through
 /// the in-process engine; this is the argument form the hosted
 /// `--depotdownloader` mode receives when a depot job runs out of process.
 pub fn depot_args(request: DepotRequest) -> Vec<str> {
@@ -170,9 +193,14 @@ pub fn depot_args(request: DepotRequest) -> Vec<str> {
         args.push("-depotkeys")
         args.push(file.clone())
     }
-    if request.username is .Some(username) {
+    if request.username is .Some(username) && username.trim().len() > 0 {
         args.push("-username")
-        args.push(username.clone())
+        args.push(username.trim().clone())
+    }
+    if request.branch is .Some(branch) && branch.trim().len() > 0
+        && branch.trim() != "public" {
+        args.push("-branch")
+        args.push(branch.trim().clone())
     }
     move args
 }
@@ -247,12 +275,20 @@ test "format_bytes thresholds" {
 }
 
 test "pubfile arguments match the workshop download" {
-    let args = pubfile_args(4000, 123456789, "D:/mods", .None)
+    let args = pubfile_args(4000, 123456789, "D:/mods", .None, .None)
     assert args.len() == 6
     assert join_args(args) == "-app 4000 -pubfile 123456789 -dir D:/mods"
-    let with_keys = pubfile_args(4000, 1, "/tmp/staging folder", .Some("/tmp/keys.txt"))
+    let with_keys = pubfile_args(4000, 1, "/tmp/staging folder", .Some("/tmp/keys.txt"), .None)
     assert join_args(with_keys) ==
         "-app 4000 -pubfile 1 -dir \"/tmp/staging folder\" -depotkeys /tmp/keys.txt"
+    // Vía AS: a configured account rides as -username (never a
+    // password); blank stays anonymous.
+    let with_account = pubfile_args(4000, 1, "/tmp/mods", .None, .Some(" someuser "))
+    assert join_args(with_account) ==
+        "-app 4000 -pubfile 1 -dir /tmp/mods -username someuser"
+    assert pubfile_args(4000, 1, "/tmp/mods", .None, .Some("  ")).len() == 6
+    assert join_args(pubfile_args(0, 1, "/tmp/mods", .None, .None))
+        == "-pubfile 1 -dir /tmp/mods"
 }
 
 test "depot arguments and host switch" {
@@ -279,4 +315,11 @@ test "depot arguments and host switch" {
     }
     assert join_args(depot_args(anonymous)) ==
         "-app 730 -dir /games/cs2 -depotkeys /tmp/depotkeys.txt -username someone"
+    // Vía AS: a non-public branch rides as -branch; public/blank
+    // is the engine default and stays out of argv.
+    anonymous.branch = .Some("beta")
+    assert join_args(depot_args(anonymous)) ==
+        "-app 730 -dir /games/cs2 -depotkeys /tmp/depotkeys.txt -username someone -branch beta"
+    anonymous.branch = .Some("public")
+    assert !depot_args(anonymous).contains("-branch")
 }

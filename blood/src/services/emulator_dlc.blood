@@ -1877,6 +1877,26 @@ pub fn create_profile(
     }
 }
 
+/// Renames a profile (vía AU surface for the suite-layer
+/// `rename_profile`, which had no caller): patches only `Name`
+/// in `Profiles/<id>/profile.ini`, preserving id, directory,
+/// SteamID, `LastUsed` and unknown keys. Safe for the active
+/// profile -- every pointer references the id, not the name.
+pub fn rename_profile(
+    separator: str,
+    root: str,
+    profile_id: str,
+    new_name: str,
+) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let result = try bluestar.services.refix_suite.rename_profile(
+        separator, root, profile_id, new_name,
+    )
+    match result {
+        .Ok(_) => {}
+        .Err(error) => fail suite_error(error)
+    }
+}
+
 /// Activates a profile for one instance (`SetActiveProfileForGameAsync`):
 /// transactional save swap per matching label, `saves.ini`
 /// owners, `profiles.ini` `[LastProfile]` exe keys and the

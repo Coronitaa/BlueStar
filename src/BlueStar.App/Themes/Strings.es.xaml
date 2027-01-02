@@ -1965,6 +1965,8 @@
     <sys:String x:Key="String_ReFixBackupZipBtn">Copia ZIP</sys:String>
     <sys:String x:Key="String_ReFixNewProfilePlaceholder">Nombre del nuevo perfil...</sys:String>
     <sys:String x:Key="String_ReFixCreateProfileBtn">Crear perfil</sys:String>
+    <sys:String x:Key="String_ReFixRenameProfileBtn">Renombrar</sys:String>
+    <sys:String x:Key="String_ReFixRenameProfilePlaceholder">Nombre del perfil...</sys:String>
     <sys:String x:Key="String_ReFixRestoreZipBtn">Restaurar ZIP</sys:String>
     <sys:String x:Key="String_ReFixSyncLastFormat">Sincronizado · {0}</sys:String>
     <sys:String x:Key="String_ReFixSyncLocalOnly">Perfil local</sys:String>
