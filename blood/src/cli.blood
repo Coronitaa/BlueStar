@@ -2485,7 +2485,8 @@ priv fn run_cli_post_steps(
         }
     }
     post.prereq_consent_given = false
-    post.spanish = bluestar.storage.settings_language(settings) == "es"
+    post.spanish = bluestar.i18n.localization.normalize_language(
+        bluestar.storage.settings_language(settings)) == "es"
     post.engine_type = match instance.engine {
         .Some(engine) => engine.name.clone()
         .None => ""

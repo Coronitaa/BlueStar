@@ -99,7 +99,7 @@ consumidores, no de su código.
 | BigPicture | ventana 3.451 + VM 3.338, 5 layouts, OSK, power menu | verificado headless (vía I: 5 layouts + gamepad físico, FakeShell/fixtures) | UI completa en `blood/src/gui/bigpicture.blood` sobre la lógica pura de `core/bigpicture.blood`: 5 layouts distinguibles (Horizon hero+drawer, Steam editorial+modal, Inline shelf+modal, Spotlight minimal+bottom sheet, Dock hero+dock), zonas Recent/Installed/PopularNew/Catalog con foco visible, navegación gamepad/teclado/mouse (d-pad/flechas, LB/RB o Tab/Shift+Tab zonas, A/Enter, B/Esc, X drawer, Y OSK, Start power), OSK 4×10 exacto del .NET, power menu con hold 1500 ms/drain 350 ms, i18n `String_BigPicture*` EN/ES y tema classic+BLU con gate; acciones salientes como `Effect` para el host (nada se ejecuta). Gamepad físico en `blood/src/platform/gamepad.blood`: evdev Linux (enumeración sysfs, clasificación/exclusiones, decoder `input_event`, hotplug, merge) y XInput Windows por FFI (`XInputGetState`, delay-load `xinput1_4.dll` en `package.blood`), máquina de estados con números .NET exactos (deadzone 18000/12500, trigger 140, repeat 310/155 ms, activity 120 ms, hold Back/Guide 1000 ms) y adaptador `msg_for_event` evento físico→`Msg`. Vía AC: alcanzable desde Home (nav/palette, full-screen), datos reales biblioteca/catálogo con caps por zona, efectos ejecutados/ruteados por Home+host y coordinador gamepad (evdev Linux / XInput Windows `shareable`, mailbox, tick 50 ms con `StepHold`, hold fuera abre BigPicture). Artwork real en tiles+hero desde AF-3 (`Fixture.cover_image` proyectado desde la caché de portadas de Home para poseídos y `AppMeta` de Explore para catálogo, refresh si aterriza con la pantalla abierta; hue/iniciales solo sin artwork). Brechas: shutdown no ejecutado (notice honesto), render real wgpu/Windows sin verificar, gamepad real sin probar en hardware (permisos `/dev/input`, rangos `EVIOCGABS` sin ioctl), link/runtime XInput sin verificar en Windows real, WinMM no portado (DualSense/Pro sin wrapper XInput invisibles en Windows; en Linux entran por evdev), vibración/LED/batería fuera de contrato |
 | Head Linux (Avalonia beta) | 631 líneas C# + ~148 AXAML | pendiente | Referencia de superficie Linux actual; en Blood es el mismo binario que Windows |
 | WebView2 (Steam store/sesión, Workshop, Nexus) | App Services + vistas, 6 elementos en 5 vistas | puente FFI implementado (vía N, headless/stub verificado; runtime real sin verificar) | «na, deja el webview2» (Valen, 2026-12-31): descartados híbrido APIs+navegador externo y CEF. Vía N: contrato puro + política en `blood/src/platform/webview.blood` (superficies store/workshop/nexus/mod_page, allowlist Nexus, captura `nxm://` sin token + URL manual, rewrite `nmm=1→0`, mod page fija tras carga, args livianos y trackers .NET, JS bridge `window.BlueStar.postMessage`, slow-download, config/command/event JSON, servicio `WebViewHost` Live/NoWebView, callback a box compartida) y shim C propio en `blood/native/webview/` compilado por Blood vía `c_sources`: WebView2 COM en Windows (loader dinámico, Evergreen o Fixed `WebView2Runtime`, perfil compartido `webview`, settings/trackers 204, descargas, cookies, low-memory) y WebKitGTK 6.0 en Linux (NetworkSession persistente, decide-policy, descargas, bridge), stub honesto si faltan headers/runtime; doc `docs/WEBVIEW2_BRIDGE.md`, scripts `blood/tools/build-webview-native.{sh,ps1}` (NuGet WebView2 1.0.2903.40 pineado, header/loader nunca commiteados). GUI: Detail sustituye el stub `webview2_host_required` por panel store/workshop/nexus/mod page con gate BLU en mods, slot `View.surface`, back/forward/reload/close, tick de poll y tarea webview dedicada que serializa FFI (mailbox Elm↔tarea); fallback `WebView unavailable` honesto sin runtime. Evidencia VM: check ok, suite 456/456, lint exit 0 solo advices, IR linux-arm64/windows-x64 278 shards c/u, shim stub/Linux/Windows TU compila `-Wall -Wextra -Werror` cayendo a stub (sin headers WebKitGTK ni WebView2.h en VM) con los 8 símbolos. Brechas: build+run real Windows (COM) y Linux (WebKitGTK dev) sin verificar; embedding dentro de la ventana Blood bloqueado porque `ui` no expone HWND/superficie nativa (ventana propia del shim; child ya soportado si llega HWND); import de cookies Steam portado en vía AF-2 (entrada 40; runtime Windows real sin verificar, v20 app-bound fuera); ACL AppContainer del Fixed Runtime queda paso de packaging; Home/Explore store y ModBrowser completo fuera de esta vía (Detail sí) |
-| Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.230 claves ×2 | verificado (datos/writer/i18n, vía E) | Writer `settings.json` byte-compatible por parcheo de spans (secretos/desconocidos preservados, atómico tmp+rename, corrupto no se pisa —divergencia deliberada), migraciones LoadSettings puras, CLI `settings get/set` whitelist .NET (secretos nunca por argv) + `--dry-run`. Apariencia como datos: 26 estilos/9 layouts/11 colores/16 presets/6 secciones con gate BLU y efectivos Free. i18n: 2.230 claves EN/ES con paridad total de claves y placeholders (2.209 antes de vía AW, que sumó 21 de notices del host), lookup/fallback/formato `string.Format` subconjunto, generador reproducible `blood/tools/generate_i18n.py`. Filas de claves personales CurseForge/Nexus/Steam en Advanced (vía W): solo estado configurada + fuente efectiva (`personal`/`env`/`bundled`/`none`), editor inline con draft vacío que se descarta al guardar/cancelar/cambiar de sección, guardar/borrar como efectos host a secure storage y estado que recién cambia cuando el host confirma; el valor nunca vuelve a pantalla, no va a `settings.json` ni a logs (el log de efectos lo saltea y Home lo limpia al encolar). Brechas: aplicación visual sin GUI, persistencia de idioma/LanguageChanged, serialización fresca sin original pierde valores secretos (solo flags en record), campo de clave enmascarado propio desde vía AW (entrada 66; caret/undo degradados al insertar en el medio), guardar en Windows usa DPAPI CurrentUser (vía X, blob `.dat` compatible .NET; runtime Windows sin verificar) |
+| Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.440 claves ×2 | verificado (datos/writer/i18n, vía E) | Writer `settings.json` byte-compatible por parcheo de spans (secretos/desconocidos preservados, atómico tmp+rename, corrupto no se pisa —divergencia deliberada), migraciones LoadSettings puras, CLI `settings get/set` whitelist .NET (secretos nunca por argv) + `--dry-run`. Apariencia como datos: 26 estilos/9 layouts/11 colores/16 presets/6 secciones con gate BLU y efectivos Free. i18n: 2.440 claves EN/ES con paridad total de claves y placeholders (2.209 antes de vía AW, que sumó 21 de notices del host; vía AZ sumó 210 de notices de servicios/host), lookup/fallback/formato `string.Format` subconjunto, generador reproducible `blood/tools/generate_i18n.py`. Filas de claves personales CurseForge/Nexus/Steam en Advanced (vía W): solo estado configurada + fuente efectiva (`personal`/`env`/`bundled`/`none`), editor inline con draft vacío que se descarta al guardar/cancelar/cambiar de sección, guardar/borrar como efectos host a secure storage y estado que recién cambia cuando el host confirma; el valor nunca vuelve a pantalla, no va a `settings.json` ni a logs (el log de efectos lo saltea y Home lo limpia al encolar). Brechas: aplicación visual sin GUI, persistencia de idioma/LanguageChanged, serialización fresca sin original pierde valores secretos (solo flags en record), campo de clave enmascarado propio desde vía AW (entrada 66; caret/undo degradados al insertar en el medio), guardar en Windows usa DPAPI CurrentUser (vía X, blob `.dat` compatible .NET; runtime Windows sin verificar) |
 | Secretos (DPAPI, keyring Linux, `bluestar.dat`) | `SecureStorage`, `LinuxSecureStorage`, `BundledSecrets` | verificado parcial (vía E) | `blood/src/services/secrets.blood`: keyring Linux vía secret-tool (argv/stdin .NET), fallback archivo AEAD ChaCha20-Poly1305 0600 clave HKDF de machine-id con warning (no equivale DPAPI/keyring: machine-id es world-readable), plano solo opt-in, `bluestar.dat` AES-256-CBC+HMAC descifrado tras MAC (fixture openssl + vector FIPS), machine-id Linux /etc/machine-id y parser SMBIOS. Claves personales (vía W, `blood/src/services/personal_keys.blood`): CurseForge/Nexus/Steam bajo `mod_api_key_<provider>` solo en secure storage (keyring vía `secret-tool` con el valor por stdin, o archivo AEAD 0600; nunca `settings.json`, argv, logs ni errores con el valor), resolución personal > entorno (`BLUESTAR_CURSEFORGE_API_KEY`/`BLUESTAR_NEXUSMODS_API_KEY`/`BLUESTAR_STEAM_API_KEY`) > bundled (Steam sin bundled: la clave es de la cuenta del usuario y no se embarca ninguna), placeholder/blancos como ausentes y flags legacy `*_configured` sin tocar. DPAPI Windows (vía X): shim C propio `blood/native/dpapi/` CryptProtectData/CryptUnprotectData CurrentUser + CRYPTPROTECT_UI_FORBIDDEN, sin entropía como .NET, blob crudo en `<hash>.dat` intercambiable con SecureStorage .NET, seam `Dpapi` Live/NoDpapi, guardar en Windows ya no falla cerrado y sin shim sigue sin degradar a plano (`dpapi_unavailable`). Brechas: build+run Windows real del shim sin verificar (stub/IR + fixture en VM; tu prueba con clave real pendiente), clave bundled es del build, sin verificar en vivo con claves reales ni contra un keyring real (fixtures AEAD/stub) |
 | Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | verificado (parsers vía B + shortcuts VDF vía A) | Vía B: `blood/src/launcher/steam_local.blood`: parser VDF, registry.vdf (Pid/ActiveUser/AutoLoginUser, claves sensibles descartadas), libraryfolders + appmanifest → biblioteca/is_installed. Vía A: `shortcuts.vdf` binario byte-idéntico con upsert multi-perfil preservando appid/LastPlayTime/tags (ver Shortcuts). Brechas: registry Windows real, sesión/token (nunca expuesto), doctor Steam sin cablear, .lnk COM pendiente |
 | Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | verificado (scan real, vía AF-1; runtime Windows sin verificar) | `blood/src/launcher/engine.blood` detección por marcas en el orden .NET + primary executable; `prerequisites.blood` modelo/detección por hechos + LinuxRequirements puro. Vía AF-1: `services/prereq_host.blood` recolecta hechos reales — Windows: registro (vista 64-bit, shim C `native/prereq/` con WinVerifyTrust) + fallback de archivos System32/SysWOW64/app/portable, carpetas dotnet 8.* y WebView2 versionado, igual que `DetectInstalled` .NET; Linux: glibc desde banner de libc, python3 en PATH, userns por sysctls /proc, Vulkan y loader 32-bit en disco. Instaladores reconocidos se ejecutan (descarga oficial HTTPS o interno/bundleado, firma Authenticode obligatoria, exit codes .NET o re-scan; desconocidos solo con consentimiento explícito e interactivos, install-all los saltea). CLI `prerequisites check` real en Linux y Windows; Detail y post-pasos del plan escanean de verdad (fuera de Windows: solo bundleados, parcial honesto). Brechas: runtime Windows/arm64 del shim e instaladores sin verificar en VM, sin verb `runas` (elevación = UAC del instalador), hechos de binario (PE arch, Unity FileVersion) y hardware |
@@ -195,7 +195,9 @@ suite 756/756, entrada 64). Vías AV/AW/AX (entradas 65-67,
 sobre `9b3d210`): login QR, delete de perfil GUI+CLI con
 campos enmascarados y notices del host por i18n, y release
 prep (notas borrador + checklist de corte, sin publicar);
-87 comandos, 2.230 claves ×2. Los «gaps chicos» de arriba
+87 comandos, 2.230 claves ×2. Vía AZ (entrada 69, sobre
+`d8683c3`): notices de servicios/host por i18n, 2.440
+claves ×2. Los «gaps chicos» de arriba
 (Play/Kill sobre la card enfocada, ToggleLanguage sin persistir,
 `engine detect` con facts vacíos, playtime sin checkpoint,
 `already_running` fijo, `--desktop` CLI `lnk_not_ported`,
@@ -2378,3 +2380,63 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     BLU en Linux, firma/MSIX/Store, activar CI) según
     `docs/CUTOVER_CHECKLIST.md`; CI diseñada sin activar en
     `docs/ci/` y checklist en `docs/WINDOWS_TEST_CHECKLIST.md`.
+
+69. Vía AZ notices de servicios i18n (2027-01-02, sobre
+    `d8683c3`): cierra la brecha de AW (notices nacidos en
+    servicios en inglés) sin tocar servicios ni CLI.
+    `notice_in(language, …)` generaliza `host_notice` para
+    callers con idioma en mano (Elm, snapshots de pumps) y
+    `service_notice(language, code, message)` localiza por
+    el `code` estable que los servicios ya devolvían:
+    códigos estáticos (blu_required, api_key_required,
+    offline, rate_limited, steam_auth_required,
+    not_cancelable, unsupported_loader, paused/resumed/
+    queued/completed, …) con frase completa localizada, y
+    códigos con detalle dinámico (io_error, invalid_archive,
+    download_failed, dependency_*, unsafe_path, installed/
+    deployed, …) con marco localizado y el `message` inglés
+    como detalle `{0}` (rutas/conteos/errores del SO siguen
+    en inglés dentro del marco: los servicios no devuelven
+    args estructurados); código desconocido y `ok` pasan el
+    mensaje tal cual. Cableado en los puntos de
+    estrangulamiento: loader/fix/catalog_sync/update/pump
+    commands, surfaces al construir el resultado
+    (browser/manual/modpacks), warnings de plan y resumen
+    de post-steps construido desde `outcome.steps` con
+    `service_notice` por paso fallido/parcial (el
+    `outcome_summary` del servicio queda inglés para el
+    JSON del CLI). Además los 143 sitios con literal inglés
+    en `gui/main.blood` pasan a claves `String_Host*`:
+    launch, install/post-steps, downloads, host_pump
+    (instancia/settings/mods/DLC/emulador/prereqs/loader/
+    fix/voto), surfaces/modpacks/shortcuts, screen/explore/
+    update, protocolo/IPC y WebView, con plumbing de idioma
+    desde `box.current_settings` en download_post_pump,
+    screen_pump, ipc_pump y webview_pump_once, y parámetro
+    `language` en execute_surface_job/create_shortcuts_host/
+    ipc_install_nxm. 210 claves nuevas EN/ES en los XAML
+    (2.230 → 2.440×2, tablas regeneradas, conteo del test
+    i18n actualizado). Bug `box_spanish` corregido en los
+    tres sitios (`gui/main.blood` ×2, `cli.blood`): comparaba
+    exacto contra `"es"` y un `es-419` guardado caía a
+    inglés en prereqs/perfiles/post-steps; ahora normaliza
+    como las tablas. Test nuevo de `service_notice`/
+    `notice_in` (estático, detalle, desconocido, es-419);
+    tres asserts GUI que esperaban el literal inglés aceptan
+    el texto localizado (fixture en español). Evidencia con
+    toolchain 0.0.29: `blood check` ok, suite completa
+    759/759 (758 base + 1 nuevo de
+    service_notice; primera corrida 756/759 por tres
+    asserts que esperaban el literal inglés, corregidos y
+    focalizados 3/3 antes de la re-corrida entera verde), `blood lint` exit 0 con 607 advices y
+    0 warnings, IR linux-arm64 y windows-x64 de 278 shards
+    cada uno (el primer IR Windows murió por `/tmp` lleno;
+    re-corrido en workspace). Brechas honestas: detalle
+    dinámico de servicios sigue en inglés dentro del marco
+    localizado (sin args estructurados en origen);
+    `outcome.error`/`plan.notice` de launch y
+    `found.error` de descarga viajan sin código y quedan
+    textuales; notices de status/logs WebView y el head
+    standalone (sin settings cargados) quedan fuera;
+    verificación Windows/arm64 real pendiente de CI y
+    prueba física, como el resto del bloque.
