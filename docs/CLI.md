@@ -11,9 +11,10 @@ BlueStar cli                 start the interactive REPL
 BlueStar --cli ...           same as `cli`
 ```
 
-On Windows, run it from a terminal; the GUI executable attaches to the
-parent console in CLI mode. Because `BlueStar.exe` is a Windows GUI-subsystem
-binary (`WinExe`), pipe stdout in PowerShell (for example
+On Windows, run it from a terminal. Whether the Blood binary attaches to
+the parent console in CLI mode and behaves as a GUI-subsystem (`WinExe`)
+binary is still pending verification on real Windows (see
+`docs/WINDOWS_TEST_CHECKLIST.md`); until then, pipe stdout in PowerShell (for example
 `BlueStar.exe cli doctor --json | Out-String` or `| ConvertFrom-Json`) so the
 shell waits for the command to finish and captures `$LASTEXITCODE`. Internal
 download engine output and logs are isolated from stdout, so `--json` remains
@@ -44,7 +45,8 @@ Without `--json` the same commands print short human-readable text.
 - Mutating commands accept `--dry-run` and change nothing when it is set.
 - Destructive commands (`instances delete`, `emulator uninstall`,
   `mods uninstall`, `dlc install`, `dlc uninstall`,
-  `refix update-outdated`) require `--yes`. Without it they fail with
+  `refix update-outdated`, `refix suite-uninstall`, `updates install`,
+  `fixes uninstall`, `modpack delete`) require `--yes`. Without it they fail with
   `confirmation_required` and change nothing.
 - Secrets are never accepted as arguments and never printed. The BLU code
   is read from stdin or the `BLUESTAR_BLU_CODE` environment variable.
@@ -75,7 +77,9 @@ fails with the list of candidates.
 |---|---|
 | `instances list [--search <text>] [--status <status>]` | List instances, optionally filtered. |
 | `instances show <ref>` | Full instance details. |
-| `instances launch <ref> [--profile <id>] [--wait] [--allow-multiple] [--dry-run]` | Launch a game. `--profile` activates that ReFix profile (save swap) after the launch plan validates and before spawn; an unknown profile fails before anything is touched. Without `--wait` the command returns at once and playtime is only tracked while a BlueStar process waits; use `--wait` for scripts. `--allow-multiple` starts another copy of a running game. |
+| `instances launch <ref> [--profile <id>] [--wait] [--allow-multiple] [--dry-run]` | Launch a game. `--profile` activates that ReFix profile (save swap) after the launch plan validates and before spawn; an unknown profile fails before anything is touched. Without `--wait` the command returns at once and playtime is only tracked while a BlueStar process waits; use `--wait` for scripts. `--allow-multiple` is accepted but currently decorative: the
+  already-running check is not wired yet, so it does not reliably start
+  another copy of a running game. |
 | `instances clone <ref> --name <new name> [--dry-run]` | Clone an instance entry. |
 | `instances delete <ref> --yes [--delete-files] [--dry-run]` | Remove from the library. Files stay unless `--delete-files` is set; that refuses to delete the home directory or a filesystem root. |
 | `instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]` | Import an existing game folder. |
@@ -291,7 +295,7 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
 - ReFix profiles can be listed/created/activated/imported from the
   CLI and selected at launch with `instances launch --profile <id>`;
   the GUI Detail Emulator tab has the same section (active profile,
-  achievement progress, create/activate/import; activation is
+  achievement progress, create/activate/import/rename; activation is
   refused while the game is running).
 - `catalog search`/`suggest`/`explore` answer from the local catalog
   (offline); `metadata`/`dlc`/`events`/`tags` query Steam live.
@@ -301,5 +305,7 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
   program's `-login-only`/`-logout`/`-auth-status` modes (the FFI
   opt-in exposes none of them); QR login is not supported by the
   engine.
+- The REPL works from a startup snapshot and does not refresh it;
+  restart it to see instances created by another process.
 - Aliases: `instance`/`games` for `instances list|show|launch`,
   `instances remove` for `delete`, `shortcut add`, `--help`, `--version`.

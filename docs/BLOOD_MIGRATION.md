@@ -184,14 +184,20 @@ allá del GPL-3 del motor; headers de código obsoletos en
 `platform/webview.blood`, `gui/bigpicture.blood`, `gui/main.blood` y
 `gui/settings.blood` (declaran brechas ya cerradas).
 
-### Lista final honesta (auditoría vía AL, 2027-01-01)
+### Lista final honesta (auditoría vía AL, actualizada vía AX)
 
 Lo que queda, sin maquillar, tras la integración AS+AT+AU sobre
 `52f8d4d` (entradas 61-63: auth con cuenta/Workshop depot/branch
 protegida, GUI kit con hover/pressed/Play aqua/animaciones y
 artwork completo + rename de perfil; 86 comandos CLI agrupados
 (+3 meta), 2.209 claves i18n ×2, toolchain Blood 0.0.29;
-conteo de suite en la entrada 64).
+suite 756/756, entrada 64). Los «gaps chicos» de arriba
+(Play/Kill sobre la card enfocada, ToggleLanguage sin persistir,
+`engine detect` con facts vacíos, playtime sin checkpoint,
+`already_running` fijo, `--desktop` CLI `lnk_not_ported`,
+`.portable` sin mover datos, exe portable en minúscula,
+licencias de dependencias) siguen vigentes y forman parte de
+esta lista aunque no se repitan ítem por ítem.
 
 1. **Verificación real** (el bloque grande): build+run Windows x64
    y Linux arm64, WebView2/WebKitGTK real, gamepad en hardware,
@@ -227,6 +233,8 @@ conteo de suite en la entrada 64).
    sin soporte en el motor (exit 4 honesto), captcha de login
    sin respuesta posible (exit 5), FFI cuenta/Workshop ya
    expuesto por el motor (`feat/rust-rewrite` `88471e0`;
+   ojo: `steam login|logout|status` exige el programa sidecar,
+   el FFI no expone login/logout;
    motor viejo responde exit 4, nunca baja anónimo en
    silencio), campo
    de password de branch visible al tipear (kit `ui` sin campo
@@ -253,7 +261,11 @@ conteo de suite en la entrada 64).
    canónica `instances/<id>/artworks/` con companions
    `instance_banner`/`instance_logo`, y un solo orquestador
    (`deploy_shortcut_artwork`) para CLI, executor GUI y
-   post-paso de instalación.
+   post-paso de instalación. Residuales AU: sin extracción de
+   icono del exe ni conversión custom→ICO, sin crop/validación
+   de dimensiones de artwork custom, borrar un slot no limpia
+   la grid (paridad .NET) y delete de perfil sigue sin
+   superficie (rename GUI+CLI sí, vía AU).
 5. **Settings sin consumidor** (cerrado en vía AN, entrada
    53): los 7 settings tienen consumidor real (pump pausa al
    jugar/power action con cuenta regresiva cancelable/cleanup
@@ -302,8 +314,10 @@ conteo de suite en la entrada 64).
 9. **GUI**: hover/pressed + Play aqua, iconos stroke, tema
    (border/skin/effect/floating/bottom) y `animations_enabled`
    consumidos desde vía AT (entrada 62). Queda: toggles/tiles
-   visuales de Settings, fondo animado por efecto (solo wash
-   gradiente), font de estilo sin aplicar, drag-and-drop de
+   visuales de Settings, switch del kit en rojo `.Dark`, resto
+   de `v.button` secundarios sin temar, fondo animado por
+   efecto (solo wash gradiente), font de estilo sin aplicar,
+   drag-and-drop de
    archivos del SO sin API en `ui`, embedding WebView bloqueado
    sin HWND, raise de ventana sin API.
 10. **Decisiones de Valen**: activar CI, firma/MSIX/Store, BLU en
@@ -2200,3 +2214,47 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     perfil sin superficie; CI diseñada sin activar en
     `docs/ci/` y checklist en
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+65. Vía AX release prep (2027-01-02, sobre `9b3d210`):
+    preparación de corte sin publicar nada. Nuevos
+    `docs/RELEASE_NOTES_DRAFT.md` (borrador marcado no
+    publicar: preview opt-in con v1.9.1 como estable, BLU en
+    Linux y demás brechas en lenguaje de usuario, cómo probar
+    y volver atrás) y `docs/CUTOVER_CHECKLIST.md` (fases con
+    gate: decisiones de Valen, CI de menor a mayor riesgo,
+    prueba física, catálogo/community, firma/MSIX/Store,
+    merge/publicación solo con OK explícito, post-corte y
+    rollback por capa). Auditoría final del mapa contra el
+    código: conteos verificados (756 tests definidos, 86
+    comandos CLI agrupados +3 meta, 2.209 claves i18n ×2) y
+    correcciones de higiene documental — residuales AT/AU/AS
+    y puntero a gaps chicos en la lista final, `docs/CLI.md`
+    (WinExe sin verificar, lista `--yes` completa,
+    `--allow-multiple` decorativo, rename en Limitations,
+    REPL sin refresco), checklist Windows con sección
+    cuenta/branch/Workshop (AS) y hover/Play aqua (AT),
+    `docs/PACKAGING_WINDOWS.md` sin la licencia BSD
+    «pendiente» (vendorizada en vía V) y con el nombre
+    canónico del exe declarado diseño pendiente en el
+    portable, y `docs/GUI_BUILD_LINUX.md` sin afirmar que
+    Windows no usa wgpu (pendiente `dumpbin`). Artefacto
+    local Linux x64 generado en la VM con
+    `package-linux.sh --no-engine --strict-licenses`
+    (tar.gz reproducible de 12,7 MB, SHA-256
+    `1d817dbd…b78d7`, smoke en carpeta limpia: `SHA256SUMS`
+    interno OK, `cli version`/`doctor --json` OK): es un
+    artefacto de verificación, **no publicable** — sin sidecar
+    del motor (no hay cargo en la VM y no se reutilizó el
+    binario viejo del 31/12) y sin `libwgpu_native.so`
+    empaquetada (`wgpu_lib_packaged=0` en `VERSION`, GUI
+    degradada sin wgpu del sistema); el icono tampoco viajó
+    (la ruta de asset que busca el script no existe en el
+    árbol). Evidencia (toolchain 0.0.29): `blood check` ok,
+    suite completa 756/756 (una primera corrida murió por
+    SIGTERM con vías hermanas en paralelo; re-corrida verde),
+    `blood lint` exit 0 con 609 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 278 shards cada uno.
+    Brechas que quedan: todo el corte depende de Valen
+    (versión/canal, BLU en Linux, firma/MSIX/Store, activar
+    CI, prueba Windows real); el job Linux de CI debe
+    instalar wgpu-native pineado antes de empaquetar o el
+    artefacto sale con GUI degradada.

@@ -61,6 +61,9 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   búsqueda/filtros, command palette, confirmaciones, import
   carpeta y ZIP, picker nativo (abrir/guardar/carpeta, cancelar),
   OpenFolder abre Explorer, CopyLogs deja texto en el portapapeles.
+- [ ] Hover/pressed en botones y cards, Play aqua solo en Ready
+  (Install accent, Stop danger), iconos de nav vectoriales,
+  animaciones con el toggle de Settings en vivo (vía AT).
 - [ ] Settings: idioma EN/ES persiste tras reinicio, tema BLU
   bloqueado sin membresía, download-dir por picker persiste.
   Divergencias conocidas: ToggleLanguage del sidebar no persiste;
@@ -199,6 +202,21 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   `pending_update.json` reconciliado al reabrir, restart manual
   indicado. Setup: descarga verificada + Setup silencioso detached
   que relanza la GUI. Digest que no coincide: rechaza, no aplica.
+
+## K2. Cuenta Steam / branch / Workshop (vía AS)
+
+- [ ] `steam status` sin cuenta: presencia local declarada no
+  validada, sin valores. `steam login` con cuenta de prueba:
+  Guard por app o código, token guardado 0600-equivalente, la
+  password nunca aparece en argv/logs; `steam logout` borra la
+  sesión local y el status lo refleja. `--qr` responde
+  `not_ported` honesto.
+- [ ] Descarga de una branch protegida con password por job
+  (diálogo GUI y `downloads start --branch`): password no
+  persiste ni se loguea; password incorrecta falla honesto.
+- [ ] Workshop depot tras gate BLU (legacy y depot moderno) con
+  cuenta y anónimo según corresponda; sin BLU, `blu_required`
+  antes de bajar nada.
 
 ## L. Cierre
 

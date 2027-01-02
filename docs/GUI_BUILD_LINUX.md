@@ -124,9 +124,11 @@ blood/tools/build-gui-linux.sh --headless-png blood/build/home-headless.png --fr
 - **arm64 Linux**: el script rechaza arches sin pin. Falta pinear el
   asset aarch64 de wgpu-native v29.0.1.1 con su sha256 y probarlo en
   hardware/VM arm64; el resto del mecanismo (`/usr/local`) es igual.
-- **Windows**: no usa wgpu (Win32/D3D12/DirectWrite, experimental
-  upstream); empaquetado sin DLL externa según `ui`, pendiente de
-  prueba real en Windows.
+- **Windows**: si el binario importa `wgpu_native.dll`
+  dinámicamente, estáticamente o no la necesita está sin
+  verificar hasta correr `dumpbin /dependents` sobre un
+  `bluestar.exe` real (ver `docs/PACKAGING.md`); no afirmar
+  ninguna de las dos cosas antes de esa prueba.
 - **Distribución**: falta decidir formato final (tarball con bundle
   `$ORIGIN` + licencias, AppImage, paquete de distro) y si se exige
   wgpu del sistema o se shippea el `.so` pineado.
