@@ -4473,8 +4473,24 @@ pub struct ProfileAvatar {
     pub bytes: Vec<u8>
 }
 
+/// Trims/caps a profile name for `profile.ini`. Control bytes
+/// (< 32, plus DEL) are rejected outright: the name lands on an INI
+/// `Name = ...` line, so an embedded CR/LF would inject arbitrary
+/// keys/sections into the profile file (post-AU audit). Applies to
+/// both create and rename, the two callers.
 priv fn clean_profile_name(name: str) -> str fails { SuiteError } {
     let clean = name.trim().clone()
+    let i: u64 = 0
+    while i < clean.len() {
+        let byte = clean.byte(i)
+        if byte < 32 || byte == 127 {
+            fail fail_with(
+                "invalid_profile_name",
+                "profile name cannot contain control characters",
+            )
+        }
+        i += 1
+    }
     if clean.len() > 32 {
         let cut: u64 = 32
         loop {
@@ -8663,7 +8679,19 @@ test "rename profile patches only name in utf16 profile ini" {
             "/", "/refix", "deadbeef", "Nope")).is_err()
         assert (try rename_profile(
             "/", "/refix", "../evil", "Nope")).is_err()
+        // Control bytes would inject INI keys/sections via the
+        // Name line: create and rename both refuse (post-AU audit).
+        assert (try rename_profile(
+            "/", "/refix", profile.id,
+            "Evil\r\n[Games]\r\ncoolgame_exe = Pwned")).is_err()
+        assert (try rename_profile(
+            "/", "/refix", profile.id, "A\tB")).is_err()
+        assert (try create_profile(
+            "/", "/refix", "Evil\nName = Pwned", .None,
+            [31, 32, 33, 34, 35, 36, 37, 38], 1700000000,
+        )).is_err()
         assert read_profiles("/", "/refix")?[0].name == "After"
+        assert read_profiles("/", "/refix")?.len() == 1
     }
 }
 

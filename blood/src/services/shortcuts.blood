@@ -1546,6 +1546,11 @@ pub fn grid_file_names(app_id32: u64, slot: ArtworkSlot) -> Vec<str> {
 
 /// Grid file names the cached-artwork deploy writes for a slot, using
 /// the artwork file's real extension (`DeployArtworkSlotToSteamGrid`).
+/// Collision criterion (post-AU audit): the bare `{id}` name belongs
+/// to the header slot, so a non-ICO icon (`.jpg`/`.png`/...) only
+/// writes `{id}_icon{ext}` and never overwrites `{id}.jpg`/`.png`
+/// written for the header; only an `.ico` icon also writes the bare
+/// `{id}.ico`, which no header name can collide with.
 pub fn deployed_grid_file_names(
     app_id32: u64,
     slot: ArtworkSlot,
@@ -1580,7 +1585,9 @@ pub fn deployed_grid_file_names(
             }
             .Icon => {
                 out.push("${id}_icon${dotted}")
-                out.push("${id}${dotted}")
+                if dotted == ".ico" {
+                    out.push("${id}${dotted}")
+                }
             }
         }
     }
@@ -2207,8 +2214,50 @@ priv fn artwork_cache_extensions(slot: ArtworkSlot) -> Vec<str> {
     }
 }
 
+/// Whether cached artwork bytes are a plausible image: more than
+/// 100 bytes (the download floor) with JPEG/PNG/WebP magic, plus
+/// ICO magic for the icon slot. Extension is not trusted -- a
+/// forced `.jpg`/`.png` name can legitimately hold the other
+/// format's bytes (hashed CDN assets).
+priv fn artwork_bytes_valid(bytes: Vec<u8>, slot: ArtworkSlot) -> bool {
+    if bytes.len() <= 100 {
+        return false
+    }
+    if bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 {
+        return true
+    }
+    if bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78
+        && bytes[3] == 71 && bytes[4] == 13 && bytes[5] == 10
+        && bytes[6] == 26 && bytes[7] == 10 {
+        return true
+    }
+    if bytes[0] == 82 && bytes[1] == 73 && bytes[2] == 70
+        && bytes[3] == 70 && bytes[8] == 87 && bytes[9] == 69
+        && bytes[10] == 66 && bytes[11] == 80 {
+        return true
+    }
+    slot is .Icon && bytes[0] == 0 && bytes[1] == 0
+        && bytes[2] == 1 && bytes[3] == 0
+}
+
+/// Whether the file at `path` exists and holds valid artwork bytes
+/// for `slot` (`artwork_bytes_valid`). An empty/corrupt cache entry
+/// is a miss, never a hit that blocks re-download forever.
+priv fn artwork_file_valid(
+    path: str,
+    slot: ArtworkSlot,
+) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => artwork_bytes_valid(bytes, slot)
+        .Err(_) => false
+    }
+}
+
 /// The cached file for one slot in a canonical artworks dir, in
-/// .NET extension preference order. `None` when absent.
+/// .NET extension preference order. `None` when absent -- or when
+/// every candidate is empty/corrupt (validated by magic and the
+/// >100-byte floor, so a poisoned entry falls through to the
+/// legacy cache / download instead of winning forever).
 pub fn cached_artwork_path(
     artworks_dir: str,
     slot: ArtworkSlot,
@@ -2219,7 +2268,7 @@ pub fn cached_artwork_path(
     }
     for extension in artwork_cache_extensions(slot) {
         let path = "${artworks_dir}${separator}${artwork_cache_stem(slot)}${extension}"
-        if fs_exists(path) {
+        if artwork_file_valid(path, slot) {
             return .Some(path)
         }
     }
@@ -2367,23 +2416,39 @@ pub fn download_artwork_to_cache(
         }
         if download_slot_to_artworks(
             app_id, slot, pics, legacy_dir, separator) is .Some(found) {
-            // Legacy names were `<app_id>_<cdn file>`; keep the
-            // downloaded bytes reachable under that name too.
+            // Legacy names are `<app_id>_<cdn file>` (`<app_id>_icon`
+            // for the icon): the only name kept in the shared legacy
+            // dir, so no generic stem is left behind for another
+            // game to pick up.
             let file = artwork_cdn_file(slot)
-            if file.len() > 0 {
-                let legacy = "${legacy_dir}${separator}${app_id}_${file}"
-                if legacy != found.0 {
-                    match (try std.sys.Fs.read(found.0)) {
-                        .Ok(bytes) => {
-                            let _ = try std.sys.Fs.write(legacy, bytes)
-                        }
-                        .Err(_) => {}
-                    }
-                }
-                out.push((slot, .Some(legacy)))
+            let legacy = if file.len() > 0 {
+                "${legacy_dir}${separator}${app_id}_${file}"
             } else {
-                out.push((slot, .Some(found.0)))
+                let name = base_name(found.0)
+                let extension = ""
+                let i: u64 = 0
+                while i < name.len() {
+                    if name.byte(i) == 46 {
+                        extension = name[i..name.len()].clone()
+                    }
+                    i += 1
+                }
+                "${legacy_dir}${separator}${app_id}_icon${extension}"
             }
+            if legacy != found.0 {
+                match (try std.sys.Fs.read(found.0)) {
+                    .Ok(bytes) => {
+                        match (try std.sys.Fs.write(legacy, bytes)) {
+                            .Ok(_) => {
+                                let _ = try std.sys.Fs.remove(found.0)
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            out.push((slot, .Some(legacy)))
         }
     }
     move out
@@ -2498,7 +2563,12 @@ pub fn deploy_shortcut_artwork(
     move outcome
 }
 
-/// Vía AQ legacy cache lookup (`<app_data>/cache/artwork/`).
+/// Vía AQ legacy cache lookup (`<app_data>/cache/artwork/`). Only
+/// names attributable to this game count (`<app_id>_<cdn file>`, or
+/// `<app_id>_icon.<ext>` for the icon): the generic canonical stem
+/// (`cache/artwork/capsule.jpg`) is shared by every game, so it is
+/// never read or migrated into another instance's cache (post-AU
+/// audit). Hits are validated like canonical cache entries.
 priv fn legacy_cached_artwork(
     app_data: str,
     app_id: u64,
@@ -2512,13 +2582,18 @@ priv fn legacy_cached_artwork(
     let file = artwork_cdn_file(slot)
     if file.len() > 0 {
         let path = "${dir}${separator}${app_id}_${file}"
-        if fs_exists(path) {
+        if artwork_file_valid(path, slot) {
+            return .Some(path)
+        }
+        return .None
+    }
+    for extension in artwork_cache_extensions(slot) {
+        let path = "${dir}${separator}${app_id}_icon${extension}"
+        if artwork_file_valid(path, slot) {
             return .Some(path)
         }
     }
-    // Slots downloaded by the upgraded legacy path land under
-    // their canonical stem in the same folder.
-    cached_artwork_path(dir, slot, separator)
+    .None
 }
 
 priv fn copy_into_artworks(
@@ -3291,6 +3366,15 @@ test "grid names and destination plans" {
     assert deployed_grid_file_names(app_id, .Capsule, "jpg").len() == 6
     assert deployed_grid_file_names(app_id, .Header, ".png").len() == 9
     assert deployed_grid_file_names(app_id, .Icon, "ico")[0] == "3505842537_icon.ico"
+    // Non-ICO icon never writes the bare {id} name (header's):
+    // only {id}_icon{ext} per id spelling.
+    let icon_jpg = deployed_grid_file_names(app_id, .Icon, ".jpg")
+    assert icon_jpg.len() == 3
+    assert icon_jpg[0] == "3505842537_icon.jpg"
+    assert !icon_jpg.contains("3505842537.jpg")
+    assert deployed_grid_file_names(app_id, .Icon, ".png").len() == 3
+    assert deployed_grid_file_names(app_id, .Header, ".jpg")
+        .contains("3505842537.jpg")
 
     assert destination_plan(.Linux, .Steam).supported
     assert destination_plan(.Windows, .Steam).supported
@@ -3644,6 +3728,49 @@ test "artwork orchestrator canonical cache pics download and companions" {
         assert again.sources.contains("capsule:cache")
         assert again.sources.contains("icon:cache")
         assert again.skipped_slots.len() == 0
+
+        // Generic legacy stem is shared between games: never read
+        // or migrated into another instance (post-AU audit).
+        std.sys.Fs.make_dir_all("/data2/cache/artwork")?
+        std.sys.Fs.write("/data2/cache/artwork/capsule.jpg", jpeg)?
+        let generic = deploy_shortcut_artwork(
+            .None, 3505842537, 730, "inst-2", "/data2", "/", [], true)
+        assert !generic.sources.contains("capsule:legacy-cache")
+        assert generic.skipped_slots.contains("capsule")
+        assert !fs_exists(
+            "/data2/instances/inst-2/artworks/capsule.jpg")
+        // Attributable legacy name still migrates.
+        std.sys.Fs.make_dir_all("/data3/cache/artwork")?
+        std.sys.Fs.write(
+            "/data3/cache/artwork/730_library_600x900.jpg", jpeg)?
+        let legacy = deploy_shortcut_artwork(
+            .None, 3505842537, 730, "inst-3", "/data3", "/", [], false)
+        assert legacy.sources.contains("capsule:legacy-cache")
+        assert fs_exists("/data3/instances/inst-3/artworks/capsule.jpg")
+
+        // Empty/corrupt canonical entries are misses, not hits:
+        // a corrupt capsule.jpg falls through to a valid sibling,
+        // and a lone corrupt header.jpg is skipped in dry-run
+        // instead of winning forever.
+        std.sys.Fs.make_dir_all("/data4/instances/inst-4/artworks")?
+        std.sys.Fs.write(
+            "/data4/instances/inst-4/artworks/capsule.jpg",
+            std.bytes.of_str("not an image"))?
+        std.sys.Fs.write(
+            "/data4/instances/inst-4/artworks/capsule.png", jpeg)?
+        std.sys.Fs.write(
+            "/data4/instances/inst-4/artworks/header.jpg",
+            std.bytes.of_str(""))?
+        assert cached_artwork_path(
+            "/data4/instances/inst-4/artworks", .Capsule, "/")
+            == .Some("/data4/instances/inst-4/artworks/capsule.png")
+        assert cached_artwork_path(
+            "/data4/instances/inst-4/artworks", .Header, "/") is .None
+        let corrupt = deploy_shortcut_artwork(
+            .None, 3505842537, 730, "inst-4", "/data4", "/", [], true)
+        assert corrupt.sources.contains("capsule:cache")
+        assert !corrupt.sources.contains("header:cache")
+        assert corrupt.skipped_slots.contains("header")
     }
 }
 
@@ -3680,5 +3807,28 @@ test "artwork deploy writes grid names per profile and skips missing" {
         let no_root = deploy_artwork_to_steam_grid(.None, 1, slots, false)
         assert no_root.deployed_files.len() == 0
         assert no_root.skipped_slots.len() == 4
+
+        // Header .jpg + icon .jpg: the icon must not overwrite the
+        // bare {id}.jpg header file (post-AU audit).
+        std.sys.Fs.make_dir_all("/steam2/userdata/123/config")?
+        std.sys.Fs.write("/art/header.jpg", std.bytes.of_str("header"))?
+        std.sys.Fs.write("/art/icon.jpg", std.bytes.of_str("icon"))?
+        let collide = deploy_artwork_to_steam_grid(
+            .Some("/steam2"),
+            3505842537,
+            [
+                (.Header, .Some("/art/header.jpg")),
+                (.Icon, .Some("/art/icon.jpg")),
+            ],
+            false,
+        )
+        // Header 9 names + icon 3 (_icon only), one profile.
+        assert collide.deployed_files.len() == 12
+        assert std.sys.Fs.read(
+            "/steam2/userdata/123/config/grid/3505842537.jpg")?
+            == std.bytes.of_str("header")
+        assert std.sys.Fs.read(
+            "/steam2/userdata/123/config/grid/3505842537_icon.jpg")?
+            == std.bytes.of_str("icon")
     }
 }

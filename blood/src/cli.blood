@@ -330,9 +330,10 @@ pub fn usage_lines() -> Vec<str> {
 /// Every grouped command of the current CLI plus the local
 /// surfaces Blood adds (`catalog show`, `catalog explore`,
 /// `settings get`, `mods loader-status`, `mods loader-toggle`,
-/// `refix suite-deploy`, `refix suite-uninstall`): 82 known commands
+/// `refix suite-deploy`, `refix suite-uninstall`): 83 known commands
 /// (AN1 added the suite pair; AN2 downloads clear-history,
-/// mods update/validate-key and fixes list/uninstall).
+/// mods update/validate-key and fixes list/uninstall; AU added
+/// `refix profile-rename`).
 /// Meta commands (help, version, doctor) are handled separately.
 pub fn known_commands() -> Vec<str> {
     [
