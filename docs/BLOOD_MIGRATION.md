@@ -2258,3 +2258,33 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     CI, prueba Windows real); el job Linux de CI debe
     instalar wgpu-native pineado antes de empaquetar o el
     artefacto sale con GUI degradada.
+65. Vía AX release prep (2027-01-02, sobre `9b3d210`): sin
+    publicar nada. Nuevos `docs/RELEASE_NOTES_DRAFT.md`
+    (borrador preview opt-in, v1.9.1 sigue estable; novedades,
+    plataformas, limitaciones honestas y pendientes de
+    decisión) y `docs/CUTOVER_CHECKLIST.md` (fases 0-6 con
+    gates go/no-go: decisiones de Valen, CI menor a mayor
+    riesgo, prueba física, catálogo/community, firma/MSIX,
+    merge/publicación solo con OK explícito, post-corte y
+    rollback por capa). Auditoría de docs desfasados corregida
+    en `PACKAGING_WINDOWS.md`, `GUI_BUILD_LINUX.md`, `CLI.md`,
+    checklist Windows y lista final de este mapa (residuales
+    AU/AT, sidecar obligatorio para `steam login|logout|status`).
+    Artefacto local construido en la VM con
+    `packaging/blood/package-linux.sh` y motor precompilado de
+    la vía AS (`88471e0`): `BlueStar-v1.9.1-blood-linux-x64.tar.gz`
+    (22 MiB, sha256 `5651f4b8…d6d`, fuera de git en
+    `dist/blood/`), smoke del extraído ok (`bluestar cli
+    version` → `BlueStar 1.9.1 (cli v1)`, sidecar responde
+    `--help`, `VERSION` con toolchain 0.0.29 y
+    `engine=sidecar`). Brecha del artefacto local:
+    `wgpu_lib_packaged=0` (sin `WGPU_LIB` en la VM; la GUI
+    puede no arrancar sin wgpu-native del sistema — el job CI
+    debe instalarlo pineado, anotado en el checklist de
+    corte). Versión sigue `1.9.1` en `blood/package.blood`:
+    bumpearla es decisión de la Fase 0, no de esta vía.
+    Evidencia (toolchain 0.0.29): `blood check` ok, suite
+    completa 756/756, `blood lint` exit 0 con 609 advices y
+    0 warnings, IR linux-arm64 y windows-x64 de
+    278 shards cada uno. Sin PR, merge a `main`, issues, workflows
+    activados ni releases.
