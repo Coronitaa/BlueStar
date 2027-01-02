@@ -56,6 +56,8 @@ namespace bluestar.services.updates_apply
 pub struct UpdateError {
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn err(code: str, message: str) -> UpdateError {
@@ -138,6 +140,8 @@ pub struct ApplyOutcome {
     pub backup_dir: str
     pub restart_program: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 /// The validated plan: which asset, where it lands, how it is

@@ -1814,18 +1814,17 @@ priv fn theme_colors(s: State) -> ui.Theme {
 priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bool) {
     let theme = theme_colors(s)
     let locked = control_locked(s, control)
-    let marker = if focused { "● " } else { "○ " }
-    let label = "${marker}${control_label(s, control)}"
+    let label = control_label(s, control)
     let style = v.style(ui.Style {
         radius: 12.0 * s.theme.radius,
         bg: .Some(theme.surface),
         hover_bg: .Some(ui.Color.mix_srgb(theme.surface, theme.accent, 0.10)),
         pressed_bg: .Some(ui.Color.mix_srgb(theme.surface, theme.accent, 0.18)),
         inherit_hover: true,
-        border_w: if focused { bluestar.gui.library.card_border_w(s.theme) } else { 0.0 },
-        border: .Some(theme.accent),
+        border_w: bluestar.gui.library.card_border_w(s.theme),
+        border: .Some(if focused { theme.accent } else { theme.border }),
         hover_border: .Some(theme.accent),
-        pad: ui.Insets.all(10.0),
+        pad: ui.Insets.xy(14.0, 10.0),
         glass: bluestar.gui.library.skin_glass(s.theme),
         animate: s.theme.animations,
         fade_enter: s.theme.animations,
@@ -1833,7 +1832,7 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
     })
     v.row("control-${control.id()}", ui.Box { align: .Center, gap: 10.0, style: style }) {
         mut v =>
-        v.text("label", label, v.style(ui.Style {}))
+        v.text("label", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM) }))
         v.space()
         // Appearance swatch (WPF AppearanceTile 38pt circle, here a
         // rounded chip): primary for Style/Accent, secondary colour
@@ -1865,22 +1864,28 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
         // value text for cycles/actions.
         let toggle = toggle_of(control)
         if toggle is .Some(found) && !locked {
-            ui.kit.switch_compact(
-                mut v, "switch", "", toggle_value(s, found),
-                .Toggle(found), .Dark,
+            bluestar.gui.library.themed_switch(
+                mut v, s.theme, "switch", "", toggle_value(s, found),
+                .Toggle(found),
             )
         } else {
             v.text(
                 "value",
                 control_value(s, control),
-                v.style(ui.Style { color: .Some(theme.muted) }),
+                v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                    color: .Some(bluestar.gui.library.parse_hex_color("#A1A1AA")),
+                }),
             )
         }
-        bluestar.gui.library.themed_button(
-            mut v, s.theme, "activate",
-            if locked { "🔒" } else { "›" },
-            .Neutral, control_msg(control, false),
-        )
+        // Sin doble affordance: filas toggle no llevan chevron.
+        if toggle.is_none() || locked {
+            bluestar.gui.library.compact_button(
+                mut v, s.theme, "activate",
+                if locked { "🔒" } else { "›" },
+                .Neutral, control_msg(control, false),
+            )
+        }
     }
 }
 
@@ -1939,22 +1944,19 @@ priv fn personal_key_editor(mut v: ui.View<Msg>, s: State) {
             |move value| .PersonalKeyDraftChanged { value: move value },
         )
         v.row("personal-key-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.button(
-                "personal-key-save",
-                fb(s, "Save key", "Guardar clave"),
-                .SavePersonalKey,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "personal-key-save",
+                fb(s, "Save key", "Guardar clave"), .Neutral, .SavePersonalKey,
             )
             if configured {
-                v.button(
-                    "personal-key-delete",
-                    fb(s, "Delete key", "Borrar clave"),
-                    .DeletePersonalKey { provider: provider.clone() },
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "personal-key-delete",
+                    fb(s, "Delete key", "Borrar clave"), .Danger, .DeletePersonalKey { provider: provider.clone() },
                 )
             }
-            v.button(
-                "personal-key-cancel",
-                t_or(s, "String_Cancel", "Cancel"),
-                .CancelPersonalKeyEdit,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "personal-key-cancel",
+                t_or(s, "String_Cancel", "Cancel"), .Neutral, .CancelPersonalKeyEdit,
             )
         }
     }
@@ -2031,28 +2033,24 @@ priv fn steam_account_panel(mut v: ui.View<Msg>, s: State) {
         }
         v.row("steam-account-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             if s.steam_login_pending {
-                v.button(
-                    "steam-login-cancel",
-                    t_or(s, "String_Cancel", "Cancel"),
-                    .SteamCancelLogin,
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "steam-login-cancel",
+                    t_or(s, "String_Cancel", "Cancel"), .Neutral, .SteamCancelLogin,
                 )
             } else {
-                v.button(
-                    "steam-login-qr",
-                    t_or(s, "String_SteamLoginQrBtn", "Sign in with QR"),
-                    .SteamLoginQr,
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "steam-login-qr",
+                    t_or(s, "String_SteamLoginQrBtn", "Sign in with QR"), .Primary, .SteamLoginQr,
                 )
                 if configured {
-                    v.button(
-                        "steam-logout",
-                        t_or(s, "String_SteamLogoutBtn", "Sign out"),
-                        .SteamLogout,
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "steam-logout",
+                        t_or(s, "String_SteamLogoutBtn", "Sign out"), .Neutral, .SteamLogout,
                     )
                 }
-                v.button(
-                    "steam-auth-status",
-                    t_or(s, "String_SteamAuthStatusBtn", "Check session"),
-                    .SteamAuthStatus,
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "steam-auth-status",
+                    t_or(s, "String_SteamAuthStatusBtn", "Check session"), .Neutral, .SteamAuthStatus,
                 )
             }
         }
@@ -2123,22 +2121,25 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             gap: 14.0,
             style: v.style(ui.Style {
                 bg: .Some(theme.bg),
-                pad: ui.Insets.all(20.0),
+                pad: ui.Insets.xy(32.0, 24.0),
             }),
         },
     ) { mut v =>
         v.row("settings-header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.button("back", t(s, "String_Back"), .Back)
+            bluestar.gui.library.compact_button(mut v, s.theme, "back", t(s, "String_Back"), .Neutral, .Back)
             v.col("titles", ui.Box { gap: 2.0 }) { mut v =>
                 v.text(
                     "title",
                     t(s, "String_SettingsTitle"),
-                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
+                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_BOLD) }),
                 )
                 v.text(
                     "subtitle",
                     t(s, "String_SettingsSubtitle"),
-                    v.style(ui.Style { color: .Some(theme.muted) }),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(14.0, ui.FACE_REGULAR),
+                        color: .Some(bluestar.gui.library.parse_hex_color("#A1A1AA")),
+                    }),
                 )
             }
             v.space()
@@ -2162,8 +2163,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             ) { mut v =>
                 for section in all_sections() {
                     let label = section_label(s, section)
-                    let marked = if section == s.section { "● ${label}" } else { label }
-                    v.button("section-${section.id()}", marked, .SelectSection(section))
+                    bluestar.gui.library.nav_button(
+                        mut v, s.theme, "section-${section.id()}",
+                        label, section == s.section, .SelectSection(section),
+                    )
                 }
             }
             v.scroll("section-scroll", ui.Box { h: .Fill }) { mut v =>

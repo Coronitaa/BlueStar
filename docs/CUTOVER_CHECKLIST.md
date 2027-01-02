@@ -10,7 +10,11 @@ login Steam GUI QR en Settings, notices de servicios/host por
 i18n (2.458 claves ×2), README raíz en dos tiempos (estable
 v1.9.1 + Blood preview) y wgpu-native pineado en los jobs
 Linux de CI (sin activar); suite 761/761 tras la integración
-AY+AZ+BA (entrada 72 del mapa).
+AY+AZ+BA (entrada 72 del mapa). Actualizado vías BB/BC/BD
+(entradas 73-75, sobre `2e9f2c8`): notices con args
+estructurados (2.566 claves ×2), paridad visual profunda y
+font/effect de tema; suite 761/761 tras la integración
+BB+BC+BD (entrada 76 del mapa).
 
 ## Fase 0 — Decisiones previas (Valen)
 

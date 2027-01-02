@@ -68,6 +68,8 @@ namespace bluestar.services.install_plan_apply
 pub struct ApplyError {
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn fail_with(code: str, message: str) -> ApplyError {
@@ -82,6 +84,8 @@ pub struct PlanIssue {
     pub severity: str
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn issue(severity: str, code: str, message: str) -> PlanIssue {
@@ -1109,6 +1113,8 @@ pub struct PostStepResult {
     pub status: str
     pub code: str
     pub message: str
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
     pub actions: Vec<str>
 }
 

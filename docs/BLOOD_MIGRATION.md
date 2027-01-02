@@ -99,7 +99,7 @@ consumidores, no de su código.
 | BigPicture | ventana 3.451 + VM 3.338, 5 layouts, OSK, power menu | verificado headless (vía I: 5 layouts + gamepad físico, FakeShell/fixtures) | UI completa en `blood/src/gui/bigpicture.blood` sobre la lógica pura de `core/bigpicture.blood`: 5 layouts distinguibles (Horizon hero+drawer, Steam editorial+modal, Inline shelf+modal, Spotlight minimal+bottom sheet, Dock hero+dock), zonas Recent/Installed/PopularNew/Catalog con foco visible, navegación gamepad/teclado/mouse (d-pad/flechas, LB/RB o Tab/Shift+Tab zonas, A/Enter, B/Esc, X drawer, Y OSK, Start power), OSK 4×10 exacto del .NET, power menu con hold 1500 ms/drain 350 ms, i18n `String_BigPicture*` EN/ES y tema classic+BLU con gate; acciones salientes como `Effect` para el host (nada se ejecuta). Gamepad físico en `blood/src/platform/gamepad.blood`: evdev Linux (enumeración sysfs, clasificación/exclusiones, decoder `input_event`, hotplug, merge) y XInput Windows por FFI (`XInputGetState`, delay-load `xinput1_4.dll` en `package.blood`), máquina de estados con números .NET exactos (deadzone 18000/12500, trigger 140, repeat 310/155 ms, activity 120 ms, hold Back/Guide 1000 ms) y adaptador `msg_for_event` evento físico→`Msg`. Vía AC: alcanzable desde Home (nav/palette, full-screen), datos reales biblioteca/catálogo con caps por zona, efectos ejecutados/ruteados por Home+host y coordinador gamepad (evdev Linux / XInput Windows `shareable`, mailbox, tick 50 ms con `StepHold`, hold fuera abre BigPicture). Artwork real en tiles+hero desde AF-3 (`Fixture.cover_image` proyectado desde la caché de portadas de Home para poseídos y `AppMeta` de Explore para catálogo, refresh si aterriza con la pantalla abierta; hue/iniciales solo sin artwork). Brechas: shutdown no ejecutado (notice honesto), render real wgpu/Windows sin verificar, gamepad real sin probar en hardware (permisos `/dev/input`, rangos `EVIOCGABS` sin ioctl), link/runtime XInput sin verificar en Windows real, WinMM no portado (DualSense/Pro sin wrapper XInput invisibles en Windows; en Linux entran por evdev), vibración/LED/batería fuera de contrato |
 | Head Linux (Avalonia beta) | 631 líneas C# + ~148 AXAML | pendiente | Referencia de superficie Linux actual; en Blood es el mismo binario que Windows |
 | WebView2 (Steam store/sesión, Workshop, Nexus) | App Services + vistas, 6 elementos en 5 vistas | puente FFI implementado (vía N, headless/stub verificado; runtime real sin verificar) | «na, deja el webview2» (Valen, 2026-12-31): descartados híbrido APIs+navegador externo y CEF. Vía N: contrato puro + política en `blood/src/platform/webview.blood` (superficies store/workshop/nexus/mod_page, allowlist Nexus, captura `nxm://` sin token + URL manual, rewrite `nmm=1→0`, mod page fija tras carga, args livianos y trackers .NET, JS bridge `window.BlueStar.postMessage`, slow-download, config/command/event JSON, servicio `WebViewHost` Live/NoWebView, callback a box compartida) y shim C propio en `blood/native/webview/` compilado por Blood vía `c_sources`: WebView2 COM en Windows (loader dinámico, Evergreen o Fixed `WebView2Runtime`, perfil compartido `webview`, settings/trackers 204, descargas, cookies, low-memory) y WebKitGTK 6.0 en Linux (NetworkSession persistente, decide-policy, descargas, bridge), stub honesto si faltan headers/runtime; doc `docs/WEBVIEW2_BRIDGE.md`, scripts `blood/tools/build-webview-native.{sh,ps1}` (NuGet WebView2 1.0.2903.40 pineado, header/loader nunca commiteados). GUI: Detail sustituye el stub `webview2_host_required` por panel store/workshop/nexus/mod page con gate BLU en mods, slot `View.surface`, back/forward/reload/close, tick de poll y tarea webview dedicada que serializa FFI (mailbox Elm↔tarea); fallback `WebView unavailable` honesto sin runtime. Evidencia VM: check ok, suite 456/456, lint exit 0 solo advices, IR linux-arm64/windows-x64 278 shards c/u, shim stub/Linux/Windows TU compila `-Wall -Wextra -Werror` cayendo a stub (sin headers WebKitGTK ni WebView2.h en VM) con los 8 símbolos. Brechas: build+run real Windows (COM) y Linux (WebKitGTK dev) sin verificar; embedding dentro de la ventana Blood bloqueado porque `ui` no expone HWND/superficie nativa (ventana propia del shim; child ya soportado si llega HWND); import de cookies Steam portado en vía AF-2 (entrada 40; runtime Windows real sin verificar, v20 app-bound fuera); ACL AppContainer del Fixed Runtime queda paso de packaging; Home/Explore store y ModBrowser completo fuera de esta vía (Detail sí) |
-| Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.458 claves ×2 | verificado (datos/writer/i18n, vía E) | Writer `settings.json` byte-compatible por parcheo de spans (secretos/desconocidos preservados, atómico tmp+rename, corrupto no se pisa —divergencia deliberada), migraciones LoadSettings puras, CLI `settings get/set` whitelist .NET (secretos nunca por argv) + `--dry-run`. Apariencia como datos: 26 estilos/9 layouts/11 colores/16 presets/6 secciones con gate BLU y efectivos Free. i18n: 2.458 claves EN/ES con paridad total de claves y placeholders (2.209 antes de vía AW, que sumó 21 de notices del host; vía AZ sumó 210 de notices de servicios/host y vía AY 18 del panel de cuenta Steam), lookup/fallback/formato `string.Format` subconjunto, generador reproducible `blood/tools/generate_i18n.py`. Filas de claves personales CurseForge/Nexus/Steam en Advanced (vía W): solo estado configurada + fuente efectiva (`personal`/`env`/`bundled`/`none`), editor inline con draft vacío que se descarta al guardar/cancelar/cambiar de sección, guardar/borrar como efectos host a secure storage y estado que recién cambia cuando el host confirma; el valor nunca vuelve a pantalla, no va a `settings.json` ni a logs (el log de efectos lo saltea y Home lo limpia al encolar). Brechas: aplicación visual sin GUI, persistencia de idioma/LanguageChanged, serialización fresca sin original pierde valores secretos (solo flags en record), campo de clave enmascarado propio desde vía AW (entrada 66; caret/undo degradados al insertar en el medio), guardar en Windows usa DPAPI CurrentUser (vía X, blob `.dat` compatible .NET; runtime Windows sin verificar) |
+| Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.566 claves ×2 | verificado (datos/writer/i18n, vía E) | Writer `settings.json` byte-compatible por parcheo de spans (secretos/desconocidos preservados, atómico tmp+rename, corrupto no se pisa —divergencia deliberada), migraciones LoadSettings puras, CLI `settings get/set` whitelist .NET (secretos nunca por argv) + `--dry-run`. Apariencia como datos: 26 estilos/9 layouts/11 colores/16 presets/6 secciones con gate BLU y efectivos Free. i18n: 2.566 claves EN/ES con paridad total de claves y placeholders (2.209 antes de vía AW, que sumó 21 de notices del host; vía AZ sumó 210 de notices de servicios/host, vía AY 18 del panel de cuenta Steam y vía BC 108 de detalle estructurado launch/download/import), lookup/fallback/formato `string.Format` subconjunto, generador reproducible `blood/tools/generate_i18n.py`. Filas de claves personales CurseForge/Nexus/Steam en Advanced (vía W): solo estado configurada + fuente efectiva (`personal`/`env`/`bundled`/`none`), editor inline con draft vacío que se descarta al guardar/cancelar/cambiar de sección, guardar/borrar como efectos host a secure storage y estado que recién cambia cuando el host confirma; el valor nunca vuelve a pantalla, no va a `settings.json` ni a logs (el log de efectos lo saltea y Home lo limpia al encolar). Brechas: aplicación visual sin GUI, persistencia de idioma/LanguageChanged, serialización fresca sin original pierde valores secretos (solo flags en record), campo de clave enmascarado propio desde vía AW (entrada 66; caret/undo degradados al insertar en el medio), guardar en Windows usa DPAPI CurrentUser (vía X, blob `.dat` compatible .NET; runtime Windows sin verificar) |
 | Secretos (DPAPI, keyring Linux, `bluestar.dat`) | `SecureStorage`, `LinuxSecureStorage`, `BundledSecrets` | verificado parcial (vía E) | `blood/src/services/secrets.blood`: keyring Linux vía secret-tool (argv/stdin .NET), fallback archivo AEAD ChaCha20-Poly1305 0600 clave HKDF de machine-id con warning (no equivale DPAPI/keyring: machine-id es world-readable), plano solo opt-in, `bluestar.dat` AES-256-CBC+HMAC descifrado tras MAC (fixture openssl + vector FIPS), machine-id Linux /etc/machine-id y parser SMBIOS. Claves personales (vía W, `blood/src/services/personal_keys.blood`): CurseForge/Nexus/Steam bajo `mod_api_key_<provider>` solo en secure storage (keyring vía `secret-tool` con el valor por stdin, o archivo AEAD 0600; nunca `settings.json`, argv, logs ni errores con el valor), resolución personal > entorno (`BLUESTAR_CURSEFORGE_API_KEY`/`BLUESTAR_NEXUSMODS_API_KEY`/`BLUESTAR_STEAM_API_KEY`) > bundled (Steam sin bundled: la clave es de la cuenta del usuario y no se embarca ninguna), placeholder/blancos como ausentes y flags legacy `*_configured` sin tocar. DPAPI Windows (vía X): shim C propio `blood/native/dpapi/` CryptProtectData/CryptUnprotectData CurrentUser + CRYPTPROTECT_UI_FORBIDDEN, sin entropía como .NET, blob crudo en `<hash>.dat` intercambiable con SecureStorage .NET, seam `Dpapi` Live/NoDpapi, guardar en Windows ya no falla cerrado y sin shim sigue sin degradar a plano (`dpapi_unavailable`). Brechas: build+run Windows real del shim sin verificar (stub/IR + fixture en VM; tu prueba con clave real pendiente), clave bundled es del build, sin verificar en vivo con claves reales ni contra un keyring real (fixtures AEAD/stub) |
 | Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | verificado (parsers vía B + shortcuts VDF vía A) | Vía B: `blood/src/launcher/steam_local.blood`: parser VDF, registry.vdf (Pid/ActiveUser/AutoLoginUser, claves sensibles descartadas), libraryfolders + appmanifest → biblioteca/is_installed. Vía A: `shortcuts.vdf` binario byte-idéntico con upsert multi-perfil preservando appid/LastPlayTime/tags (ver Shortcuts). Brechas: registry Windows real, sesión/token (nunca expuesto), doctor Steam sin cablear, .lnk COM pendiente |
 | Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | verificado (scan real, vía AF-1; runtime Windows sin verificar) | `blood/src/launcher/engine.blood` detección por marcas en el orden .NET + primary executable; `prerequisites.blood` modelo/detección por hechos + LinuxRequirements puro. Vía AF-1: `services/prereq_host.blood` recolecta hechos reales — Windows: registro (vista 64-bit, shim C `native/prereq/` con WinVerifyTrust) + fallback de archivos System32/SysWOW64/app/portable, carpetas dotnet 8.* y WebView2 versionado, igual que `DetectInstalled` .NET; Linux: glibc desde banner de libc, python3 en PATH, userns por sysctls /proc, Vulkan y loader 32-bit en disco. Instaladores reconocidos se ejecutan (descarga oficial HTTPS o interno/bundleado, firma Authenticode obligatoria, exit codes .NET o re-scan; desconocidos solo con consentimiento explícito e interactivos, install-all los saltea). CLI `prerequisites check` real en Linux y Windows; Detail y post-pasos del plan escanean de verdad (fuera de Windows: solo bundleados, parcial honesto). Brechas: runtime Windows/arm64 del shim e instaladores sin verificar en VM, sin verb `runas` (elevación = UAC del instalador), hechos de binario (PE arch, Unity FileVersion) y hardware |
@@ -184,7 +184,7 @@ allá del GPL-3 del motor; headers de código obsoletos en
 `platform/webview.blood`, `gui/bigpicture.blood`, `gui/main.blood` y
 `gui/settings.blood` (declaran brechas ya cerradas).
 
-### Lista final honesta (auditoría vía AL, actualizada vías AX/BA)
+### Lista final honesta (auditoría vía AL, actualizada vías AX/BA/BB/BC/BD)
 
 Lo que queda, sin maquillar, tras la integración AS+AT+AU sobre
 `52f8d4d` (entradas 61-63: auth con cuenta/Workshop depot/branch
@@ -206,8 +206,14 @@ paridad prometidas, Import DLCs con disclaimer y mods BLU
 corregidos también en el frente estable) con wgpu-native
 pineado en CI (asset aarch64 pineado, `--install-only`,
 `--require-wgpu`, smoke con `wgpu_lib_packaged=1` + DT_NEEDED;
-pins del motor a `3a53a3d` en los 4 workflows); 2.458 claves
-×2, suite 761/761 (entrada 72). Los «gaps chicos» de arriba
+pins del motor a `3a53a3d` en los 4 workflows); notices con
+args estructurados (detalle localizado launch/download/import,
+entrada 73); 2.566 claves ×2, suite 761/761. Vías BB/BC/BD
+(entradas 73-75, sobre `2e9f2c8`): notices con args
+estructurados, paridad visual profunda contra XAML WPF y
+font/effect de tema con botones secundarios tematizados;
+87 comandos, 2.566 claves ×2, suite 761/761 (integración
+entrada 76). Los «gaps chicos» de arriba
 (Play/Kill sobre la card enfocada, ToggleLanguage sin persistir,
 `engine detect` con facts vacíos, playtime sin checkpoint,
 `already_running` fijo, `--desktop` CLI `lnk_not_ported`,
@@ -349,11 +355,21 @@ esta lista aunque no se repitan ítem por ítem.
    superficie GUI desde vía AQ).
 9. **GUI**: hover/pressed + Play aqua, iconos stroke, tema
    (border/skin/effect/floating/bottom) y `animations_enabled`
-   consumidos desde vía AT (entrada 62). Queda: toggles/tiles
-   visuales de Settings, switch del kit en rojo `.Dark`, resto
-   de `v.button` secundarios sin temar, fondo animado por
-   efecto (solo wash gradiente), font de estilo sin aplicar,
-   drag-and-drop de
+   consumidos desde vía AT (entrada 62); font de estilo, fondo
+   por efecto (gradiente por familia + franja de patrón canvas),
+   switch tematizado y botones secundarios/`ui.kit.button`
+   tematizados desde vía BD (entrada 75); paridad visual
+   profunda contra XAML WPF desde vía BB (entrada 74: tokens de
+   botón, `compact_button`, shell/Settings/Detail/Explore/
+   BigPicture medidos). Queda: cards con artwork inset (WPF
+   flush), Home sin carrusel/scroll de página, Explore sin panel
+   de filtros 296, Settings sin expanders 2 columnas,
+   BigPicture sin backdrop full-bleed ni tiles overlay y sin
+   consumir font/effect BD en su render, diálogos/toasts del kit
+   sin geometría propia, badges/callouts/dialog `.Dark`,
+   toggles/tiles visuales de Settings, familia tipográfica real (el kit
+   0.0.29 solo expone slots de peso/mono: el trait mapea a
+   mono/peso/tamaño, no a una familia), drag-and-drop de
    archivos del SO sin API en `ui`, embedding WebView bloqueado
    sin HWND, raise de ventana sin API. Login Steam GUI cerrado
    en vía AY (entrada 69); queda su escaneo real en hardware.
@@ -2613,3 +2629,136 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     localizado; CI diseñada sin activar en `docs/ci/` y corte
     de release pendiente de decisiones de Valen según
     `docs/CUTOVER_CHECKLIST.md`.
+
+73. Vía BC (2027-01-02, sobre `2e9f2c8`): args estructurados de
+    notices + códigos launch/download/import. Contrato
+    `code + detail_key + args + message` en resultados de
+    servicios/host (install plan, mods/dependencias Thunderstore,
+    extracción y host archive, transporte, runner/pump de
+    descargas, import, launch/supervisor): `message`/`notice`
+    inglés intacto para CLI/JSON, args sin secretos y sin
+    serializar. Productores migrados: dependencias, archivo
+    inseguro/duplicado/tamaños, familia io `cannot_*`, destino
+    existente, Zip-Slip, export cambiado; launch con códigos y
+    args reales (install/executable not found, unsupported,
+    compat arch, Proton, already running, not ready, handoff
+    Steam, spawn, notice ProtonDirect con código de razón umu
+    localizado antes de interpolar); descarga con códigos en
+    runner (`settle_fail` codificado: motor, slot, schedule,
+    transporte/HTTP/range/size/incomplete/SHA-256, Ready) y pump
+    (segmentos sin depots/motor, manifest pin, slot ocupado,
+    selección cambiada) propagados a `JobSnapshot`; import con
+    detalle para importado/no nuevo/ZIP/carpeta/fuentes
+    Steam/Epic/Microsoft. Host: `library.notice_text` (detalle
+    gana, luego código, fallback mensaje) + `service_notice_detail`
+    en `gui/main` con fallback al marco AZ; render localizado en
+    `apply_outcomes`, Home/Detail launch, Downloads/Detail/Home
+    descarga, post-pasos e import. i18n +108 claves ×2
+    (`String_Detail*`/`String_HostLaunch*`/`String_HostImport*`,
+    tablas regeneradas, 2.566 ×2). Evidencia (toolchain 0.0.29):
+    `blood check` ok, suite completa 761/761 (test de notices
+    extendido con detalle/fallback/launch/download/import),
+    `blood lint` exit 0 con 607 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 278 shards cada uno.
+    Sin PR, merge a `main`, issues, workflows activados ni
+    releases. Brechas honestas: quedan plantillas dinámicas sin
+    `detail_key` en la cola larga de servicios (caen al marco
+    localizado AZ con detalle inglés), historial de descargas
+    persistido sigue en inglés, y verificación real
+    Windows/arm64/WebView2/gamepad/claves sigue pendiente de CI
+    y prueba física.
+74. Vía BB paridad visual profunda (2027-01-02, sobre
+    `2e9f2c8`): fan-out de auditoría XAML WPF vs Blood en
+    Home/Library/Explore, Detail/Downloads y
+    Settings/BigPicture/diálogos. La paleta clásica ya era
+    exacta; los errores eran de layout/densidad. Corregidos:
+    tokens de botón WPF (Neutral surface con borde subtle,
+    Primary/Play sin borde e ink blanco, Danger translúcido,
+    hover/pressed por mezcla acotada, fuente Medium),
+    `compact_button` de densidad shell, sidebar con icono
+    dentro del contenedor activo (sin cápsula vacía),
+    titlebar/statusbar compactas con fondo `#0E0E12`,
+    search pill con Ctrl+K, recientes/idioma compactos,
+    switch Settings propio accent (el kit `.Dark` pintaba ON
+    en rojo), rail de secciones con `nav_button`, filas
+    Settings con borde permanente sin glifos ●/○ ni chevron
+    en toggles, hero Detail en card pad 24 con cover
+    192×110 radio 8, fact-rows label fijo + valor a la
+    izquierda, toolbar Explore temada, hero BigPicture
+    ancho, títulos de sección fijos 15.5 Bold, tabs pill,
+    Play de Home en tono neutro si no está Ready y escala
+    tipográfica con Bold/Medium/Regular reales. Evidencia
+    (toolchain 0.0.29): `blood check` ok, suite completa
+    761/761, `blood lint` exit 0 con 607 advices y
+    0 warnings. Brechas honestas: cards todavía con artwork
+    inset (WPF flush), Home sin carrusel/scroll de página,
+    Explore sin panel de filtros 296, Settings sin
+    expanders 2 columnas, BigPicture sin backdrop
+    full-bleed ni tiles overlay, diálogos del kit sin
+    geometría propia y paridad pixel pendiente de la
+    prueba física de Valen en Windows.
+75. Vía BD font/effect (2027-01-02, sobre `2e9f2c8`, rama
+    `feat/blood-track-font-effect`): `GuiTheme.font` deja de
+    perderse en `resolve_theme` (también en el `Theme` de
+    BigPicture) y `library.theme_font` lo consume en botones
+    tematizados/nav/switch —mono para terminal/matrix/blueprint,
+    tamaño ajustado para condensed, peso para classical/slab;
+    el kit 0.0.29 no registra familias en la superficie que
+    usa la GUI, así que no se promete una tipografía que no
+    existe—. Fondo por efecto: `effect_gradient` por familia
+    (aurora/neon/matrix/inferno/sakura/…) reemplaza el wash
+    genérico de la raíz y `effect_strip` dibuja el patrón del
+    efecto (grid/scanlines/dots/bands) en canvas sobre el shell
+    con `ui.canvas.Drift` (Slide/Breathe/Spin por familia, sin
+    re-correr draw; frame estático con animaciones off, como
+    WPF). Las 24 escenas ilustradas WPF no son portables 1:1
+    con strokes+Drift (sin drift de traslación, cap 256). Switch de Settings:
+    `themed_switch` propio con el primary del estilo en vez del
+    `ui.kit.switch_compact` `.Dark` rojo. Botones secundarios:
+    los 107 `v.button`/`ui.kit.button` restantes de
+    Detail/DetailSurfaces/Dialogs/Downloads/Explore/Settings/
+    Surfaces pasan a `themed_button` (Neutral, Danger en
+    delete/uninstall/remove, Primary en acciones de avance);
+    quedan badges/callouts/dialog del kit en `.Dark`.
+    Evidencia (toolchain 0.0.29): `blood check` ok, suite
+    completa 761/761 (una corrida muerta por OOM con vías
+    hermanas en paralelo, re-corrida verde), `blood lint` exit
+    0 con 607 advices y 0 warnings, IR linux-arm64 y
+    windows-x64 de 278 shards cada uno (el primer IR Windows
+    también murió por OOM y se re-corrió). Brechas: familia
+    tipográfica real sin API en el kit, patrón de efecto en
+    franja (no fondo completo animado por frame), badges/
+    callouts/dialog del kit siguen `.Dark`, verificación
+    visual real pendiente de hardware/CI como el resto.
+
+76. Integración BB+BC+BD (2027-01-02, sobre `2e9f2c8`):
+    merge en orden BC (`493f871`, notice args estructurados) →
+    BB (`c60bc2f`, paridad visual profunda) → BD (`8ee2ecc`,
+    font/effect), renumerando las entradas que las tres vías
+    reclamaban como 73 a BC=73, BB=74, BD=75 y corrigiendo la
+    referencia interna de BD en el ítem 9. Conflictos: mapa
+    (entradas al final) y BB∩BD en `explore` (8 sitios de
+    filtros quedan `compact_button` BB), `library`
+    (`theme_font(theme, 13.0, FACE_MEDIUM)` en
+    `themed_button`/`nav_button` y
+    `theme_font(theme, 11.5, FACE_SEMIBOLD)` en
+    `compact_button`: geometría/densidad BB + font BD) y
+    `settings` (switch único `themed_switch` BD con geometría
+    BB radio 11/pad 6,3/glifo WPF y hover derivado del track,
+    back compacto y rail `nav_button` BB sin marcador doble).
+    BC mergeó limpio en código; `tables.blood` regenerado con
+    `generate_i18n.py` sin diff (2.566 claves ×2). La brecha de
+    la entrada 72 «detalle dinámico de notices sigue en inglés»
+    queda parcialmente superada por la 73 (launch/download/
+    import localizados; cola larga de plantillas e historial
+    persistido siguen en inglés). Evidencia sobre el árbol
+    integrado (toolchain 0.0.29): `blood check` ok, suite
+    completa 761/761, `blood lint` exit 0 con 607 advices y
+    0 warnings, IR linux-arm64 y windows-x64 de 278 shards
+    cada uno. Sin PR, merge a `main`, issues, workflows
+    activados ni releases. Brechas: verificación real
+    Windows/arm64/WebView2/gamepad/claves y paridad pixel
+    pendientes de CI y prueba física de Valen; familia
+    tipográfica real sin API en el kit; fondo por efecto en
+    franja, no escena completa; BigPicture sin consumir
+    font/effect BD.

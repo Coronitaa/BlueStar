@@ -733,7 +733,7 @@ priv fn launch(mut s: State) {
                     "launch",
                     false,
                     "plan_refused",
-                    recorded.error.clone() ?? "launch plan refused",
+                    bluestar.gui.library.notice_text(s.language, recorded.error_code.clone() ?? "launch_plan_refused", "", recorded.error_args, recorded.error.clone() ?? "launch plan refused"),
                 )
             }
         } else {
@@ -2083,16 +2083,28 @@ priv fn status_tone(s: State) -> ui.kit.BadgeTone {
 }
 
 priv fn fact_row(mut v: ui.View<Msg>, label: str, value: str) {
+    // WPF fact table: label Caption 12 muted en columna fija,
+    // valor Body 13 a la izquierda (no a extremos, vía BB).
     v.row("fact-${label}", ui.Box { gap: 12.0 }) { mut v =>
-        v.text("fact-label", label, v.style(ui.Style {}))
-        v.space()
-        v.text("fact-value", value, v.style(ui.Style {}))
+        v.col("fact-label-col", ui.Box { w: .Fixed { pt: 140.0 } }) { mut v =>
+            v.text(
+                "fact-label", label,
+                v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+                    color: .Some(bluestar.gui.library.parse_hex_color("#8E8E9E")),
+                }),
+            )
+        }
+        v.text(
+            "fact-value", value,
+            v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR) }),
+        )
     }
 }
 
 priv fn header(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
-    v.col("detail-header", ui.Box { gap: 10.0 }) { mut v =>
+    v.col("detail-header", ui.Box { gap: 16.0 }) { mut v =>
         v.row("breadcrumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
             bluestar.gui.library.themed_button(mut v, s.theme, "back", t(s, "String_BackToInstances"), .Neutral, .Back)
             v.text(
@@ -2101,22 +2113,30 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
                 v.style(ui.Style { color: .Some(theme.muted) }),
             )
         }
-        v.row("hero", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        // Hero en card surface/borde/radio 12/pad 24 (WPF, vía BB).
+        let hero_style = v.style(ui.Style {
+            radius: 12.0 * s.theme.radius,
+            bg: .Some(theme.surface),
+            border_w: bluestar.gui.library.card_border_w(s.theme),
+            border: .Some(theme.border),
+            pad: ui.Insets.all(24.0),
+        })
+        v.row("hero", ui.Box { gap: 16.0, align: .Center, style: hero_style }) { mut v =>
             if !s.cover_image.is_none() {
                 v.image(
                     "cover",
-                    ui.Size { w: 180.0, h: 100.0 },
+                    ui.Size { w: 192.0, h: 110.0 },
                     s.cover_image,
                 )
             } else {
                 let cover_style = v.style(ui.Style {
-                    radius: 12.0 * s.theme.radius,
-                    bg: .Some(bluestar.gui.library.parse_hex_color("#24242E")),
+                    radius: 8.0 * s.theme.radius,
+                    bg: .Some(bluestar.gui.library.parse_hex_color("#1B1B22")),
                     pad: ui.Insets.all(12.0),
                 })
                 v.col(
                     "cover",
-                    ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 100.0 }, style: cover_style },
+                    ui.Box { w: .Fixed { pt: 192.0 }, h: .Fixed { pt: 110.0 }, style: cover_style },
                 ) { mut v =>
                     v.text(
                         "initials",
@@ -2129,7 +2149,7 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
                 v.text(
                     "detail-name",
                     s.record.name,
-                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
+                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_BOLD) }),
                 )
                 v.text(
                     "appid",
@@ -2190,7 +2210,9 @@ priv fn download_card(mut v: ui.View<Msg>, s: State) {
                 found.status.name()
             }
             let line_detail = if found.error is .Some(error) {
-                error.clone()
+                bluestar.gui.library.notice_text(
+                    s.language, found.error_code.clone() ?? "",
+                    found.error_detail_key, found.error_args, error)
             } else if found.status_message.trim().len() > 0 {
                 found.status_message.clone()
             } else {
@@ -2213,10 +2235,9 @@ priv fn download_card(mut v: ui.View<Msg>, s: State) {
                         bluestar.gui.library.themed_button(mut v, s.theme, "dl-cancel", t(s, "String_Cancel"), .Danger, .DownloadCancel)
                     }
                     if found.status.can_retry() && !found.is_canceling {
-                        v.button(
-                            "dl-retry",
-                            t_or(s, "String_RetryDownloadBtn", "Retry"),
-                            .DownloadRetry,
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "dl-retry",
+                            t_or(s, "String_RetryDownloadBtn", "Retry"), .Neutral, .DownloadRetry,
                         )
                     }
                 }
@@ -2228,7 +2249,7 @@ priv fn download_card(mut v: ui.View<Msg>, s: State) {
 priv fn rail(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
     let style = v.style(ui.Style { bg: .Some(theme.surface), pad: ui.Insets.all(10.0) })
-    v.col("rail", ui.Box { w: .Fixed { pt: 150.0 }, h: .Fill, gap: 8.0, style: style }) { mut v =>
+    v.col("rail", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fill, gap: 4.0, style: style }) { mut v =>
         for tab in visible_tabs(s) {
             let label = t(s, tab.label_key())
             bluestar.gui.library.nav_button(
@@ -2431,10 +2452,22 @@ priv fn overview_tab(mut v: ui.View<Msg>, s: State) {
 priv fn files_tab(mut v: ui.View<Msg>, s: State) {
     v.col("tab-files", ui.Box { gap: 10.0 }) { mut v =>
         v.row("version-modes", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("mode-latest", "Latest", .SelectVersionMode(.Latest))
-            v.button("mode-curated", "Curated", .SelectVersionMode(.Curated))
-            v.button("mode-rollback", "Rollback", .SelectVersionMode(.Rollback))
-            v.button("mode-custom", "Custom", .SelectVersionMode(.Custom))
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "mode-latest",
+                "Latest", .Neutral, .SelectVersionMode(.Latest),
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "mode-curated",
+                "Curated", .Neutral, .SelectVersionMode(.Curated),
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "mode-rollback",
+                "Rollback", .Neutral, .SelectVersionMode(.Rollback),
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "mode-custom",
+                "Custom", .Neutral, .SelectVersionMode(.Custom),
+            )
         }
         if s.record.active_build_id is .Some(build) {
             fact_row(mut v, "Build", build)
@@ -2448,10 +2481,9 @@ priv fn files_tab(mut v: ui.View<Msg>, s: State) {
         for depot in s.record.depots {
             let mark = if contains_id(s.selected_depots, depot.depot_id) { "☑" } else { "☐" }
             let name = depot.name.clone() ?? "Depot ${depot.depot_id}"
-            v.button(
-                "depot-${depot.depot_id}",
-                "${mark} ${name} · ${format_bytes(depot.size_bytes)} · ${depot.platform}",
-                .ToggleDepot(depot.depot_id),
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "depot-${depot.depot_id}",
+                "${mark} ${name} · ${format_bytes(depot.size_bytes)} · ${depot.platform}", .Neutral, .ToggleDepot(depot.depot_id),
             )
         }
         for build in s.record.build_history {
@@ -2461,7 +2493,10 @@ priv fn files_tab(mut v: ui.View<Msg>, s: State) {
                 v.style(ui.Style {}),
             )
         }
-        v.button("download-start", t(s, "String_DownloadInstallBtn"), .DownloadStart)
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "download-start",
+            t(s, "String_DownloadInstallBtn"), .Primary, .DownloadStart,
+        )
     }
 }
 
@@ -2477,15 +2512,13 @@ priv fn dlcs_tab(mut v: ui.View<Msg>, s: State) {
             v.text("gate-title", bluestar.core.dlc.gate_title(locale), v.style(ui.Style {}))
             v.text("gate-body", bluestar.core.dlc.gate_body(locale), v.style(ui.Style {}))
             let mark = if s.disclaimer_checked { "☑" } else { "☐" }
-            v.button(
-                "gate-check",
-                "${mark} ${bluestar.core.dlc.gate_checkbox(locale)}",
-                .ToggleDisclaimerCheck,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "gate-check",
+                "${mark} ${bluestar.core.dlc.gate_checkbox(locale)}", .Neutral, .ToggleDisclaimerCheck,
             )
-            v.button(
-                "gate-continue",
-                bluestar.core.dlc.gate_continue(locale),
-                .AcceptDisclaimer,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "gate-continue",
+                bluestar.core.dlc.gate_continue(locale), .Primary, .AcceptDisclaimer,
             )
         } else {
             if s.record.dlcs.len() == 0 {
@@ -2494,10 +2527,9 @@ priv fn dlcs_tab(mut v: ui.View<Msg>, s: State) {
             }
             for dlc in s.record.dlcs {
                 let mark = if contains_id(s.selected_dlcs, dlc.app_id) { "☑" } else { "☐" }
-                v.button(
-                    "dlc-${dlc.app_id}",
-                    "${mark} ${dlc.name}",
-                    .ToggleDlc(dlc.app_id),
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "dlc-${dlc.app_id}",
+                    "${mark} ${dlc.name}", .Neutral, .ToggleDlc(dlc.app_id),
                 )
             }
             fact_row(mut v, t(s, "String_DlcMethodSettingTitle"), s.record.dlc_unlocker_method.clone())
@@ -2507,13 +2539,15 @@ priv fn dlcs_tab(mut v: ui.View<Msg>, s: State) {
                 v.style(ui.Style {}),
             )
             v.row("dlc-actions", ui.Box { gap: 10.0 }) { mut v =>
-                v.button(
-                    "import-dlcs",
-                    bluestar.core.dlc.feature_name(locale),
-                    .ImportDlcs,
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "import-dlcs",
+                    bluestar.core.dlc.feature_name(locale), .Primary, .ImportDlcs,
                 )
                 if s.record.dlc_unlocker_installed {
-                    v.button("uninstall-unlocker", t(s, "String_Uninstall"), .UninstallDlcUnlocker)
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "uninstall-unlocker",
+                        t(s, "String_Uninstall"), .Danger, .UninstallDlcUnlocker,
+                    )
                 }
             }
         }
@@ -2629,10 +2663,9 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
             },
         )
         v.row("mods-toolbar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.button(
-                "mods-sort",
-                "${t(s, "String_SortBy")}: ${s.mods_sort}",
-                .CycleModsSort,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "mods-sort",
+                "${t(s, "String_SortBy")}: ${s.mods_sort}", .Neutral, .CycleModsSort,
             )
         }
         v.row("loader-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -2641,10 +2674,22 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
                 t_or(s, "String_ModLoader", "Mod loader"),
                 v.style(ui.Style {}),
             )
-            v.button("loader-install-bepinex", "BepInEx", .InstallLoader("bepinex"))
-            v.button("loader-uninstall-bepinex", "BepInEx ✕", .UninstallLoader("bepinex"))
-            v.button("loader-install-ue4ss", "UE4SS", .InstallLoader("ue4ss"))
-            v.button("loader-uninstall-ue4ss", "UE4SS ✕", .UninstallLoader("ue4ss"))
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "loader-install-bepinex",
+                "BepInEx", .Neutral, .InstallLoader("bepinex"),
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "loader-uninstall-bepinex",
+                "BepInEx ✕", .Danger, .UninstallLoader("bepinex"),
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "loader-install-ue4ss",
+                "UE4SS", .Neutral, .InstallLoader("ue4ss"),
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "loader-uninstall-ue4ss",
+                "UE4SS ✕", .Danger, .UninstallLoader("ue4ss"),
+            )
         }
         for backend in ["bepinex", "ue4ss"] {
             let label = if backend == "ue4ss" { "UE4SS" } else { "BepInEx" }
@@ -2676,17 +2721,9 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
                     v.style(ui.Style {}),
                 )
                 if found is .Some(item) && item.installed {
-                    v.button(
-                        "loader-toggle-${backend}",
-                        if item.enabled {
-                            t_or(s, "String_Disable", "Disable")
-                        } else {
-                            t_or(s, "String_Enable", "Enable")
-                        },
-                        .ToggleLoader {
-                            backend: backend.clone(),
-                            enable: !item.enabled,
-                        },
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "loader-toggle-${backend}",
+                        if item.enabled { t_or(s, "String_Disable", "Disable") } else { t_or(s, "String_Enable", "Enable") }, .Neutral, .ToggleLoader { backend: backend.clone(), enable: !item.enabled, },
                     )
                 }
             }
@@ -2738,8 +2775,14 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
                         v.style(ui.Style {}),
                     )
                     v.space()
-                    v.button("mod-toggle-${mod.id}", t(s, "String_RailMods"), .ToggleMod(mod.id.clone()))
-                    v.button("mod-uninstall-${mod.id}", t(s, "String_Uninstall"), .UninstallMod(mod.id.clone()))
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "mod-toggle-${mod.id}",
+                        t(s, "String_RailMods"), .Neutral, .ToggleMod(mod.id.clone()),
+                    )
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "mod-uninstall-${mod.id}",
+                        t(s, "String_Uninstall"), .Danger, .UninstallMod(mod.id.clone()),
+                    )
                 }
             }
         }
@@ -2747,9 +2790,18 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
             v.text("mods-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
         }
         v.row("mods-browse-actions", ui.Box { gap: 10.0 }) { mut v =>
-            v.button("mods-browse", t(s, "String_AvailableModsTitle"), .BrowseMods)
-            v.button("mods-workshop", "Workshop", .OpenWorkshopPage)
-            v.button("mods-nexus", "Nexus", .OpenNexusPage)
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "mods-browse",
+                t(s, "String_AvailableModsTitle"), .Neutral, .BrowseMods,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "mods-workshop",
+                "Workshop", .Neutral, .OpenWorkshopPage,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "mods-nexus",
+                "Nexus", .Neutral, .OpenNexusPage,
+            )
         }
     }
 }
@@ -2777,10 +2829,9 @@ priv fn emulator_tab(mut v: ui.View<Msg>, s: State) {
                     v.style(ui.Style {}),
                 )
                 v.space()
-                v.button(
-                    "layer-remove-${layer.layer_id}",
-                    t(s, "String_Uninstall"),
-                    .RemoveFixLayer(layer.layer_id.clone()),
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "layer-remove-${layer.layer_id}",
+                    t(s, "String_Uninstall"), .Danger, .RemoveFixLayer(layer.layer_id.clone()),
                 )
             }
         }
@@ -2788,28 +2839,31 @@ priv fn emulator_tab(mut v: ui.View<Msg>, s: State) {
             v.col("option-${option.id()}", ui.Box { gap: 4.0 }) { mut v =>
                 v.text("option-name", option.display_name(), v.style(ui.Style {}))
                 v.text("option-desc", option.description(), v.style(ui.Style {}))
-                v.button(
-                    "deploy-${option.id()}",
-                    t(s, "String_Install"),
-                    .DeployEmulator(option.id()),
+                bluestar.gui.library.themed_button(
+                    mut v, s.theme, "deploy-${option.id()}",
+                    t(s, "String_Install"), .Neutral, .DeployEmulator(option.id()),
                 )
                 v.row("vote-${option.id()}", ui.Box { gap: 8.0 }) { mut v =>
-                    v.button(
-                        "vote-works-${option.id()}",
-                        t_or(s, "String_FeedbackWorks", "Works"),
-                        .VoteEmulator { option: option.id(), positive: true },
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "vote-works-${option.id()}",
+                        t_or(s, "String_FeedbackWorks", "Works"), .Neutral, .VoteEmulator { option: option.id(), positive: true },
                     )
-                    v.button(
-                        "vote-broken-${option.id()}",
-                        t_or(s, "String_FeedbackBroken", "Doesn't work"),
-                        .VoteEmulator { option: option.id(), positive: false },
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "vote-broken-${option.id()}",
+                        t_or(s, "String_FeedbackBroken", "Doesn't work"), .Neutral, .VoteEmulator { option: option.id(), positive: false },
                     )
                 }
             }
         }
         v.row("emulator-actions", ui.Box { gap: 10.0 }) { mut v =>
-            v.button("emulator-toggle", t(s, "String_RailEmulator"), .ToggleEmulator)
-            v.button("emulator-uninstall", t(s, "String_EngineUninstallBtn"), .UninstallEmulator)
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "emulator-toggle",
+                t(s, "String_RailEmulator"), .Neutral, .ToggleEmulator,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "emulator-uninstall",
+                t(s, "String_EngineUninstallBtn"), .Danger, .UninstallEmulator,
+            )
         }
         profiles_section(mut v, s)
     }
@@ -2911,16 +2965,14 @@ priv fn profiles_section(mut v: ui.View<Msg>, s: State) {
                         )
                     }
                     if item.importable {
-                        v.button(
-                            "profile-import-${item.id}",
-                            t_or(s, "String_ReFixImportProfileBtn", "Import profile"),
-                            .ImportProfile(item.id.clone()),
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "profile-import-${item.id}",
+                            t_or(s, "String_ReFixImportProfileBtn", "Import profile"), .Neutral, .ImportProfile(item.id.clone()),
                         )
                     } else if !item.active && !is_running(s) {
-                        v.button(
-                            "profile-activate-${item.id}",
-                            t_or(s, "String_ReFixApplyProfileBtn", "Use for game"),
-                            .ActivateProfile(item.id.clone()),
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "profile-activate-${item.id}",
+                            t_or(s, "String_ReFixApplyProfileBtn", "Use for game"), .Neutral, .ActivateProfile(item.id.clone()),
                         )
                     }
                 }
@@ -2934,15 +2986,13 @@ priv fn profiles_section(mut v: ui.View<Msg>, s: State) {
                 ui.FieldSpec { w: .Fixed { pt: 220.0 } },
                 |move value| .ProfileNameChanged { value: move value },
             )
-            v.button(
-                "profile-create",
-                t_or(s, "String_ReFixCreateProfileBtn", "New profile"),
-                .CreateProfile,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "profile-create",
+                t_or(s, "String_ReFixCreateProfileBtn", "New profile"), .Neutral, .CreateProfile,
             )
-            v.button(
-                "profiles-refresh",
-                t_or(s, "String_ReScanBtn", "Re-Scan"),
-                .RefreshProfiles,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "profiles-refresh",
+                t_or(s, "String_ReScanBtn", "Re-Scan"), .Neutral, .RefreshProfiles,
             )
         }
     }
@@ -2963,7 +3013,10 @@ priv fn prerequisites_tab(mut v: ui.View<Msg>, s: State) {
         if s.record.engine is .Some(engine) {
             fact_row(mut v, "Engine", engine.name.clone())
         }
-        v.button("prereq-scan", t(s, "String_ReScanBtn"), .ScanPrerequisites)
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "prereq-scan",
+            t(s, "String_ReScanBtn"), .Neutral, .ScanPrerequisites,
+        )
         if s.prerequisites_scanned {
             if s.prerequisites.len() == 0 {
                 v.text(
@@ -3011,7 +3064,10 @@ priv fn prerequisites_tab(mut v: ui.View<Msg>, s: State) {
 
 priv fn setting_toggle(mut v: ui.View<Msg>, s: State, key: str, value: bool) {
     let mark = if value { "☑" } else { "☐" }
-    v.button("setting-${key}", "${mark} ${key}", .ToggleSetting(key.clone()))
+    bluestar.gui.library.themed_button(
+        mut v, s.theme, "setting-${key}",
+        "${mark} ${key}", .Neutral, .ToggleSetting(key.clone()),
+    )
 }
 
 priv fn settings_tab(mut v: ui.View<Msg>, s: State) {
@@ -3028,9 +3084,18 @@ priv fn settings_tab(mut v: ui.View<Msg>, s: State) {
         setting_toggle(mut v, s, "force_install_all_dlcs", s.record.force_install_all_dlcs)
         setting_toggle(mut v, s, "is_build_pinned", s.record.is_build_pinned)
         v.row("danger-zone", ui.Box { gap: 10.0 }) { mut v =>
-            v.button("export", t(s, "String_ExportInstanceBtn"), .ExportInstance)
-            v.button("uninstall-files", t(s, "String_Uninstall"), .UninstallGameFiles)
-            v.button("delete", t(s, "String_DeleteInstanceEntirelyBtn"), .DeleteInstance)
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "export",
+                t(s, "String_ExportInstanceBtn"), .Neutral, .ExportInstance,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "uninstall-files",
+                t(s, "String_Uninstall"), .Danger, .UninstallGameFiles,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "delete",
+                t(s, "String_DeleteInstanceEntirelyBtn"), .Danger, .DeleteInstance,
+            )
         }
     }
 }
@@ -3038,8 +3103,14 @@ priv fn settings_tab(mut v: ui.View<Msg>, s: State) {
 priv fn logs_tab(mut v: ui.View<Msg>, s: State) {
     v.col("tab-logs", ui.Box { gap: 8.0 }) { mut v =>
         v.row("logs-actions", ui.Box { gap: 10.0 }) { mut v =>
-            v.button("logs-clear", t(s, "String_ClearLogsBtn"), .ClearLogs)
-            v.button("logs-copy", t(s, "String_CopyLogsBtn"), .CopyLogs)
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "logs-clear",
+                t(s, "String_ClearLogsBtn"), .Neutral, .ClearLogs,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "logs-copy",
+                t(s, "String_CopyLogsBtn"), .Neutral, .CopyLogs,
+            )
         }
         for i in 0..s.logs.len() {
             v.text("log-${i}", s.logs[i], v.style(ui.Style {}))
@@ -3066,10 +3137,22 @@ priv fn webview_panel(mut v: ui.View<Msg>, s: State) {
                 v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
             )
             v.space()
-            v.button("webview-back", "←", .WebViewBack)
-            v.button("webview-forward", "→", .WebViewForward)
-            v.button("webview-reload", "↻", .WebViewReload)
-            v.button("webview-close", "✕", .WebViewClose)
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "webview-back",
+                "←", .Neutral, .WebViewBack,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "webview-forward",
+                "→", .Neutral, .WebViewForward,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "webview-reload",
+                "↻", .Neutral, .WebViewReload,
+            )
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "webview-close",
+                "✕", .Neutral, .WebViewClose,
+            )
         }
         v.text(
             "webview-url",
@@ -3109,7 +3192,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
             gap: 14.0,
             style: v.style(ui.Style {
                 bg: .Some(theme.bg),
-                pad: ui.Insets.all(20.0),
+                pad: ui.Insets.xy(32.0, 20.0),
             }),
         },
     ) { mut v =>

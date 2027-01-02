@@ -566,9 +566,16 @@ priv fn launch_card(mut s: State, card: bluestar.gui.library.GameCard) {
     let intent = bluestar.gui.library.launch_intent(card, s.facts)
     if intent is .Some(recorded) {
         s.notice = if recorded.plan_kind is .Some(kind) {
-            "${t(s, "String_Play")}: ${recorded.instance_name} (${kind})"
+            let base = "${t(s, "String_Play")}: ${recorded.instance_name} (${kind})"
+            if recorded.error is .Some(text) {
+                "${base} — ${bluestar.gui.library.notice_text(s.language, recorded.notice_code.clone() ?? "", "", recorded.notice_args, text)}"
+            } else {
+                base
+            }
         } else {
-            recorded.error.clone() ?? ""
+            bluestar.gui.library.notice_text(
+                s.language, recorded.error_code.clone() ?? "", "",
+                recorded.error_args, recorded.error.clone() ?? "")
         }
         s.launch_log.push(recorded)
     } else if card.status == .Error || card.status == .NotInstalled {
@@ -1040,6 +1047,9 @@ priv fn download_job_view(
         eta_seconds: job.eta_seconds,
         status_message: job.status_message.clone(),
         error: job.error.clone(),
+        error_code: job.error_code.clone(),
+        error_args: job.error_args.clone(),
+        error_detail_key: job.error_detail_key.clone(),
         is_canceling: job.is_canceling,
     }
 }
@@ -1143,7 +1153,7 @@ pub fn apply_download_snapshot(
         if job.finished_seq > previous_seq && previous_seq > 0
             && job.status.can_remove() {
             s.notice = if job.error is .Some(error) {
-                "${job.name}: ${error}"
+                "${job.name}: ${bluestar.gui.library.notice_text(s.language, job.error_code.clone() ?? "", job.error_detail_key, job.error_args, error)}"
             } else {
                 "${job.name}: ${job.status_message}"
             }
@@ -2408,7 +2418,19 @@ priv fn nav_item(
     move msg: Msg,
 ) {
     let p = palette(s)
-    v.row("${key}-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+    // WPF CompactSidebarNavButton: icono dentro del contenedor
+    // activo (tinte accent), no cápsula vacía al lado (vía BB).
+    let row_style = v.style(ui.Style {
+        radius: 8.0 * s.theme.radius,
+        bg: .Some(if active {
+            ui.Color.mix_srgb(p.sidebar, p.accent, 0.14)
+        } else {
+            ui.Color.clear()
+        }),
+        pad: ui.Insets.xy(if label.len() == 0 { 8.0 } else { 6.0 }, 4.0),
+        animate: s.theme.animations,
+    })
+    v.row("${key}-row", ui.Box { align: .Center, gap: 6.0, style: row_style }) { mut v =>
         bluestar.gui.library.stroke_icon(
             mut v, "${key}-icon", icon, 18.0,
             if active { p.accent } else { p.muted },
@@ -2481,7 +2503,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
         bg: .Some(p.sidebar),
         border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(bluestar.gui.library.card_border_color(s.theme, p.border)),
-        pad: ui.Insets.all(if labelled { 14.0 } else { 10.0 }),
+        pad: ui.Insets.all(if labelled { 14.0 } else { 6.0 }),
         glass: bluestar.gui.library.skin_glass(s.theme),
         shadow_blur: if floating && blur == 0.0 { 24.0 } else { blur },
         shadow_dy: if floating && dy == 0.0 { 6.0 } else { dy },
@@ -2489,7 +2511,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
         animate: s.theme.animations,
         fade_enter: s.theme.animations,
     })
-    v.col("sidebar", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 8.0, style: style }) { mut v =>
+    v.col("sidebar", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 4.0, style: style }) { mut v =>
         if labelled {
             v.text(
                 "logo",
@@ -2504,7 +2526,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
             )
         }
         nav_items(mut v, s)
-        tbutton(mut v, s, "nav-add", "+", .Primary, .OpenImportMenu)
+        bluestar.gui.library.compact_button(mut v, s.theme, "nav-add", "+", .Primary, .OpenImportMenu)
         // Recent instance shortcuts (up to 5), like MainWindow.
         let recent = recent_cards(s, 5)
         if recent.len() > 0 {
@@ -2525,7 +2547,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
                 } else {
                     bluestar.gui.library.cover_initials(card.name)
                 }
-                tbutton(mut v, s, "recent-${i}", label, .Neutral, .SelectId { id: card.id.clone() })
+                bluestar.gui.library.compact_button(mut v, s.theme, "recent-${i}", label, .Neutral, .SelectId { id: card.id.clone() })
             }
         }
         v.space()
@@ -2542,7 +2564,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
         } else {
             "EN"
         }
-        tbutton(mut v, s, "language", language_label, .Neutral, .ToggleLanguage)
+        bluestar.gui.library.compact_button(mut v, s.theme, "language", language_label, .Neutral, .ToggleLanguage)
     }
 }
 
@@ -2555,7 +2577,7 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
         bg: .Some(hex("#0E0E12")),
         border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
-        pad: ui.Insets.all(10.0),
+        pad: ui.Insets.xy(12.0, 4.0),
     })
     let screen_title = match s.screen {
         .Home => t(s, "String_NavDashboard")
@@ -2577,10 +2599,10 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
         }
         v.text("screen-title", screen_title, v.style(ui.Style { color: .Some(p.secondary_text) }))
         v.space()
-        tbutton(mut v, s, "search-pill", t(s, "String_SearchLibraryPlaceholder"), .Neutral, .OpenPalette)
+        bluestar.gui.library.compact_button(mut v, s.theme, "search-pill", "${t(s, "String_SearchLibraryPlaceholder")}  Ctrl+K", .Neutral, .OpenPalette)
         v.space()
         if active_downloads(s) > 0 {
-            tbutton(mut v, s, "downloads-pill", "${active_downloads(s)}", .Primary, .ShowDownloads)
+            bluestar.gui.library.compact_button(mut v, s.theme, "downloads-pill", "↓ ${active_downloads(s)}", .Primary, .ShowDownloads)
         }
     }
 }
@@ -2589,10 +2611,10 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
 priv fn statusbar(mut v: ui.View<Msg>, s: State) {
     let p = palette(s)
     let style = v.style(ui.Style {
-        bg: .Some(p.sidebar),
+        bg: .Some(hex("#0E0E12")),
         border_w: bluestar.gui.library.card_border_w(s.theme),
         border: .Some(p.border),
-        pad: ui.Insets.all(8.0),
+        pad: ui.Insets.xy(12.0, 2.0),
     })
     v.row("statusbar", ui.Box { align: .Center, gap: 10.0, style: style }) { mut v =>
         let downloads = active_downloads(s)
@@ -2601,9 +2623,9 @@ priv fn statusbar(mut v: ui.View<Msg>, s: State) {
         } else {
             "↓ ${t_or(s, "String_ViewDownloads", "Downloads")}"
         }
-        tbutton(mut v, s, "downloads", label, .Neutral, .ShowDownloads)
+        bluestar.gui.library.compact_button(mut v, s.theme, "downloads", label, .Neutral, .ShowDownloads)
         if s.surfaces.tasks.len() > 0 {
-            tbutton(mut v, s, "tasks-flyout", bluestar.gui.surfaces.status_text(s.surfaces), .Neutral, .ToggleTasksFlyout)
+            bluestar.gui.library.compact_button(mut v, s.theme, "tasks-flyout", bluestar.gui.surfaces.status_text(s.surfaces), .Neutral, .ToggleTasksFlyout)
         }
         v.space()
         if s.notice.len() > 0 {
@@ -2740,12 +2762,12 @@ priv fn featured_hero(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.
             v.text(
                 "hero-kicker",
                 t(s, "String_PageFeaturedContinue"),
-                v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.play) }),
+                v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.accent) }),
             )
             v.text(
                 "hero-name",
                 card.name,
-                v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+                v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_BOLD), color: .Some(p.text) }),
             )
             v.row("hero-badges", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 ui.kit.badge(
@@ -2774,7 +2796,7 @@ priv fn featured_hero(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.
                 )
             }
             v.row("hero-actions", ui.Box { gap: 10.0 }) { mut v =>
-                tbutton(mut v, s, "hero-play", t(s, "String_Play"), .Play, .Launch)
+                tbutton(mut v, s, "hero-play", t(s, "String_Play"), if card.status == .Ready { .Play } else { .Neutral }, .Launch)
                 tbutton(mut v, s, "hero-detail", t_or(s, "String_BigPictureDetailsBtn", "Details"), .Neutral, .OpenDetail)
             }
         }
@@ -2791,7 +2813,7 @@ priv fn section_header(mut v: ui.View<Msg>, s: State, id: str, title: str) {
             v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
         )
         v.space()
-        tbutton(mut v, s, "view-all", t(s, "String_ViewAll"), .Neutral, .ShowLibrary)
+        bluestar.gui.library.compact_button(mut v, s.theme, "view-all", t(s, "String_ViewAll"), .Neutral, .ShowLibrary)
     }
 }
 
@@ -2805,7 +2827,7 @@ priv fn home_main(mut v: ui.View<Msg>, s: State) {
         if selected(s) is .Some(card) {
             featured_hero(mut v, s, card)
         }
-        section_header(mut v, s, "recent-header", "🎮 ${t(s, "String_RecentInstances")}")
+        section_header(mut v, s, "recent-header", t(s, "String_RecentInstances"))
         toolbar(mut v, s)
         if s.cards.len() == 0 {
             v.col("empty", ui.Box { gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
@@ -2857,7 +2879,7 @@ priv fn library_main(mut v: ui.View<Msg>, s: State) {
             v.text(
                 "title",
                 t(s, "String_LibraryTitle"),
-                v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+                v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_BOLD), color: .Some(p.text) }),
             )
             stat_chip(mut v, s, "count-pill", "${s.cards.len()}", t(s, "String_InstancesStat"), p.accent)
             v.space()
@@ -3007,17 +3029,13 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         )
         return
     }
+    // Per-effect animated background (vía BD): the gradient is
+    // the effect family's own wash; `animate`/`fade_enter` on the
+    // root style carry the motion when animations are on, and
+    // with animations off the same gradient is the still frame.
     let root_gradient: Option<ui.Gradient> = .None
-    if bluestar.gui.library.effect_active(s.theme) {
-        root_gradient = bluestar.gui.library.skin_gradient(s.theme)
-        if root_gradient is .None {
-            root_gradient = .Some(ui.Gradient {
-                from: theme.bg,
-                to: ui.Color.mix_srgb(theme.bg, theme.accent, 0.22),
-                vertical: true,
-                rim_alpha: 0.0,
-            })
-        }
+    if s.theme.effect != "none" && s.theme.effect.len() > 0 {
+        root_gradient = bluestar.gui.library.effect_gradient(s.theme)
     }
     v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style {
         bg: .Some(theme.bg),
@@ -3025,6 +3043,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         animate: s.theme.animations,
         fade_enter: s.theme.animations,
     }) }) { mut v =>
+        bluestar.gui.library.effect_strip(mut v, s.theme)
         titlebar(mut v, s)
         v.scope(
             "update-banner",

@@ -19,10 +19,28 @@ namespace bluestar.downloads.transport
 /// with credentials (provider keys travel in headers, never in URLs).
 pub struct TransportError {
     pub message: str
+    /// Stable code + localizable detail (vía BC); empty when the
+    /// failure is a raw transport description with no template.
+    pub code: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn transport_error(message: str) -> TransportError {
     TransportError { message: message.clone() }
+}
+
+priv fn transport_error_detail(
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+) -> TransportError {
+    let error = transport_error(message)
+    error.code = code.clone()
+    error.detail_key = detail_key.clone()
+    error.args = args.clone()
+    move error
 }
 
 /// Buffered response for provider JSON/text payloads.
@@ -43,7 +61,7 @@ pub fn FetchResult.text(result: FetchResult) -> str fails { TransportError } {
     }
     match (try bytes.to_str()) {
         .Ok(text) => text
-        .Err(_) => fail transport_error("response body is not valid UTF-8")
+        .Err(_) => fail transport_error_detail("download_failed", "response_not_utf8", [], "response body is not valid UTF-8")
     }
 }
 
@@ -57,12 +75,12 @@ priv fn build_request(
         "put" => http.ClientRequest.put(spec.url)
         "patch" => http.ClientRequest.patch(spec.url)
         "delete" => http.ClientRequest.delete(spec.url)
-        _ => fail transport_error("unsupported HTTP method '${spec.method}'")
+        _ => fail transport_error_detail("download_failed", "unsupported_http_method", [spec.method.clone()], "unsupported HTTP method '${spec.method}'")
     }
     for header in spec.headers {
         request = match (try request.with_header(header.0.clone(), header.1.clone())) {
             .Ok(next) => next
-            .Err(_) => fail transport_error("invalid request header '${header.0}'")
+            .Err(_) => fail transport_error_detail("download_failed", "invalid_request_header", [header.0.clone()], "invalid request header '${header.0}'")
         }
     }
     if spec.body is .Some(body) {
@@ -184,7 +202,7 @@ pub fn download_to_file(
         .Ok(value) => value
         .Err(error) => {
             http.Client.close_body_quiet(move body)
-            fail transport_error("cannot create '${path}': ${error}")
+            fail transport_error_detail("io_error", "cannot_create_path", [path.clone(), "${error}"], "cannot create '${path}': ${error}")
         }
     }
     let total: u64 = 0
@@ -201,7 +219,7 @@ pub fn download_to_file(
                         .Err(error) => {
                             http.Client.close_body_quiet(move body)
                             std.sys.AtomicFile.abort(move file)
-                            fail transport_error("cannot write '${path}': ${error}")
+                            fail transport_error_detail("io_error", "cannot_write_path", [path.clone(), "${error}"], "cannot write '${path}': ${error}")
                         }
                     }
                 }
@@ -224,7 +242,7 @@ pub fn download_to_file(
             chunks: chunks,
             progress_samples: samples,
         }
-        .Err(error) => fail transport_error("cannot commit '${path}': ${error}")
+        .Err(error) => fail transport_error_detail("io_error", "cannot_commit_path", [path.clone(), "${error}"], "cannot commit '${path}': ${error}")
     }
 }
 
@@ -239,7 +257,7 @@ pub fn file_sha256_hex(
     let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
         .Ok(value) => value
         .Err(error) => {
-            fail transport_error("cannot read '${path}': ${error}")
+            fail transport_error_detail("io_error", "cannot_read_path", [path.clone(), "${error}"], "cannot read '${path}': ${error}")
         }
     }
     let hasher = std.crypto.Sha256.new()
@@ -252,7 +270,7 @@ pub fn file_sha256_hex(
             .Ok(value) => value
             .Err(error) => {
                 std.sys.Fs.close_quiet(move fd)
-                fail transport_error("cannot read '${path}': ${error}")
+                fail transport_error_detail("io_error", "cannot_read_path", [path.clone(), "${error}"], "cannot read '${path}': ${error}")
             }
         }
         if read == 0 {

@@ -835,8 +835,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         .None => .None
     }
     let umu_run = locate_umu_run(home.clone(), separator)
-    let (umu_usable, umu_fallback_reason) =
-        bluestar.services.launcher.umu_usable_reason(
+    let (umu_usable, umu_fallback_reason, umu_fallback_reason_code) =
+        bluestar.services.launcher.umu_usable_reason_code(
             umu_health(umu_run.clone()))
     let compat_prefix_root: Option<str> = .None
     if os is .Linux {
@@ -1029,6 +1029,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             umu_run: umu_run.clone(),
             umu_usable: umu_usable,
             umu_fallback_reason: umu_fallback_reason.clone(),
+            umu_fallback_reason_code: umu_fallback_reason_code.clone(),
             proton_script: proton_script.clone(),
             wineserver: wineserver.clone(),
             compat_prefix_root: compat_prefix_root.clone(),

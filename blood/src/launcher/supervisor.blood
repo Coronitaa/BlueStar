@@ -111,6 +111,8 @@ pub struct SupervisorResult {
     pub successor_outlived_launcher: bool
     pub playtime_ms: u64
     pub error: Option<str>
+    pub error_code: Option<str> = .None
+    pub error_args: Vec<str> = []
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -323,6 +325,17 @@ priv fn kill_group(pgid: u32, extra_pids: Vec<u32>) needs {
 
 priv fn failed_result(started_ms: u64, message: str) -> SupervisorResult
 needs { std.sys.Clock } {
+    failed_result_code(started_ms, "", [], message)
+}
+
+/// Failed result with a stable code + structured args (vía BC)
+/// for GUI i18n; `error` stays the English message.
+priv fn failed_result_code(
+    started_ms: u64,
+    code: str,
+    args: Vec<str>,
+    message: str,
+) -> SupervisorResult needs { std.sys.Clock } {
     SupervisorResult {
         initial_pid: 0,
         adopted_pids: [],
@@ -335,6 +348,8 @@ needs { std.sys.Clock } {
         successor_outlived_launcher: false,
         playtime_ms: 0,
         error: .Some(message.clone()),
+        error_code: if code.len() > 0 { .Some(code.clone()) } else { .None },
+        error_args: args.clone(),
     }
 }
 
@@ -347,7 +362,7 @@ pub fn run_supervised(spec: SupervisorSpec) -> SupervisorResult needs {
 } {
     let started_ms = now_ms()
     if spec.program.trim().len() == 0 {
-        return failed_result(started_ms, "Launcher program is not configured.")
+        return failed_result_code(started_ms, "launcher_not_configured", [], "Launcher program is not configured.")
     }
     let known = bluestar.launcher.session.collect_known_exe_names(spec.known_exe_names)
     let baseline = bluestar.launcher.session.baseline_pids(
@@ -375,8 +390,9 @@ pub fn run_supervised(spec: SupervisorSpec) -> SupervisorResult needs {
     })) {
         .Ok(value) => value
         .Err(error) => {
-            return failed_result(
-                started_ms,
+            return failed_result_code(
+                started_ms, "launcher_spawn_failed",
+                [spec.program.clone(), "${error}"],
                 "cannot start launcher '${spec.program}': ${error}",
             )
         }

@@ -2815,9 +2815,15 @@ priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
                         } else {
                             toast.action_label.clone()
                         }
-                        v.button("toast-action", label, .ToastAction(toast.id))
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "toast-action",
+                            label, .Neutral, .ToastAction(toast.id),
+                        )
                     }
-                    v.button("toast-dismiss", "✕", .ToastDismiss(toast.id))
+                    bluestar.gui.library.themed_button(
+                        mut v, s.theme, "toast-dismiss",
+                        "✕", .Neutral, .ToastDismiss(toast.id),
+                    )
                 }
             }
         }
@@ -2866,10 +2872,9 @@ priv fn draw_group(
         }
         let detail = if item.detail.len() > 0 { " · ${item.detail}" } else { "" }
         let disabled = if item.enabled { "" } else { " (—)" }
-        v.button(
-            "item-${group}-${item.id}",
-            "${mark}${glyph}${item_label(s, item)}${detail}${disabled}",
-            .SelectItem(i),
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "item-${group}-${item.id}",
+            "${mark}${glyph}${item_label(s, item)}${detail}${disabled}", .Neutral, .SelectItem(i),
         )
     }
 }
@@ -2970,10 +2975,9 @@ priv fn draw_install_body(
         |move value| .InstallText { field: "path", value: move value },
     )
     let browse_mark = if focused == "browse" { "› " } else { "" }
-    v.button(
-        "browse",
-        "${browse_mark}${t_or(s, "String_BrowseDirBtn", "Browse…")}",
-        .Browse,
+    bluestar.gui.library.themed_button(
+        mut v, s.theme, "browse",
+        "${browse_mark}${t_or(s, "String_BrowseDirBtn", "Browse…")}", .Neutral, .Browse,
     )
     draw_group(
         s, d, focused, "emulator",
@@ -2992,10 +2996,9 @@ priv fn draw_install_body(
     draw_group(s, d, focused, "dlc", "String_InstallModalDlcsTitle", "DLCs", mut v)
     if has_group(d, "dlc") {
         let mark = if focused == "select_all_dlcs" { "› " } else { "" }
-        v.button(
-            "select-all-dlcs",
-            "${mark}${t_or(s, "String_InstallModalSelectAllDlcs", "Select all DLCs")}",
-            .SelectAllDlcs,
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "select-all-dlcs",
+            "${mark}${t_or(s, "String_InstallModalSelectAllDlcs", "Select all DLCs")}", .Neutral, .SelectAllDlcs,
         )
     }
     draw_group(
@@ -3038,10 +3041,9 @@ priv fn draw_install_body(
     }
     let advanced_mark = if focused == "toggle_advanced" { "› " } else { "" }
     let advanced_glyph = if d.install.advanced { "▾ " } else { "▸ " }
-    v.button(
-        "toggle-advanced",
-        "${advanced_mark}${advanced_glyph}${t_or(s, "String_InstallModalAdvancedToggle", "Advanced options")}",
-        .ToggleAdvanced,
+    bluestar.gui.library.themed_button(
+        mut v, s.theme, "toggle-advanced",
+        "${advanced_mark}${advanced_glyph}${t_or(s, "String_InstallModalAdvancedToggle", "Advanced options")}", .Neutral, .ToggleAdvanced,
     )
     if d.install.advanced {
         draw_group(
@@ -3086,10 +3088,9 @@ priv fn draw_install_body(
                 }
             }
             let import_mark = if focused == "import_manifests" { "› " } else { "" }
-            v.button(
-                "import-manifests",
-                "${import_mark}${t_or(s, "String_ImportFromManifestFilesBtn", "Import .manifest files")}",
-                .ImportManifests,
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "import-manifests",
+                "${import_mark}${t_or(s, "String_ImportFromManifestFilesBtn", "Import .manifest files")}", .Neutral, .ImportManifests,
             )
         }
         draw_install_field(
@@ -3103,18 +3104,14 @@ priv fn draw_install_body(
             d.install.steam_id, mut v,
         )
         let generate_mark = if focused == "generate_steam_id" { "› " } else { "" }
-        v.button(
-            "generate-steam-id",
-            "${generate_mark}${t_or(s, "String_InstallModalGenerateRandomSteamId", "Generate random SteamID")}",
-            .GenerateSteamId {
-                seed: parse_digits(d.install.steam_id) % 999999937 + d.id * 97 + 13,
-            },
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "generate-steam-id",
+            "${generate_mark}${t_or(s, "String_InstallModalGenerateRandomSteamId", "Generate random SteamID")}", .Neutral, .GenerateSteamId { seed: parse_digits(d.install.steam_id) % 999999937 + d.id * 97 + 13, },
         )
         let reset_mark = if focused == "reset_identity" { "› " } else { "" }
-        v.button(
-            "reset-identity",
-            "${reset_mark}${t_or(s, "String_InstallModalResetIdentity", "Reset identity")}",
-            .ResetIdentity,
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "reset-identity",
+            "${reset_mark}${t_or(s, "String_InstallModalResetIdentity", "Reset identity")}", .Neutral, .ResetIdentity,
         )
         draw_group(
             s, d, focused, "fix",
@@ -3235,22 +3232,9 @@ priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
             let a = d.actions[i].clone()
             let is_focused = focused == "action:${i}"
             let mark = if is_focused { "› " } else { "" }
-            ui.kit.button(
-                mut v,
-                "action-${a.id}",
-                "${mark}${action_label(s, d, a)}",
-                ui.kit.ButtonStyle {
-                    kind: if a.destructive {
-                        .Danger
-                    } else if a.primary || is_focused {
-                        .Primary
-                    } else {
-                        .Secondary
-                    },
-                    size: .Md,
-                },
-                .Dark,
-                .SelectAction(i),
+            bluestar.gui.library.themed_button(
+                mut v, s.theme, "action-${a.id}",
+                "${mark}${action_label(s, d, a)}", if a.destructive { .Danger } else if a.primary || is_focused { .Primary } else { .Neutral }, .SelectAction(i),
             )
         }
     }
@@ -3298,10 +3282,9 @@ priv fn draw_items(s: State, d: Dialog, focused: str, mut v: ui.View<Msg>) {
             ""
         }
         let detail = if item.detail.len() > 0 { " · ${item.detail}" } else { "" }
-        v.button(
-            "item-${item.group}-${item.id}",
-            "${mark}${glyph}${item_label(s, item)}${detail}",
-            .SelectItem(i),
+        bluestar.gui.library.themed_button(
+            mut v, s.theme, "item-${item.group}-${item.id}",
+            "${mark}${glyph}${item_label(s, item)}${detail}", .Neutral, .SelectItem(i),
         )
     }
 }

@@ -54,6 +54,8 @@ pub struct ImportOutcome {
     pub scanned: u64 = 0
     pub code: str = "no_new_instances"
     pub notice: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn outcome(
@@ -70,6 +72,23 @@ priv fn outcome(
         code: code.clone(),
         notice: notice.clone(),
     }
+}
+
+/// Outcome with a localizable detail template (vía BC);
+/// `notice` stays the exact English text for CLI/JSON.
+priv fn outcome_detail(
+    move created: Vec<bluestar.storage.GameInstanceRecord>,
+    skipped: u64,
+    scanned: u64,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    notice: str,
+) -> ImportOutcome {
+    let result = outcome(move created, skipped, scanned, code, notice)
+    result.detail_key = detail_key.clone()
+    result.args = args.clone()
+    move result
 }
 
 priv fn lower(text: str) -> str {
@@ -459,8 +478,9 @@ pub fn import_candidates(
     now_unix: i64,
 ) -> ImportOutcome needs { std.sys.Fs } {
     if app_data.trim().len() == 0 {
-        return outcome(
+        return outcome_detail(
             [], 0, candidates.len(), "invalid_argument",
+            "import_no_app_data", [],
             "Import unavailable: no app data directory.",
         )
     }
@@ -487,8 +507,10 @@ pub fn import_candidates(
         match (try std.sys.Fs.make_dir_all(dir)) {
             .Ok(_) => {}
             .Err(error) => {
-                return outcome(
+                return outcome_detail(
                     move created, skipped, candidates.len(), "io_error",
+                    "import_create_folder_failed",
+                    [record.name.clone(), "${error}"],
                     "Could not create instance folder for ${record.name}: ${error}",
                 )
             }
@@ -501,8 +523,10 @@ pub fn import_candidates(
             .Ok(_) => {}
             .Err(error) => {
                 let _ = try std.sys.Fs.remove(tmp)
-                return outcome(
+                return outcome_detail(
                     move created, skipped, candidates.len(), "io_error",
+                    "import_write_instance_failed",
+                    [record.name.clone(), "${error}"],
                     "Could not write instance.json for ${record.name}: ${error}",
                 )
             }
@@ -511,8 +535,10 @@ pub fn import_candidates(
             .Ok(_) => {}
             .Err(error) => {
                 let _ = try std.sys.Fs.remove(tmp)
-                return outcome(
+                return outcome_detail(
                     move created, skipped, candidates.len(), "io_error",
+                    "import_finish_failed",
+                    [record.name.clone(), "${error}"],
                     "Could not finish importing ${record.name}: ${error}",
                 )
             }
@@ -531,15 +557,34 @@ pub fn import_candidates(
         } else {
             notice
         }
-        return outcome(
-            move created, skipped, candidates.len(), "imported", full_notice,
+        let detail_key = if created.len() == 1 {
+            if skipped > 0 { "imported_one_skipped" } else { "imported_one" }
+        } else if skipped > 0 {
+            "imported_many_skipped"
+        } else {
+            "imported_many"
+        }
+        let first = if created.len() == 1 {
+            created[0].name.clone()
+        } else {
+            "${created.len()}"
+        }
+        return outcome_detail(
+            move created, skipped, candidates.len(), "imported",
+            detail_key, [first, "${skipped}"], full_notice,
         )
     }
-    outcome(
+    outcome_detail(
         move created,
         skipped,
         candidates.len(),
         "no_new_instances",
+        if candidates.len() == 0 {
+            "no_games_found"
+        } else {
+            "all_already_in_library"
+        },
+        [],
         if candidates.len() == 0 {
             "No games found to import."
         } else {
@@ -934,8 +979,9 @@ pub fn scan_and_import(
         "epic" => scan_epic(separator, env)
         "microsoft" => scan_microsoft(separator, env)
         _ => {
-            return outcome(
+            return outcome_detail(
                 [], 0, 0, "invalid_argument",
+                "unknown_import_source", [source.clone()],
                 "Unknown import source: ${source}",
             )
         }
@@ -1011,8 +1057,9 @@ pub fn import_folder(
 ) -> ImportOutcome needs { std.sys.Fs } {
     let path = trim_trailing_separators(folder)
     if path.len() == 0 || !is_dir(path) {
-        return outcome(
+        return outcome_detail(
             [], 0, 0, "not_found",
+            "import_folder_not_found", [folder.clone()],
             "Import folder not found: ${folder}",
         )
     }
@@ -1069,29 +1116,33 @@ pub fn import_zip(
     now_unix: i64,
 ) -> ImportOutcome needs { std.sys.Fs } {
     if app_data.trim().len() == 0 {
-        return outcome(
+        return outcome_detail(
             [], 0, 0, "invalid_argument",
+            "import_no_app_data", [],
             "Import unavailable: no app data directory.",
         )
     }
     let stat = match (try std.sys.Fs.stat(zip_path)) {
         .Ok(value) => value
         .Err(_) => {
-            return outcome(
+            return outcome_detail(
                 [], 0, 0, "not_found",
+                "import_zip_not_found", [zip_path.clone()],
                 "Import ZIP not found: ${zip_path}",
             )
         }
     }
     if stat.kind is .Dir {
-        return outcome(
+        return outcome_detail(
             [], 0, 0, "not_found",
+            "import_zip_not_found", [zip_path.clone()],
             "Import ZIP not found: ${zip_path}",
         )
     }
     if stat.len > MAX_IMPORT_ZIP_BYTES {
-        return outcome(
+        return outcome_detail(
             [], 0, 0, "too_large",
+            "import_zip_too_large", ["${MAX_IMPORT_ZIP_BYTES}"],
             "ZIP is larger than the in-memory import limit (${MAX_IMPORT_ZIP_BYTES} bytes); extract it and import the folder instead.",
         )
     }
@@ -1099,8 +1150,9 @@ pub fn import_zip(
     for record in load_existing(app_data, separator) {
         if record.source_archive_path is .Some(archive)
             && path_key(archive) == path_key(zip_path) {
-            return outcome(
+            return outcome_detail(
                 [], 1, 1, "no_new_instances",
+                "already_imported_zip", [record.name.clone()],
                 "${record.name} was already imported from this ZIP.",
             )
         }
@@ -1108,8 +1160,9 @@ pub fn import_zip(
     let bytes = match (try std.sys.Fs.read(zip_path)) {
         .Ok(value) => value
         .Err(error) => {
-            return outcome(
+            return outcome_detail(
                 [], 0, 0, "io_error",
+                "import_zip_read_failed", ["${error}"],
                 "Could not read ZIP: ${error}",
             )
         }
@@ -1121,16 +1174,18 @@ pub fn import_zip(
     )) {
         .Ok(value) => value
         .Err(error) => {
-            return outcome(
+            return outcome_detail(
                 [], 0, 0, "invalid_archive",
+                "import_zip_invalid", ["${error}"],
                 "Not a valid ZIP archive: ${error}",
             )
         }
     }
     let entries = archive.entries()
     if entries.len() > MAX_IMPORT_ZIP_ENTRIES {
-        return outcome(
+        return outcome_detail(
             [], 0, entries.len(), "too_large",
+            "import_zip_too_many_entries", ["${MAX_IMPORT_ZIP_ENTRIES}"],
             "ZIP has more than ${MAX_IMPORT_ZIP_ENTRIES} entries.",
         )
     }
@@ -1142,8 +1197,9 @@ pub fn import_zip(
         let entry_is_dir = entry.path.ends_with("/")
             || entry.path.ends_with("\\")
         if !bluestar.downloads.runner.entry_path_is_safe(entry.path) {
-            return outcome(
+            return outcome_detail(
                 [], 0, entries.len(), "unsafe_path",
+                "unsafe_zip_slip_entry", [entry.path.clone()],
                 "Blocked unsafe ZIP entry path: ${entry.path}",
             )
         }
@@ -1152,15 +1208,17 @@ pub fn import_zip(
         ) {
             .Some(path) => path
             .None => {
-                return outcome(
+                return outcome_detail(
                     [], 0, entries.len(), "unsafe_path",
+                    "unsafe_zip_slip_entry", [entry.path.clone()],
                     "Blocked unsafe ZIP entry path: ${entry.path}",
                 )
             }
         }
         if seen.lookup(lower(normalized)) is .Some(_) {
-            return outcome(
+            return outcome_detail(
                 [], 0, entries.len(), "duplicate_entry",
+                "import_zip_duplicate_entry", [normalized.clone()],
                 "ZIP contains '${normalized}' twice.",
             )
         }
@@ -1172,8 +1230,9 @@ pub fn import_zip(
         })
     }
     if plans.len() == 0 {
-        return outcome(
+        return outcome_detail(
             [], 0, 0, "invalid_archive",
+            "import_zip_empty", [],
             "ZIP archive is empty.",
         )
     }
@@ -1225,8 +1284,9 @@ pub fn import_zip(
             let data = match (try archive.bytes_at(plan.index, options)) {
                 .Ok(value) => value
                 .Err(error) => {
-                    return outcome(
+                    return outcome_detail(
                         [], 0, entries.len(), "invalid_archive",
+                        "import_zip_instance_extract_failed", ["${error}"],
                         "Cannot extract instance.json: ${error}",
                     )
                 }
@@ -1234,8 +1294,9 @@ pub fn import_zip(
             let text = match (try std.text.from_utf8(data)) {
                 .Ok(value) => value
                 .Err(_) => {
-                    return outcome(
+                    return outcome_detail(
                         [], 0, entries.len(), "invalid_archive",
+                        "import_zip_instance_not_utf8", [],
                         "instance.json in the ZIP is not valid UTF-8.",
                     )
                 }
@@ -1243,8 +1304,9 @@ pub fn import_zip(
             match (try bluestar.storage.parse_instance(text, .None)) {
                 .Ok(record) => metadata_record = .Some(record)
                 .Err(error) => {
-                    return outcome(
+                    return outcome_detail(
                         [], 0, entries.len(), "invalid_archive",
+                        "import_zip_instance_invalid", [error.message.clone()],
                         "instance.json in the ZIP is invalid: ${error.message}",
                     )
                 }
@@ -1258,8 +1320,9 @@ pub fn import_zip(
     let imports_root = join(separator, app_data, "imports")
     let dest = join(separator, imports_root, dest_name)
     if exists(dest) {
-        return outcome(
+        return outcome_detail(
             [], 1, 1, "dest_exists",
+            "import_dest_exists", [dest.clone()],
             "Import destination already exists and was not overwritten: ${dest}",
         )
     }
@@ -1270,8 +1333,9 @@ pub fn import_zip(
     match (try std.sys.Fs.make_dir_all(tmp_dest)) {
         .Ok(_) => {}
         .Err(error) => {
-            return outcome(
+            return outcome_detail(
                 [], 0, entries.len(), "io_error",
+                "import_create_import_folder_failed", ["${error}"],
                 "Could not create import folder: ${error}",
             )
         }
@@ -1284,8 +1348,10 @@ pub fn import_zip(
                 .Ok(_) => continue
                 .Err(error) => {
                     let _ = try std.sys.Fs.remove_tree(tmp_dest)
-                    return outcome(
+                    return outcome_detail(
                         [], 0, entries.len(), "io_error",
+                        "import_create_folder_entry_failed",
+                        [plan.relative.clone(), "${error}"],
                         "Could not create folder '${plan.relative}': ${error}",
                     )
                 }
@@ -1295,8 +1361,10 @@ pub fn import_zip(
             .Ok(value) => value
             .Err(error) => {
                 let _ = try std.sys.Fs.remove_tree(tmp_dest)
-                return outcome(
+                return outcome_detail(
                     [], 0, entries.len(), "invalid_archive",
+                    "import_extract_entry_failed",
+                    [plan.relative.clone(), "${error}"],
                     "Cannot extract '${plan.relative}': ${error}",
                 )
             }
@@ -1304,8 +1372,10 @@ pub fn import_zip(
         inflated += data.len()
         if inflated > MAX_IMPORT_ZIP_INFLATED_BYTES {
             let _ = try std.sys.Fs.remove_tree(tmp_dest)
-            return outcome(
+            return outcome_detail(
                 [], 0, entries.len(), "too_large",
+                "import_zip_inflates_past",
+                ["${MAX_IMPORT_ZIP_INFLATED_BYTES}"],
                 "ZIP inflates past the import limit (${MAX_IMPORT_ZIP_INFLATED_BYTES} bytes).",
             )
         }
@@ -1315,8 +1385,10 @@ pub fn import_zip(
                 .Ok(_) => {}
                 .Err(error) => {
                     let _ = try std.sys.Fs.remove_tree(tmp_dest)
-                    return outcome(
+                    return outcome_detail(
                         [], 0, entries.len(), "io_error",
+                        "import_create_parent_failed",
+                        [plan.relative.clone(), "${error}"],
                         "Could not create folder for '${plan.relative}': ${error}",
                     )
                 }
@@ -1326,8 +1398,10 @@ pub fn import_zip(
             .Ok(_) => {}
             .Err(error) => {
                 let _ = try std.sys.Fs.remove_tree(tmp_dest)
-                return outcome(
+                return outcome_detail(
                     [], 0, entries.len(), "io_error",
+                    "import_write_entry_failed",
+                    [plan.relative.clone(), "${error}"],
                     "Could not write '${plan.relative}': ${error}",
                 )
             }
@@ -1337,8 +1411,9 @@ pub fn import_zip(
         .Ok(_) => {}
         .Err(error) => {
             let _ = try std.sys.Fs.remove_tree(tmp_dest)
-            return outcome(
+            return outcome_detail(
                 [], 0, entries.len(), "io_error",
+                "import_finish_zip_failed", ["${error}"],
                 "Could not finish ZIP import: ${error}",
             )
         }
@@ -1377,8 +1452,9 @@ pub fn import_path(
     match lower(source.trim()) {
         "zip" => import_zip(app_data, separator, path, now_unix)
         "folder" => import_folder(app_data, separator, path, now_unix)
-        _ => outcome(
+        _ => outcome_detail(
             [], 0, 0, "invalid_argument",
+            "unknown_import_source", [source.clone()],
             "Unknown import source: ${source}",
         )
     }

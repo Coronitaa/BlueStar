@@ -373,6 +373,8 @@ pub struct CommandResult {
     pub ok: bool = false
     pub code: str = ""
     pub message: str = ""
+    pub detail_key: str = ""
+    pub args: Vec<str> = []
 }
 
 priv fn result(ok: bool, code: str, message: str) -> CommandResult {
@@ -420,6 +422,9 @@ pub struct JobSnapshot {
     pub eta_seconds: Option<u64> = .None
     pub status_message: str = ""
     pub error: Option<str> = .None
+    pub error_code: Option<str> = .None
+    pub error_args: Vec<str> = []
+    pub error_detail_key: str = ""
     pub is_canceling: bool = false
     pub depot_index: u64 = 0
     pub depot_count: u64 = 0
@@ -504,6 +509,9 @@ pub struct SegmentOutcome {
     pub executable_path: Option<str> = .None
     pub installed_files: Vec<str> = []
     pub error: Option<str> = .None
+    pub error_code: Option<str> = .None
+    pub error_args: Vec<str> = []
+    pub error_detail_key: str = ""
 }
 
 /// Internal per-job state. The request (record + selections,
@@ -520,6 +528,9 @@ priv struct JobState {
     eta_seconds: Option<u64>
     status_message: str
     error: Option<str>
+    error_code: Option<str> = .None
+    error_args: Vec<str> = []
+    error_detail_key: str = ""
     control: bluestar.downloads.runner.Control
     /// Next depot to run; equals the depot count when all ran.
     cursor: u64
@@ -1431,6 +1442,9 @@ priv fn snapshot_job(job: JobState) -> JobSnapshot {
         eta_seconds: job.eta_seconds,
         status_message: job.status_message.clone(),
         error: job.error.clone(),
+        error_code: job.error_code.clone(),
+        error_args: job.error_args.clone(),
+        error_detail_key: job.error_detail_key.clone(),
         is_canceling: job.control is .Cancel
             && job.status is .Downloading,
         depot_index: depot_index,
@@ -1961,6 +1975,10 @@ priv fn settle_segment(
                 box.jobs[index].phase = "Failed"
                 box.jobs[index].status_message = "Failed"
                 box.jobs[index].error = .Some(message.clone())
+                box.jobs[index].error_code = outcome.error_code.clone()
+                box.jobs[index].error_args = outcome.error_args.clone()
+                box.jobs[index].error_detail_key =
+                    outcome.error_detail_key.clone()
                 box.jobs[index].instance_status_code =
                     outcome.instance_status_code
                 box.jobs[index].finished_seq = box.seq
@@ -1976,6 +1994,9 @@ priv fn settle_segment(
                 box.jobs[index].phase = "Failed"
                 box.jobs[index].status_message = "Failed"
                 box.jobs[index].error = .Some(message.clone())
+                box.jobs[index].error_code = .Some("download_slot_busy")
+                box.jobs[index].error_args = []
+                box.jobs[index].error_detail_key = "download_slot_busy"
                 box.jobs[index].finished_seq = box.seq
                 record_history(mut box, box.jobs[index], .Failed,
                     "Error: ${message}", timestamp)
@@ -2027,6 +2048,8 @@ pub fn pump_run_once_with(
                         resting_status_code(request.kind),
                     error: .Some(
                         "Download selection changed; retry the download."),
+                    error_code: .Some("download_selection_changed"),
+                    error_detail_key: "download_selection_changed",
                 },
                 true, timestamp)
             break
@@ -2103,10 +2126,25 @@ priv fn segment_failure(
     request: SegmentRequest,
     message: str,
 ) -> SegmentOutcome {
+    segment_failure_code(request, "", "", [], message)
+}
+
+/// Segment failure with a stable code + structured args (vía
+/// BC) for GUI i18n; `error` stays the English message.
+priv fn segment_failure_code(
+    request: SegmentRequest,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+) -> SegmentOutcome {
     SegmentOutcome {
         status: .Failed,
         instance_status_code: resting_status_code(request.kind),
         error: .Some(message.clone()),
+        error_code: if code.len() > 0 { .Some(code.clone()) } else { .None },
+        error_args: args.clone(),
+        error_detail_key: detail_key.clone(),
     }
 }
 
@@ -2123,6 +2161,9 @@ priv fn map_outcome(
         executable_path: outcome.instance.executable_path.clone(),
         installed_files: outcome.installed_files.clone(),
         error: outcome.error.clone(),
+        error_code: outcome.error_code.clone(),
+        error_args: outcome.error_args.clone(),
+        error_detail_key: outcome.error_detail_key.clone(),
     }
 }
 
@@ -2187,16 +2228,21 @@ priv fn run_segment_real(
                 .None => false
             }
             if has_archive {
-                return segment_failure(request,
+                return segment_failure_code(request,
+                    "not_ported", "source_archive_no_depots",
+                    [instance.name.clone()],
                     "'${instance.name}' is a source archive with no depots; archive import is not part of the download pump yet.")
             }
-            return segment_failure(request,
+            return segment_failure_code(request,
+                "download_failed", "no_depots_resolved",
+                [instance.name.clone()],
                 "'${instance.name}' has no depots resolved, so there is nothing to download. Resolve depots in the BlueStar GUI (catalog download flow) or import an installed folder with instances import.")
         }
     }
     let engine_program = (host.engine_program ?? "").trim()
     if !host.use_ffi && engine_program.len() == 0 {
-        return segment_failure(request,
+        return segment_failure_code(request,
+            "not_ported", "depot_engine_required", [],
             "Steam depot download needs the Rust depot engine (DepotDownloaderMod beside the executable, BLUESTAR_DEPOT_ENGINE, or BLUESTAR_DEPOT_FFI=1 for the in-process library); with it, depots resolve over Steam CM (anonymous by default, or the configured Steam account).")
     }
     let secret_dir = match host.app_data {
@@ -2260,7 +2306,8 @@ priv fn run_segment_real(
                 }
             }
             .Err(error) => {
-                return segment_failure(request,
+                return segment_failure_code(request,
+                    error.code, error.detail_key, error.args,
                     "This download pins manifest ${selection.manifest_id} for depot ${selection.depot_id}, but ${error.message} Enable the in-process depot engine (BLUESTAR_DEPOT_FFI=1) or supply a manifest file.")
             }
         }

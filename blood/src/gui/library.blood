@@ -19,6 +19,168 @@
 /// draw the initials fallback.
 namespace bluestar.gui.library
 
+/// Localized structured notice (vía BC): services/host return a
+/// stable `code`, an optional `detail_key` naming the sentence
+/// shape and `args` with the language-neutral data; the English
+/// `message` stays for CLI/JSON and as fallback for unknown
+/// code/detail pairs. Detail templates win over code templates;
+/// the ProtonDirect umu arg is itself a reason code and is
+/// localized before slotting.
+priv fn notice_template(
+    language: str,
+    key: str,
+    fallback: str,
+    args: Vec<str>,
+) -> str {
+    let table = bluestar.i18n.localization.load()
+    let template = table.text_or(language, key, fallback)
+    bluestar.i18n.localization.format(template, args)
+}
+
+pub fn notice_text(
+    language: str,
+    code: str,
+    detail_key: str,
+    args: Vec<str>,
+    message: str,
+) -> str {
+    if detail_key.len() > 0 {
+        let rendered = match detail_key {
+        "archive_too_many_entries" => notice_template(language, "String_DetailArchiveTooManyEntriesFormat", "Archive has {0} entries, over the {1} limit.", args)
+        "unsafe_archive_entry" => notice_template(language, "String_DetailUnsafeArchiveEntryFormat", "Blocked unsafe archive entry path: {0}", args)
+        "archive_duplicate_entry" => notice_template(language, "String_DetailArchiveDuplicateEntryFormat", "Archive contains '{0}' twice.", args)
+        "archive_entry_too_large" => notice_template(language, "String_DetailArchiveEntryTooLargeFormat", "Archive entry '{0}' is {1} bytes, over the {2} limit.", args)
+        "archive_inflates_past" => notice_template(language, "String_DetailArchiveInflatesPastFormat", "Archive inflates past the {0} byte limit.", args)
+        "unsafe_tar_link_entry" => notice_template(language, "String_DetailUnsafeTarLinkEntryFormat", "Refusing tar link or special entry: {0}", args)
+        "cannot_read_archive" => notice_template(language, "String_DetailCannotReadArchiveFormat", "Cannot read archive: {0}", args)
+        "archive_path_not_file" => notice_template(language, "String_DetailArchivePathNotFileFormat", "Archive path is not a file: {0}", args)
+        "archive_file_too_large" => notice_template(language, "String_DetailArchiveFileTooLargeFormat", "Archive is {0} bytes, over the {1} limit.", args)
+        "cannot_read_path" => notice_template(language, "String_DetailCannotReadPathFormat", "Cannot read '{0}': {1}", args)
+        "destination_exists" => notice_template(language, "String_DetailDestinationExistsFormat", "Destination already exists: '{0}'.", args)
+        "cannot_move_path" => notice_template(language, "String_DetailCannotMovePathFormat", "Cannot move '{0}' to '{1}': {2}", args)
+        "unsafe_zip_slip_entry" => notice_template(language, "String_DetailUnsafeZipSlipEntryFormat", "Blocked unsafe Zip-Slip entry path: {0}", args)
+        "modpack_duplicate_entry" => notice_template(language, "String_DetailModpackDuplicateEntryFormat", "Modpack ZIP contains '{0}' twice.", args)
+        "install_folder_too_deep" => notice_template(language, "String_DetailInstallFolderTooDeepFormat", "Install folder is nested too deep: '{0}'.", args)
+        "cannot_list_path" => notice_template(language, "String_DetailCannotListPathFormat", "Cannot list '{0}': {1}", args)
+        "cannot_open_path" => notice_template(language, "String_DetailCannotOpenPathFormat", "Cannot open '{0}': {1}", args)
+        "file_changed_size_export" => notice_template(language, "String_DetailFileChangedSizeExportFormat", "File changed size during export: '{0}'.", args)
+        "file_changed_export" => notice_template(language, "String_DetailFileChangedExportFormat", "File changed during export: '{0}'.", args)
+        "extra_entry_not_normalized" => notice_template(language, "String_DetailExtraEntryNotNormalizedFormat", "Extra entry name is not a normalized relative path: '{0}'.", args)
+        "extra_entry_duplicates" => notice_template(language, "String_DetailExtraEntryDuplicatesFormat", "Extra entry '{0}' duplicates another entry.", args)
+        "install_name_not_windows_deployable" => notice_template(language, "String_DetailInstallNameNotWindowsDeployableFormat", "Install folder contains a name that cannot deploy on Windows: '{0}'.", args)
+        "install_folder_duplicate_entry" => notice_template(language, "String_DetailInstallFolderDuplicateEntryFormat", "Install folder contains '{0}' twice (case-insensitive), or it collides with instance.json/an extra entry.", args)
+        "dependency_invalid_form" => notice_template(language, "String_DetailDependencyInvalidFormFormat", "Thunderstore dependency '{0}' is not in Owner-Name-Version form.", args)
+        "dependency_not_listed" => notice_template(language, "String_DetailDependencyNotListedFormat", "Thunderstore dependency '{0}' is not listed in this community.", args)
+        "dependency_version_unavailable" => notice_template(language, "String_DetailDependencyVersionUnavailableFormat", "Thunderstore dependency '{0}' version is no longer available.", args)
+        "dependency_cycle_through" => notice_template(language, "String_DetailDependencyCycleThroughFormat", "Thunderstore dependencies form a cycle through '{0}' ({1}).", args)
+        "response_not_utf8" => notice_template(language, "String_DetailResponseNotUtf8", "Response body is not valid UTF-8.", args)
+        "unsupported_http_method" => notice_template(language, "String_DetailUnsupportedHttpMethodFormat", "Unsupported HTTP method '{0}'.", args)
+        "invalid_request_header" => notice_template(language, "String_DetailInvalidRequestHeaderFormat", "Invalid request header '{0}'.", args)
+        "cannot_create_path" => notice_template(language, "String_DetailCannotCreatePathFormat", "Cannot create '{0}': {1}", args)
+        "cannot_write_path" => notice_template(language, "String_DetailCannotWritePathFormat", "Cannot write '{0}': {1}", args)
+        "cannot_commit_path" => notice_template(language, "String_DetailCannotCommitPathFormat", "Cannot commit '{0}': {1}", args)
+        "cannot_preallocate_path" => notice_template(language, "String_DetailCannotPreallocatePathFormat", "Cannot preallocate '{0}': {1}", args)
+        "download_already_active" => notice_template(language, "String_DetailDownloadAlreadyActiveFormat", "A download for '{0}' is already active.", args)
+        "download_cannot_start" => notice_template(language, "String_DetailDownloadCannotStartFormat", "Instance '{0}' cannot start a download from state {1}.", args)
+        "download_schedule_window" => notice_template(language, "String_DetailDownloadScheduleWindow", "Waiting for scheduled download window...", args)
+        "install_path_empty" => notice_template(language, "String_DetailInstallPathEmpty", "Instance InstallPath cannot be empty.", args)
+        "depot_engine_not_configured" => notice_template(language, "String_DetailDepotEngineNotConfigured", "Depot engine is not configured (no DepotDownloaderMod beside the executable and BLUESTAR_DEPOT_ENGINE is not set).", args)
+        "depot_engine_failed" => notice_template(language, "String_DetailDepotEngineFailedFormat", "Depot engine failed: {0}", args)
+        "download_not_marked_ready" => notice_template(language, "String_DetailDownloadNotMarkedReady", "Download finished but the instance could not be marked Ready.", args)
+        "download_failed_detail" => notice_template(language, "String_DetailDownloadFailedDetailFormat", "Download failed: {0}", args)
+        "direct_source_url_required" => notice_template(language, "String_DetailDirectSourceUrlRequired", "DirectHttpDownloadProvider requires DirectSourceUrl.", args)
+        "unsupported_direct_scheme" => notice_template(language, "String_DetailUnsupportedDirectScheme", "Unsupported direct source URI scheme.", args)
+        "download_transport_failed" => notice_template(language, "String_DetailDownloadTransportFailedFormat", "Download transport failed: {0}", args)
+        "download_http_status" => notice_template(language, "String_DetailDownloadHttpStatusFormat", "Download failed with HTTP status {0}.", args)
+        "download_range_mismatch" => notice_template(language, "String_DetailDownloadRangeMismatch", "Server returned a range that does not match the request.", args)
+        "download_size_mismatch_server" => notice_template(language, "String_DetailDownloadSizeMismatchServerFormat", "Direct source size mismatch: expected {0} bytes, server reports {1} bytes.", args)
+        "download_incomplete" => notice_template(language, "String_DetailDownloadIncompleteFormat", "Download incomplete: {0} of {1} bytes.", args)
+        "download_size_mismatch_downloaded" => notice_template(language, "String_DetailDownloadSizeMismatchDownloadedFormat", "Direct source size mismatch: expected {0} bytes, downloaded {1} bytes.", args)
+        "download_sha256_mismatch" => notice_template(language, "String_DetailDownloadSha256MismatchFormat", "SHA-256 verification failed: expected {0}, got {1}.", args)
+        "download_slot_busy" => notice_template(language, "String_DetailDownloadSlotBusy", "Download slot was busy; retry the download.", args)
+        "download_selection_changed" => notice_template(language, "String_DetailDownloadSelectionChanged", "Download selection changed; retry the download.", args)
+        "source_archive_no_depots" => notice_template(language, "String_DetailSourceArchiveNoDepotsFormat", "'{0}' is a source archive with no depots; archive import is not part of the download pump yet.", args)
+        "no_depots_resolved" => notice_template(language, "String_DetailNoDepotsResolvedFormat", "'{0}' has no depots resolved, so there is nothing to download. Resolve depots in the BlueStar GUI (catalog download flow) or import an installed folder with instances import.", args)
+        "depot_engine_required" => notice_template(language, "String_DetailDepotEngineRequired", "Steam depot download needs the Rust depot engine (DepotDownloaderMod beside the executable, BLUESTAR_DEPOT_ENGINE, or BLUESTAR_DEPOT_FFI=1 for the in-process library); with it, depots resolve over Steam CM (anonymous by default, or the configured Steam account).", args)
+        "imported_one" => notice_template(language, "String_DetailImportedOneFormat", "Imported {0}.", args)
+        "imported_one_skipped" => notice_template(language, "String_DetailImportedOneSkippedFormat", "Imported {0}. {1} already in library.", args)
+        "imported_many" => notice_template(language, "String_DetailImportedManyFormat", "Imported {0} games.", args)
+        "imported_many_skipped" => notice_template(language, "String_DetailImportedManySkippedFormat", "Imported {0} games. {1} already in library.", args)
+        "no_games_found" => notice_template(language, "String_DetailNoGamesFound", "No games found to import.", args)
+        "all_already_in_library" => notice_template(language, "String_DetailAllAlreadyInLibrary", "Everything found is already in your library.", args)
+        "already_imported_zip" => notice_template(language, "String_DetailAlreadyImportedZipFormat", "{0} was already imported from this ZIP.", args)
+        "import_no_app_data" => notice_template(language, "String_DetailImportNoAppData", "Import unavailable: no app data directory.", args)
+        "unknown_import_source" => notice_template(language, "String_DetailUnknownImportSourceFormat", "Unknown import source: {0}", args)
+        "import_create_folder_failed" => notice_template(language, "String_DetailImportCreateFolderFailedFormat", "Could not create instance folder for {0}: {1}", args)
+        "import_write_instance_failed" => notice_template(language, "String_DetailImportWriteInstanceFailedFormat", "Could not write instance.json for {0}: {1}", args)
+        "import_finish_failed" => notice_template(language, "String_DetailImportFinishFailedFormat", "Could not finish importing {0}: {1}", args)
+        "import_folder_not_found" => notice_template(language, "String_DetailImportFolderNotFoundFormat", "Import folder not found: {0}", args)
+        "import_zip_not_found" => notice_template(language, "String_DetailImportZipNotFoundFormat", "Import ZIP not found: {0}", args)
+        "import_zip_too_large" => notice_template(language, "String_DetailImportZipTooLargeFormat", "ZIP is larger than the in-memory import limit ({0} bytes); extract it and import the folder instead.", args)
+        "import_zip_too_many_entries" => notice_template(language, "String_DetailImportZipTooManyEntriesFormat", "ZIP has more than {0} entries.", args)
+        "import_zip_read_failed" => notice_template(language, "String_DetailImportZipReadFailedFormat", "Could not read ZIP: {0}", args)
+        "import_zip_invalid" => notice_template(language, "String_DetailImportZipInvalidFormat", "Not a valid ZIP archive: {0}", args)
+        "import_zip_duplicate_entry" => notice_template(language, "String_DetailImportZipDuplicateEntryFormat", "ZIP contains '{0}' twice.", args)
+        "import_zip_empty" => notice_template(language, "String_DetailImportZipEmpty", "ZIP archive is empty.", args)
+        "import_zip_instance_extract_failed" => notice_template(language, "String_DetailImportZipInstanceExtractFailedFormat", "Cannot extract instance.json: {0}", args)
+        "import_zip_instance_not_utf8" => notice_template(language, "String_DetailImportZipInstanceNotUtf8", "instance.json in the ZIP is not valid UTF-8.", args)
+        "import_zip_instance_invalid" => notice_template(language, "String_DetailImportZipInstanceInvalidFormat", "instance.json in the ZIP is invalid: {0}", args)
+        "import_dest_exists" => notice_template(language, "String_DetailImportDestExistsFormat", "Import destination already exists and was not overwritten: {0}", args)
+        "import_create_import_folder_failed" => notice_template(language, "String_DetailImportCreateImportFolderFailedFormat", "Could not create import folder: {0}", args)
+        "import_create_folder_entry_failed" => notice_template(language, "String_DetailImportCreateFolderEntryFailedFormat", "Could not create folder '{0}': {1}", args)
+        "import_extract_entry_failed" => notice_template(language, "String_DetailImportExtractEntryFailedFormat", "Cannot extract '{0}': {1}", args)
+        "import_zip_inflates_past" => notice_template(language, "String_DetailImportZipInflatesPastFormat", "ZIP inflates past the import limit ({0} bytes).", args)
+        "import_create_parent_failed" => notice_template(language, "String_DetailImportCreateParentFailedFormat", "Could not create folder for '{0}': {1}", args)
+        "import_write_entry_failed" => notice_template(language, "String_DetailImportWriteEntryFailedFormat", "Could not write '{0}': {1}", args)
+        "import_finish_zip_failed" => notice_template(language, "String_DetailImportFinishZipFailedFormat", "Could not finish ZIP import: {0}", args)
+            _ => ""
+        }
+        if rendered.len() > 0 {
+            return rendered
+        }
+    }
+    if code == "proton_direct_umu_fallback" {
+        let reason_code = if args.len() > 0 { args[0].clone() } else { "" }
+        let reason = match reason_code {
+            "umu_not_installed" | "umu_python3_missing"
+            | "umu_userns_blocked" => notice_text(
+                language, reason_code, "", [], reason_code)
+            _ => if reason_code.len() > 0 {
+                reason_code
+            } else {
+                "umu-run was not found"
+            }
+        }
+        return notice_template(
+            language, "String_HostLaunchProtonDirectUmuFallbackFormat",
+            "Started with Proton directly because {0}.", [reason])
+    }
+    match code {
+        "install_not_found" => notice_template(language, "String_HostLaunchInstallNotFoundFormat", "Install directory does not exist: '{0}'.", args)
+        "executable_not_found" => notice_template(language, "String_HostLaunchExecutableNotFoundFormat", "No executable (.exe) found for '{0}'.", args)
+        "unsupported_target" => notice_template(language, "String_HostLaunchUnsupportedTarget", "Windows arm64 is not a BlueStar target; no launch plan exists for it.", args)
+        "compat_unsupported_arch" => notice_template(language, "String_HostLaunchCompatUnsupportedArch", "Proton/umu runners are x86 and do not run on Linux arm64 without emulation; refusing to plan a compat launch that cannot start.", args)
+        "proton_not_found" => notice_template(language, "String_HostLaunchProtonNotFound", "No Proton found. Install Proton from Steam (Library > Tools) or GE-Proton into compatibilitytools.d.", args)
+        "already_running" => notice_template(language, "String_HostLaunchAlreadyRunning", "Game is already running.", args)
+        "launch_not_ready" => notice_template(language, "String_HostLaunchLaunchNotReadyFormat", "{0} is not Ready; the GUI never launches it.", args)
+        "steam_handler_not_ported" => notice_template(language, "String_HostLaunchSteamHandlerNotPortedFormat", "Handing {0} to Steam needs the Windows protocol handler, which is not ported to Blood yet.", args)
+        "steam_handoff_failed" => notice_template(language, "String_HostLaunchSteamHandoffFailedFormat", "Cannot hand the launch to Steam via '{0}': {1}", args)
+        "handed_to_steam" => notice_template(language, "String_HostLaunchHandedToSteamFormat", "Handed to Steam ({0}); BlueStar does not track this session, so playtime is not recorded here.", args)
+        "launcher_not_configured" => notice_template(language, "String_HostLaunchLauncherNotConfigured", "Launcher program is not configured.", args)
+        "launcher_spawn_failed" => notice_template(language, "String_HostLaunchLauncherSpawnFailedFormat", "Cannot start launcher '{0}': {1}", args)
+        "proton_direct_steam_shortcut" => notice_template(language, "String_HostLaunchProtonDirectSteamShortcut", "Started from the Steam shortcut, so BlueStar runs the game under Proton itself.", args)
+        "launch_plan_refused" => notice_template(language, "String_HostLaunchLaunchPlanRefused", "Launch plan refused.", args)
+        "steam_not_found" => notice_template(language, "String_HostImportSteamNotFound", "No installed Steam games were found. Check that Steam is installed and its library folders exist.", args)
+        "epic_not_found" => notice_template(language, "String_HostImportEpicNotFound", "No installed Epic Games titles were found on this system.", args)
+        "microsoft_not_found" => notice_template(language, "String_HostImportMicrosoftNotFound", "No readable Microsoft Store / Xbox games were found (XboxGames folders). WindowsApps is protected and cannot be scanned.", args)
+        "umu_not_installed" => notice_template(language, "String_HostLaunchUmuNotInstalled", "umu-launcher is not installed", args)
+        "umu_python3_missing" => notice_template(language, "String_HostLaunchUmuPython3Missing", "python3 is not available for umu-launcher", args)
+        "umu_userns_blocked" => notice_template(language, "String_HostLaunchUmuUsernsBlocked", "unprivileged user namespaces are blocked for umu-launcher", args)
+        _ => message.clone()
+    }
+}
+
+
 
 /// One library card: everything Home/Library/Detail render for an
 /// instance, flattened from the storage record and its catalog row.
@@ -592,6 +754,10 @@ pub struct GuiTheme {
     pub floating: bool
     pub compact: bool
     pub effect: str
+    /// Style font trait (`StyleChoice.font`: rounded/humanist/
+    /// geometric/classical/condensed/mono/slab), "" when the style
+    /// has none. Consumed by `theme_font` (vía BD).
+    pub font: str
     pub border_w: f32
     pub skin_fill: str
     pub skin_border: str
@@ -628,6 +794,7 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
     let secondary = "#14B8A6"
     let radius: f32 = 1.0
     let effect = "none"
+    let font = ""
     let border_w: f32 = 1.0
     let skin_fill = "Solid"
     let skin_border = "Thin"
@@ -639,6 +806,7 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
         secondary = choice.secondary.clone()
         radius = choice.radius_tenths.to_f32() / 10.0
         effect = choice.effect.clone()
+        font = choice.font.clone() ?? ""
         border_w = choice.border_tenths.to_f32() / 10.0
         skin_fill = choice.skin.fill.clone()
         skin_border = choice.skin.border.clone()
@@ -681,6 +849,7 @@ pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) ->
         floating: layout_id == "floating",
         compact: layout_id == "compact",
         effect: effect,
+        font: font,
         border_w: border_w,
         skin_fill: skin_fill,
         skin_border: skin_border,
@@ -820,6 +989,208 @@ pub fn motion_pref(theme: GuiTheme) -> ui.MotionPref {
     .Instant
 }
 
+/// Font for one text role under the style font trait (vía BD).
+/// `ui` 0.0.29 faces are weight slots plus mono/light — there is
+/// no family registration in the pinned kit surface the GUI uses
+/// — so the trait maps honestly onto what exists: mono styles
+/// (terminal/matrix/blueprint) render in FACE_MONO, condensed/
+/// tactical/brutalist keep the weight at a tighter size, classical/
+/// slab step the weight up, rounded/humanist/geometric keep the
+/// requested face. The trait is no longer dropped on the floor;
+/// a real family needs a kit API that does not exist yet.
+pub fn theme_font(theme: GuiTheme, size: f32, face: u8) -> ui.Font {
+    match theme.font {
+        "mono" => ui.Font.sized(size, ui.FACE_MONO)
+        "condensed" => ui.Font.sized(size * 0.96, face)
+        "classical" | "slab" => ui.Font.sized(
+            size,
+            if face == ui.FACE_REGULAR { ui.FACE_MEDIUM } else { face },
+        )
+        _ => ui.Font.sized(size, face)
+    }
+}
+
+/// Per-effect background gradient (vía BD): each animated effect
+/// family washes the root toward its own accent pair instead of
+/// the one generic primary wash vía AT left. Static when
+/// animations are off (the caller gates on `effect_active` for
+/// the animated presentation; the gradient itself is the still
+/// frame). Unknown/none effects keep the skin gradient.
+pub fn effect_gradient(theme: GuiTheme) -> Option<ui.Gradient> {
+    if theme.effect == "none" || theme.effect.len() == 0 {
+        return skin_gradient(theme)
+    }
+    let bg = parse_hex_color(theme.background)
+    let primary = parse_hex_color(theme.primary)
+    let secondary = parse_hex_color(theme.secondary)
+    let (toward, amount, vertical): (ui.Color, f32, bool) = match theme.effect {
+        "aurora" | "holographic" | "vaporwave" => (secondary, 0.38, true)
+        "neon" | "cyberpunk" | "retrowave" => (primary, 0.42, false)
+        "matrix" | "terminal" | "blueprint" => (secondary, 0.26, true)
+        "inferno" | "crimson" | "storm" => (primary, 0.34, true)
+        "sakura" | "lavalamp" | "frost" => (secondary, 0.30, false)
+        _ => (primary, 0.24, true)
+    }
+    .Some(ui.Gradient {
+        from: bg,
+        to: ui.Color.mix_srgb(bg, toward, amount),
+        vertical: vertical,
+        rim_alpha: 0.0,
+    })
+}
+
+/// Decorative pattern kind for the effect canvas: grid/scanlines/
+/// hex/grain families come from the skin texture trait names the
+/// catalog already carries; aurora-like effects draw bands.
+pub fn effect_pattern(theme: GuiTheme) -> str {
+    match theme.effect {
+        "matrix" | "terminal" | "blueprint" | "cyberpunk" => "grid"
+        "retrowave" | "vaporwave" => "scanlines"
+        "holographic" | "space" => "dots"
+        "aurora" | "sakura" | "lavalamp" | "frost" => "bands"
+        "none" | "" => "none"
+        _ => "bands"
+    }
+}
+
+/// Decorative effect strip (vía BD): the pattern family of the
+/// active effect drawn as canvas strokes across the top of the
+/// shell — grid ticks, scanlines, dots or aurora bands in the
+/// style's own colours, mixed toward the background so it reads
+/// as a wash, not a border. Strokes carry `ui.canvas.Drift`
+/// (Slide/Breathe/Spin per family) so the motor re-evaluates
+/// them on Paint frames without re-running draw; with
+/// animations off the same strokes draw Still, like the WPF
+/// backdrop's static frame. No-op without an effect. The full
+/// 24-scene WPF backdrop is not portable 1:1 with strokes+Drift
+/// (no translation drift, 256-stroke cap); this is the motif
+/// layer over the per-effect root gradient.
+pub fn effect_strip<Msg>(mut v: ui.View<Msg>, theme: GuiTheme) {
+    let pattern = effect_pattern(theme)
+    if pattern == "none" {
+        return
+    }
+    let bg = parse_hex_color(theme.background)
+    let ink_a = ui.Color.mix_srgb(bg, parse_hex_color(theme.primary), 0.55)
+    let ink_b = ui.Color.mix_srgb(bg, parse_hex_color(theme.secondary), 0.55)
+    let animated = theme.animations
+    v.canvas(
+        "effect-strip-${theme.effect}",
+        ui.Size { w: 1600.0, h: 8.0 },
+        |mut c: ui.canvas.Ctx, _t: ui.Time| {
+            let drift_a = if animated {
+                match pattern {
+                    "grid" | "scanlines" => ui.canvas.Drift.Slide {
+                        period_ns: 6_000_000_000u64,
+                    }
+                    "dots" => ui.canvas.Drift.Spin { rad_per_s: 0.6 }
+                    _ => ui.canvas.Drift.Breathe {
+                        period_ns: 8_000_000_000u64,
+                        low: 0.35,
+                    }
+                }
+            } else {
+                ui.canvas.Drift.Still
+            }
+            let drift_b = if animated {
+                ui.canvas.Drift.Breathe {
+                    period_ns: 11_000_000_000u64,
+                    low: 0.45,
+                }
+            } else {
+                ui.canvas.Drift.Still
+            }
+            let a = ui.canvas.StrokeStyle {
+                width: 2.0,
+                ink: ink_a,
+                drift: drift_a,
+            }
+            let b = ui.canvas.StrokeStyle {
+                width: 2.0,
+                ink: ink_b,
+                drift: drift_b,
+            }
+            match pattern {
+                "grid" => {
+                    let x: f32 = 0.0
+                    while x < 1600.0 {
+                        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 8.0), a)
+                        x += 24.0
+                    }
+                    c.line(ui.canvas.Pt.new(0.0, 4.0), ui.canvas.Pt.new(1600.0, 4.0), b)
+                }
+                "scanlines" => {
+                    c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(1600.0, 2.0), a)
+                    c.line(ui.canvas.Pt.new(0.0, 6.0), ui.canvas.Pt.new(1600.0, 6.0), b)
+                }
+                "dots" => {
+                    let x: f32 = 8.0
+                    while x < 1600.0 {
+                        c.arc(ui.canvas.Pt.new(x, 4.0), 2.0, 0.0, 6.2832, a)
+                        x += 32.0
+                    }
+                }
+                _ => {
+                    c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(1600.0, 5.0), a)
+                    c.line(ui.canvas.Pt.new(0.0, 5.0), ui.canvas.Pt.new(1600.0, 2.0), b)
+                    c.line(ui.canvas.Pt.new(0.0, 7.0), ui.canvas.Pt.new(1600.0, 7.0), a)
+                }
+            }
+        },
+    )
+}
+
+/// Themed switch (vía BD) replacing `ui.kit.switch_compact`,
+/// whose `.Dark` palette painted the track red regardless of the
+/// BLU style: track takes the style primary when on, the surface
+/// wash when off, thumb white, hover/pressed from the same
+/// button-state derivation, radius from the style scale and the
+/// style font on the label. Same message contract as the kit
+/// switch (one tap target, checked from the model).
+pub fn themed_switch<Msg>(
+    mut v: ui.View<Msg>,
+    theme: GuiTheme,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let surface = parse_hex_color(theme.surface)
+    let track = if checked {
+        parse_hex_color(theme.primary)
+    } else {
+        ui.Color.mix_srgb(surface, white, 0.16)
+    }
+    // Geometría BB (radio 11, pad 6/3, glifo WPF) + primary/font
+    // BD; hover/pressed derivados del track para no oscurecer el
+    // estado off (integración BB+BC+BD).
+    let hover = ui.Color.mix_srgb(track, white, 0.08)
+    let pressed = ui.Color.mix_srgb(track, white, 0.16)
+    let glyph = if checked { "    ●" } else { "●    " }
+    let text = if label.len() == 0 {
+        glyph
+    } else {
+        "${label}  ${glyph}"
+    }
+    let style = v.style(ui.Style {
+        radius: 11.0,
+        bg: .Some(track),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(pressed),
+        color: .Some(white),
+        hover_color: .Some(white),
+        pressed_color: .Some(white),
+        border_w: card_border_w(theme),
+        border: .Some(ui.Color.mix_srgb(track, white, 0.30)),
+        pad: ui.Insets.xy(6.0, 3.0),
+        font: theme_font(theme, 11.0, ui.FACE_BOLD),
+        animate: theme.animations,
+        transition: if theme.animations { .Inherit } else { .Snap },
+    })
+    v.button_styled(key, text, style, move msg)
+}
+
 /// Masked secret field (vía AW): `ui` 0.0.29 has no password
 /// field, so the scene only ever sees one bullet per scalar of
 /// the real value (`masked_display`) and edits come back as
@@ -902,29 +1273,31 @@ pub fn button_colors(
     theme: GuiTheme,
     tone: ButtonTone,
 ) -> (ui.Color, ui.Color, ui.Color, ui.Color) {
+    // WPF tokens (vía BB): Neutral = surface #16161B con borde
+    // subtle, Primary/Play sin borde e ink blanco (PlayOnBrush
+    // #FAFAFA), Danger translúcido con texto rojo.
     let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-    let ink_dark = ui.Color.srgb(10u8, 18u8, 16u8, 1.0)
     let fill = match tone {
         .Play => parse_hex_color(theme.secondary)
         .Primary => parse_hex_color(theme.primary)
-        .Neutral => ui.Color.mix_srgb(
-            parse_hex_color(theme.surface),
-            white,
-            0.10,
-        )
-        .Danger => ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+        .Neutral => parse_hex_color(theme.surface)
+        .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 0.09)
     }
     let ink = match tone {
-        .Play => ink_dark
+        .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 1.0)
         _ => white
     }
-    let (hover, pressed) = ui.kit.kit_button_fill_states(fill, ink)
-    (
-        fill,
-        hover ?? ui.Color.mix_srgb(fill, white, 0.18),
-        pressed ?? ui.Color.mix_srgb(fill, parse_hex_color(theme.background), 0.25),
-        ink,
-    )
+    let hover = match tone {
+        .Neutral => ui.Color.mix_srgb(fill, white, 0.06)
+        .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 0.16)
+        _ => ui.Color.mix_srgb(fill, white, 0.14)
+    }
+    let pressed = match tone {
+        .Neutral => ui.Color.mix_srgb(fill, parse_hex_color(theme.primary), 0.18)
+        .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 0.24)
+        _ => ui.Color.mix_srgb(fill, parse_hex_color(theme.background), 0.22)
+    }
+    (fill, hover, pressed, ink)
 }
 
 /// Themed button with real hover/pressed states (vía AT): the
@@ -949,11 +1322,45 @@ pub fn themed_button<Msg>(
         color: .Some(ink),
         hover_color: .Some(ink),
         pressed_color: .Some(ink),
-        border_w: card_border_w(theme),
-        border: .Some(ui.Color.mix_srgb(fill, ink, 0.25)),
-        hover_border: .Some(ui.Color.mix_srgb(fill, ink, 0.45)),
+        border_w: match tone { .Play | .Primary => 0.0, _ => card_border_w(theme) },
+        border: .Some(match tone {
+            .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 0.25)
+            _ => parse_hex_color("#262630")
+        }),
+        hover_border: .Some(parse_hex_color("#383848")),
         pad: ui.Insets.xy(14.0, 8.0),
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        font: theme_font(theme, 13.0, ui.FACE_MEDIUM),
+        animate: theme.animations,
+        transition: if theme.animations { .Inherit } else { .Snap },
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+/// Compact themed button (vía BB): shell/statusbar/search pill
+/// at WPF density (ghost 11pt, pad 10,4) instead of the full
+/// 14,8 action button that inflated titlebar/statusbar.
+pub fn compact_button<Msg>(
+    mut v: ui.View<Msg>,
+    theme: GuiTheme,
+    key: str,
+    label: str,
+    tone: ButtonTone,
+    move msg: Msg,
+) {
+    let (fill, hover, pressed, ink) = button_colors(theme, tone)
+    let style = v.style(ui.Style {
+        radius: 8.0 * theme.radius,
+        bg: .Some(fill),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(pressed),
+        color: .Some(ink),
+        hover_color: .Some(ink),
+        pressed_color: .Some(ink),
+        border_w: match tone { .Play | .Primary => 0.0, _ => card_border_w(theme) },
+        border: .Some(parse_hex_color("#262630")),
+        hover_border: .Some(parse_hex_color("#383848")),
+        pad: ui.Insets.xy(10.0, 4.0),
+        font: theme_font(theme, 11.5, ui.FACE_SEMIBOLD),
         animate: theme.animations,
         transition: if theme.animations { .Inherit } else { .Snap },
     })
@@ -976,7 +1383,7 @@ pub fn nav_button<Msg>(
     let surface = parse_hex_color(theme.surface)
     let accent = parse_hex_color(theme.primary)
     let rest = if active {
-        ui.Color.mix_srgb(surface, accent, 0.28)
+        ui.Color.mix_srgb(surface, accent, 0.14)
     } else {
         ui.Color.clear()
     }
@@ -988,10 +1395,10 @@ pub fn nav_button<Msg>(
         color: .Some(if active { white } else { ui.Color.srgb(161u8, 161u8, 170u8, 1.0) }),
         hover_color: .Some(white),
         pressed_color: .Some(white),
-        border_w: if active { 2.0 } else { 0.0 },
+        border_w: 0.0,
         border: .Some(accent),
-        pad: if label.len() == 0 { ui.Insets.xy(5.0, 8.0) } else { ui.Insets.xy(12.0, 8.0) },
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        pad: if label.len() == 0 { ui.Insets.xy(2.0, 6.0) } else { ui.Insets.xy(12.0, 9.0) },
+        font: theme_font(theme, 13.0, ui.FACE_MEDIUM),
         animate: theme.animations,
         transition: if theme.animations { .Inherit } else { .Snap },
     })
@@ -1210,6 +1617,7 @@ pub struct LaunchFacts {
     /// `cli.Context.umu_usable`.
     pub umu_usable: bool = false
     pub umu_fallback_reason: str = "umu-run was not found"
+    pub umu_fallback_reason_code: str = ""
     pub proton_script: str = ""
     pub steam_root: str = ""
     pub wineserver: Option<str> = .None
@@ -1228,6 +1636,10 @@ pub struct LaunchIntent {
     pub plan_kind: Option<str>
     pub program: str
     pub error: Option<str>
+    pub error_code: Option<str> = .None
+    pub error_args: Vec<str> = []
+    pub notice_code: Option<str> = .None
+    pub notice_args: Vec<str> = []
 }
 
 priv fn join_exe(install_path: str, exe: str, separator: str) -> str {
@@ -1310,6 +1722,7 @@ priv fn build_request(
         umu_run: facts.umu_run.clone(),
         umu_usable: umu_usable,
         umu_fallback_reason: facts.umu_fallback_reason.clone(),
+        umu_fallback_reason_code: facts.umu_fallback_reason_code.clone(),
         proton_script: facts.proton_script.clone(),
         wineserver: facts.wineserver.clone(),
         detected_dll_overrides: detected_dll_overrides.clone(),
@@ -1344,6 +1757,8 @@ pub fn launch_intent(card: GameCard, facts: LaunchFacts) -> Option<LaunchIntent>
             plan_kind: .Some(plan.kind.id()),
             program: plan.program.clone(),
             error: plan.notice.clone(),
+            notice_code: plan.notice_code.clone(),
+            notice_args: plan.notice_args.clone(),
         })
         .Err(error) => .Some(LaunchIntent {
             instance_id: card.id.clone(),
@@ -1351,6 +1766,8 @@ pub fn launch_intent(card: GameCard, facts: LaunchFacts) -> Option<LaunchIntent>
             plan_kind: .None,
             program: "",
             error: .Some(error.message.clone()),
+            error_code: .Some(error.code.clone()),
+            error_args: error.args.clone(),
         })
     }
 }
@@ -1376,6 +1793,26 @@ pub struct LaunchOutcome {
     pub persist_note: str
     pub notice: Option<str>
     pub error: Option<str>
+    pub error_code: Option<str> = .None
+    pub error_args: Vec<str> = []
+    pub notice_code: Option<str> = .None
+    pub notice_args: Vec<str> = []
+}
+
+priv fn failed_outcome_code(
+    card: GameCard,
+    code: str,
+    args: Vec<str>,
+    message: str,
+) -> LaunchOutcome {
+    let outcome = failed_outcome(card, message)
+    outcome.error_code = if code.len() > 0 {
+        .Some(code.clone())
+    } else {
+        .None
+    }
+    outcome.error_args = args.clone()
+    move outcome
 }
 
 priv fn failed_outcome(card: GameCard, message: str) -> LaunchOutcome {
@@ -1623,8 +2060,8 @@ pub fn execute_launch_with_kill(
     kill_box: u64,
 ) -> LaunchOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !(card.status == .Ready) {
-        return failed_outcome(
-            card,
+        return failed_outcome_code(
+            card, "launch_not_ready", [card.name.clone()],
             "${card.name} is not Ready; the GUI never launches it.",
         )
     }
@@ -1674,13 +2111,15 @@ pub fn execute_launch_with_kill(
     } else {
         match (try bluestar.services.launcher.plan_launch(request)) {
             .Ok(value) => value
-            .Err(error) => return failed_outcome(card, error.message)
+            .Err(error) => return failed_outcome_code(
+                card, error.code, error.args, error.message)
         }
     }
     if !plan.tracked {
         if plan.program.trim().len() == 0 {
-            return failed_outcome(
-                card,
+            return failed_outcome_code(
+                card, "steam_handler_not_ported",
+                [plan.steam_url.clone() ?? ""],
                 "Handing ${plan.steam_url ?? "the launch"} to Steam needs the Windows protocol handler, which is not ported to Blood yet.",
             )
         }
@@ -1702,8 +2141,9 @@ pub fn execute_launch_with_kill(
         }
         match (try std.sys.Process.run_status(spawn_command)) {
             .Ok(_) => {}
-            .Err(error) => return failed_outcome(
-                card,
+            .Err(error) => return failed_outcome_code(
+                card, "steam_handoff_failed",
+                [plan.program.clone(), "${error}"],
                 "Cannot hand the launch to Steam via '${plan.program}': ${error}",
             )
         }
@@ -1714,6 +2154,8 @@ pub fn execute_launch_with_kill(
         outcome.notice = .Some(
             "Handed to Steam (${plan.steam_url ?? ""}); BlueStar does not track this session, so playtime is not recorded here.",
         )
+        outcome.notice_code = .Some("handed_to_steam")
+        outcome.notice_args = [plan.steam_url.clone() ?? ""]
         return move outcome
     }
     let known_names: Vec<str> = []
@@ -1758,7 +2200,9 @@ pub fn execute_launch_with_kill(
         bluestar.services.launcher.stop_compat_wineserver(plan, facts.env)
     }
     if result.error is .Some(message) {
-        let outcome = failed_outcome(card, message)
+        let outcome = failed_outcome_code(
+            card, result.error_code.clone() ?? "", result.error_args,
+            message)
         outcome.plan_kind = .Some(plan.kind.id())
         outcome.program = plan.program.clone()
         return move outcome
@@ -1786,6 +2230,8 @@ pub fn execute_launch_with_kill(
         persist_note: persist_note,
         notice: plan.notice.clone(),
         error: .None,
+        notice_code: plan.notice_code.clone(),
+        notice_args: plan.notice_args.clone(),
     }
 }
 
@@ -1952,6 +2398,18 @@ test "theme resolves the BLU gate, overrides and layout numbers" {
     assert skin_shadow(neon).0 > 0.0
     assert skin_glass(neon) == .Surface
     assert effect_active(neon)
+    // Vía BD: font/effect traits ride the theme and map onto the
+    // kit faces/patterns that exist (neon = geometric + bands,
+    // matrix = mono + grid, classic = no trait).
+    assert free.font == "" && effect_pattern(free) == "none"
+    assert neon.font == "geometric" && effect_pattern(neon) == "bands"
+    assert effect_gradient(neon) is .Some(_)
+    assert theme_font(neon, 13.0, ui.FACE_SEMIBOLD).face == ui.FACE_SEMIBOLD
+    let matrix_settings = bluestar.storage.default_settings()
+    matrix_settings.style_id = .Some("matrix")
+    let matrix = resolve_theme(matrix_settings, true)
+    assert matrix.font == "mono" && effect_pattern(matrix) == "grid"
+    assert theme_font(matrix, 13.0, ui.FACE_SEMIBOLD).face == ui.FACE_MONO
     let accent = parse_hex_color("#1B90FF")
     assert accent.a == 1.0
     let fallback = parse_hex_color("not-a-colour")
