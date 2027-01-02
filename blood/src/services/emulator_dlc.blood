@@ -1897,6 +1897,24 @@ pub fn rename_profile(
     }
 }
 
+/// Deletes a profile (vía AW): removes `Profiles/<id>` whole;
+/// the suite layer refuses while `profiles.ini`/`saves.ini`
+/// still reference the id. Confirmation and the game-running
+/// guard live in the GUI/CLI callers.
+pub fn delete_profile(
+    separator: str,
+    root: str,
+    profile_id: str,
+) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let result = try bluestar.services.refix_suite.delete_profile(
+        separator, root, profile_id,
+    )
+    match result {
+        .Ok(_) => {}
+        .Err(error) => fail suite_error(error)
+    }
+}
+
 /// Activates a profile for one instance (`SetActiveProfileForGameAsync`):
 /// transactional save swap per matching label, `saves.ini`
 /// owners, `profiles.ini` `[LastProfile]` exe keys and the

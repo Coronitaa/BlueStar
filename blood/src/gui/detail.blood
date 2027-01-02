@@ -180,6 +180,9 @@ pub enum Msg {
     RenameProfileNameChanged { value: str }
     ConfirmRenameProfile
     CancelRenameProfile
+    StartDeleteProfile(str)
+    ConfirmDeleteProfile
+    CancelDeleteProfile
     RefreshProfiles
     UninstallEmulator
     RemoveFixLayer(str)
@@ -255,6 +258,10 @@ pub struct State {
     /// its edited name, seeded from the snapshot row.
     pub profile_rename_id: str = ""
     pub profile_rename_input: str = ""
+    /// Delete confirmation (vía AW): id awaiting the inline
+    /// confirm ("" = none); the row swaps its actions for
+    /// Delete/Cancel, nothing is sent to the host until confirm.
+    pub profile_delete_id: str = ""
     pub logs: Vec<str> = []
     pub effects: Vec<Effect> = []
     pub notice: str = ""
@@ -1737,6 +1744,17 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                     s.profile_rename_input = ""
                 }
             }
+            if s.profile_delete_id.len() > 0 {
+                let still_there = false
+                for item in s.profiles {
+                    if item.id == s.profile_delete_id {
+                        still_there = true
+                    }
+                }
+                if !still_there {
+                    s.profile_delete_id = ""
+                }
+            }
             record_effect(
                 mut s,
                 "profile_list",
@@ -1782,6 +1800,7 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             profile_host_effect(mut s, "profile_import", id.clone())
         }
         .StartRenameProfile(id) => {
+            s.profile_delete_id = ""
             // Metadata-only write: allowed for the active
             // profile and while the game runs (create/import
             // precedent); only the save swap is blocked live.
@@ -1818,6 +1837,58 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         .CancelRenameProfile => {
             s.profile_rename_id = ""
             s.profile_rename_input = ""
+        }
+        .StartDeleteProfile(id) => {
+            // Guardas (vía AW): el activo de este juego y el
+            // juego corriendo se rechazan acá; el servicio
+            // además rechaza cualquier puntero vivo
+            // (profiles.ini/saves.ini) al ejecutar.
+            let active = false
+            for item in s.profiles {
+                if item.id == id && item.active {
+                    active = true
+                }
+            }
+            if active || is_running(s) {
+                record_effect(
+                    mut s,
+                    "profile_delete",
+                    false,
+                    if active { "profile_active" } else { "game_running" },
+                    t_or(s, "String_ReFixDeleteProfileActiveHint", "Activate another profile before deleting this one."),
+                )
+            } else {
+                s.profile_delete_id = id.clone()
+                s.profile_rename_id = ""
+                s.profile_rename_input = ""
+            }
+        }
+        .ConfirmDeleteProfile => {
+            if s.profile_delete_id.len() > 0 {
+                let active = false
+                for item in s.profiles {
+                    if item.id == s.profile_delete_id && item.active {
+                        active = true
+                    }
+                }
+                if active || is_running(s) {
+                    record_effect(
+                        mut s,
+                        "profile_delete",
+                        false,
+                        if active { "profile_active" } else { "game_running" },
+                        t_or(s, "String_ReFixDeleteProfileActiveHint", "Activate another profile before deleting this one."),
+                    )
+                } else {
+                    profile_host_effect(
+                        mut s, "profile_delete",
+                        s.profile_delete_id.clone())
+                }
+                s.profile_delete_id = ""
+            }
+        }
+        .CancelDeleteProfile => {
+            s.profile_delete_id = ""
         }
         .RefreshProfiles => {
             request_profiles(mut s)
@@ -2816,6 +2887,29 @@ priv fn profiles_section(mut v: ui.View<Msg>, s: State) {
                             .StartRenameProfile(item.id.clone()),
                         )
                     }
+                    if s.profile_delete_id == item.id {
+                        v.text(
+                            "profile-delete-confirm-${item.id}",
+                            t_or(s, "String_ReFixDeleteProfileConfirm", "Delete this profile and its saves?"),
+                            v.style(ui.Style {}),
+                        )
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "profile-delete-yes-${item.id}",
+                            t_or(s, "String_ReFixDeleteProfileBtn", "Delete"), .Danger,
+                            .ConfirmDeleteProfile,
+                        )
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "profile-delete-cancel-${item.id}",
+                            t_or(s, "String_Cancel", "Cancel"), .Neutral,
+                            .CancelDeleteProfile,
+                        )
+                    } else if !item.active {
+                        bluestar.gui.library.themed_button(
+                            mut v, s.theme, "profile-delete-${item.id}",
+                            t_or(s, "String_ReFixDeleteProfileBtn", "Delete"), .Danger,
+                            .StartDeleteProfile(item.id.clone()),
+                        )
+                    }
                     if item.importable {
                         v.button(
                             "profile-import-${item.id}",
@@ -3590,4 +3684,23 @@ test "detail profiles section snapshot and host effects" {
     assert sent_rename.value == "Alt | Uno"
     assert sent_rename.selected == ["p2"]
     assert s.profile_rename_id == "" && s.profile_rename_input == ""
+    // Delete (vía AW): el activo se rechaza sin efecto; el
+    // resto pide confirmación inline y cancelar no emite.
+    let before_delete = s.host_effects.len()
+    let refused_delete = on(mut s, .StartDeleteProfile("p1"))
+    assert !refused_delete.ok
+        && refused_delete.code == "profile_active"
+    assert s.profile_delete_id == ""
+    assert s.host_effects.len() == before_delete
+    let _ = on(mut s, .StartDeleteProfile("p2"))
+    assert s.profile_delete_id == "p2"
+    let _ = on(mut s, .CancelDeleteProfile)
+    assert s.profile_delete_id == ""
+    assert s.host_effects.len() == before_delete
+    let _ = on(mut s, .StartDeleteProfile("p2"))
+    let _ = on(mut s, .ConfirmDeleteProfile)
+    let sent_delete = s.host_effects[s.host_effects.len() - 1].clone()
+    assert sent_delete.kind == "profile_delete"
+    assert sent_delete.value == "p2"
+    assert s.profile_delete_id == ""
 }

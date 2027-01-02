@@ -191,7 +191,9 @@ Lo que queda, sin maquillar, tras la integración AS+AT+AU sobre
 protegida, GUI kit con hover/pressed/Play aqua/animaciones y
 artwork completo + rename de perfil; 86 comandos CLI agrupados
 (+3 meta), 2.209 claves i18n ×2, toolchain Blood 0.0.29;
-conteo de suite en la entrada 64).
+conteo de suite en la entrada 64). Vía AW (entrada 65, sobre
+`9b3d210`): delete de perfil GUI+CLI, campos enmascarados y
+notices del host por i18n; 87 comandos, 2.230 claves ×2.
 
 1. **Verificación real** (el bloque grande): build+run Windows x64
    y Linux arm64, WebView2/WebKitGTK real, gamepad en hardware,
@@ -229,8 +231,9 @@ conteo de suite en la entrada 64).
    expuesto por el motor (`feat/rust-rewrite` `88471e0`;
    motor viejo responde exit 4, nunca baja anónimo en
    silencio), campo
-   de password de branch visible al tipear (kit `ui` sin campo
-   enmascarado), manifest v4/delta y verificación real con
+   de password de branch enmascarado al tipear desde vía AW
+   (entrada 65; caret/undo degradados al insertar en el medio),
+   manifest v4/delta y verificación real con
    cuenta/branch/Workshop de Valen.
 4. **Executor SuitePlan y huérfanas** (cerrado en vía AN,
    entrada 53): el executor es alcanzable por CLI
@@ -276,7 +279,10 @@ conteo de suite en la entrada 64).
    all|none|<ids>` con selección efectiva en list/status;
    `instances launch --profile <id>` activa el perfil antes del
    spawn. Perfiles ReFix con superficie GUI desde vía AQ
-   (entrada 58) y rename GUI+CLI desde vía AU (entrada 63). Queda: contents sin metadata no preselecciona
+   (entrada 58), rename GUI+CLI desde vía AU (entrada 63) y
+   delete GUI+CLI desde vía AW (entrada 65, con confirmación y
+   rechazo si profiles.ini/saves.ini aún lo referencian).
+   Queda: contents sin metadata no preselecciona
    y verificación en vivo con claves reales.
 7. ~~**Descargas directas sin segmentado ni streaming**~~ cerrado
    en vía AR, entrada 59: segmentado 4 conexiones/8 MiB con
@@ -2200,3 +2206,44 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     perfil sin superficie; CI diseñada sin activar en
     `docs/ci/` y checklist en
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+65. Vía AW delete de perfil + masked + notices i18n
+    (2027-01-02, sobre `9b3d210`): delete de perfil ReFix
+    GUI+CLI (sin equivalente .NET): servicio
+    `refix_suite.delete_profile` + wrapper `emulator_dlc`
+    borra `Profiles/<id>` entero (ini, stash de saves, Stats,
+    avatar) y la sección `[<id>]` de `sync.ini`, y rechaza
+    `_pc`, id inseguro/inexistente y cualquier puntero vivo
+    (`profiles.ini [General] LastProfile`/`[LastProfile]`,
+    `saves.ini [Owners]` → `profile_active`: activar otro
+    primero, nunca punteros colgando ni saves vivos
+    huérfanos). GUI: botón Delete solo en no-activos,
+    confirmación inline en la fila (precedente rename, sin
+    modal), guardas activo/juego corriendo en Start y
+    Confirm y en el host; CLI `refix profile-delete
+    <profileId> --yes [--dry-run]` (sin `--yes` exit 2
+    `confirmation_required`; 87 comandos). Campo enmascarado
+    propio (`library.masked_display`/`masked_apply`, diff
+    prefijo/sufijo en escalares: la escena solo ve bullets)
+    en branch password del modal, código BLU (cap 64 sobre
+    el valor real, seguro en escalares) y claves personales
+    de Settings; `ui` 0.0.29 no tiene campo password.
+    Notices del host por i18n (`host_notice` con la tabla en
+    el idioma de settings): perfiles
+    crear/activar/importar/renombrar/borrar, claves
+    personales guardar/borrar y picker; 21 claves nuevas
+    EN/ES (2.230×2, tablas regeneradas). Evidencia con
+    toolchain 0.0.29: `blood check` ok, suite completa
+    758/758 (756 base + delete de servicio + masked; test
+    GUI de perfiles extendido; una corrida murió por OOM con
+    vías hermanas en paralelo y la re-corrida dio verde),
+    `blood lint` exit 0 con 609 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 278 shards cada uno. Brechas honestas: masked degrada caret/undo al
+    insertar en el medio (el engine resetea al diferir el
+    display), un bullet literal en el secreto puede
+    atribuir mal una edición, la longitud se ve, IME sin
+    verificar; notices que nacen en servicios
+    (`error.message`, post-steps, loader/fix, surfaces)
+    siguen en inglés hasta que devuelvan código+args;
+    delete sin papelera/backup (la confirmación es la
+    guarda) y verificación Windows/arm64 real pendiente de
+    CI y prueba física (checklist actualizado).

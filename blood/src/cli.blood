@@ -299,6 +299,7 @@ pub fn usage_lines() -> Vec<str> {
         "  refix update-outdated --yes [--dry-run]",
         "  refix profiles <ref> | refix profile-create --name <name>",
         "  refix profile-rename <profileId> --name <name> [--dry-run]",
+        "  refix profile-delete <profileId> --yes [--dry-run]",
         "  refix profile-activate|profile-import <ref> <profileId> [--dry-run]",
         "  refix profile-progress <ref> <profileId> [--spanish]",
         "  refix suite-deploy <ref> --option <id> [--dry-run]",
@@ -344,11 +345,12 @@ pub fn usage_lines() -> Vec<str> {
 /// surfaces Blood adds (`catalog show`, `catalog explore`,
 /// `settings get`, `mods loader-status`, `mods loader-toggle`,
 /// `refix suite-deploy`, `refix suite-uninstall`, `steam
-/// login|logout|status`, `refix profile-rename`): 86 known
-/// commands (AN1 added the suite pair; AN2 downloads
-/// clear-history, mods update/validate-key and fixes
-/// list/uninstall; AS added the steam account trio; AU added
-/// `refix profile-rename`).
+/// login|logout|status`, `refix profile-rename`,
+/// `refix profile-delete`): 87 known commands (AN1 added the
+/// suite pair; AN2 downloads clear-history, mods
+/// update/validate-key and fixes list/uninstall; AS added the
+/// steam account trio; AU added `refix profile-rename`; AW
+/// added `refix profile-delete`).
 /// Meta commands (help, version, doctor) are handled separately.
 pub fn known_commands() -> Vec<str> {
     [
@@ -364,6 +366,7 @@ pub fn known_commands() -> Vec<str> {
         "emulator options", "emulator deploy", "emulator uninstall",
         "refix show", "refix check-update", "refix releases", "refix update-outdated",
         "refix profiles", "refix profile-create", "refix profile-rename",
+        "refix profile-delete",
         "refix profile-activate",
         "refix profile-import", "refix profile-progress",
         "refix suite-deploy", "refix suite-uninstall",
@@ -7745,6 +7748,59 @@ priv fn refix_profile_rename_outcome(
     )
 }
 
+/// `refix profile-delete <profileId> --yes [--dry-run]` (vía
+/// AW, GUI parity): removes `Profiles/<id>` whole. `--yes` is
+/// the confirmation; the service refuses while profiles.ini
+/// or saves.ini still reference the id (active/default/live
+/// saves), so deleting the active profile fails honestly.
+priv fn refix_profile_delete_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix profile-delete"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "refix profile-delete needs <profileId> --yes.", "null",
+        )
+    }
+    let profile_id = options.positional[0].clone()
+    let root = refix_root_for_context(context)
+    if root.len() == 0 {
+        return failure(
+            json, command, "unavailable",
+            "No app data directory to derive the ReFix profile root from.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"deleted\":false,\"root\":${json_string(root)},\"profileId\":${json_string(profile_id)}}"
+        return success(
+            json, command, data,
+            "Dry run: would delete ReFix profile ${profile_id} and its saves.",
+        )
+    }
+    if !has_flag(options, "yes") {
+        return failure(
+            json, command, "confirmation_required",
+            "refix profile-delete deletes the profile and its saves; pass --yes to confirm.",
+            "null",
+        )
+    }
+    match (try bluestar.services.emulator_dlc.delete_profile(
+        context.separator, root, profile_id)) {
+        .Ok(_) => {}
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let data = "{\"deleted\":true,\"root\":${json_string(root)},\"profileId\":${json_string(profile_id)}}"
+    success(
+        json, command, data,
+        "Deleted ReFix profile ${profile_id}.",
+    )
+}
+
 /// `refix profile-activate <ref> <profileId> [--dry-run]`:
 /// transactional save swap to the target profile.
 priv fn refix_profile_activate_outcome(
@@ -9136,6 +9192,7 @@ needs {
                     "refix profiles" => return refix_profiles_outcome(json, tail, context)
                     "refix profile-create" => return refix_profile_create_outcome(json, tail, context)
                     "refix profile-rename" => return refix_profile_rename_outcome(json, tail, context)
+                    "refix profile-delete" => return refix_profile_delete_outcome(json, tail, context)
                     "refix profile-activate" => return refix_profile_activate_outcome(json, tail, context)
                     "refix profile-import" => return refix_profile_import_outcome(json, tail, context)
                     "refix profile-progress" => return refix_profile_progress_outcome(json, tail, context)
@@ -9384,7 +9441,7 @@ test "help lists every group" {
     let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 86
+    assert known_commands().len() == 87
 }
 
 test "updates install requires confirmation, dry-run stays honest" {
@@ -10940,7 +10997,7 @@ test "loader and refix profile surfaces gate and round-trip" {
             active_blu_context(),
         )
         assert no_switch.exit_code != 0
-        assert known_commands().len() == 86
+        assert known_commands().len() == 87
         // ReFix profiles: create, list, activate preview.
         let created = dispatch(
             ["refix", "profile-create", "--name", "AI Profile", "--json"],

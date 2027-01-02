@@ -182,6 +182,23 @@ priv fn box_spanish(settings: bluestar.storage.SettingsRecord) -> bool {
     bluestar.storage.settings_language(settings) == "es"
 }
 
+/// Host notice through the i18n tables (vía AW): the executor
+/// has no State strings, so it loads the table for the one
+/// notice it is about to emit, in the settings language, with
+/// the English text as fallback. `{0}`.. placeholders follow
+/// the table format.
+priv fn host_notice(
+    settings: bluestar.storage.SettingsRecord,
+    key: str,
+    fallback: str,
+    args: Vec<str>,
+) -> str {
+    let table = bluestar.i18n.localization.load()
+    let language = bluestar.storage.settings_language(settings)
+    let template = table.text_or(language, key, fallback)
+    bluestar.i18n.localization.format(template, args)
+}
+
 priv fn parse_count_text(text: str) -> u64 {
     let value: u64 = 0
     for i in 0..text.len() {
@@ -2627,14 +2644,13 @@ pub fn host_pump(box_id: u64) -> u64
                                             "BLUESTAR_DEPOTBOX_API_KEY"),
                                         depotbox_bundled_key))
                             result.notice = if outcome.warning is .Some(_) {
-                                "DepotBox API key saved in secure storage (encrypted file; no keyring available)."
+                                host_notice(an3.2, "String_PersonalKeySavedNoKeyringFormat", "{0} API key saved in secure storage (encrypted file; no keyring available).", ["DepotBox"])
                             } else {
-                                "DepotBox API key saved in secure storage."
+                                host_notice(an3.2, "String_PersonalKeySavedFormat", "{0} API key saved in secure storage.", ["DepotBox"])
                             }
                         }
                         .Err(error) => {
-                            result.notice =
-                                "Could not save the DepotBox API key: ${error.message}"
+                            result.notice = host_notice(an3.2, "String_PersonalKeySaveFailedFormat", "Could not save the {0} API key: {1}", ["DepotBox", error.message.clone()])
                         }
                     }
                 } else {
@@ -2647,7 +2663,7 @@ pub fn host_pump(box_id: u64) -> u64
                 let provider = bluestar.services.personal_keys
                     .provider_from_id(effect.target)
                 if provider is .None {
-                    result.notice = "Unknown API key provider."
+                    result.notice = host_notice(an3.2, "String_PersonalKeyUnknownProvider", "Unknown API key provider.", [])
                 } else {
                     let found = provider ?? .CurseForge
                     let label = bluestar.services.personal_keys
@@ -2657,14 +2673,13 @@ pub fn host_pump(box_id: u64) -> u64
                         .Ok(outcome) => {
                             result.ok = true
                             result.notice = if outcome.warning is .Some(_) {
-                                "${label} API key saved in secure storage (encrypted file; no keyring available)."
+                                host_notice(an3.2, "String_PersonalKeySavedNoKeyringFormat", "{0} API key saved in secure storage (encrypted file; no keyring available).", [label.clone()])
                             } else {
-                                "${label} API key saved in secure storage."
+                                host_notice(an3.2, "String_PersonalKeySavedFormat", "{0} API key saved in secure storage.", [label.clone()])
                             }
                         }
                         .Err(error) => {
-                            result.notice =
-                                "Could not save the ${label} API key: ${error.message}"
+                            result.notice = host_notice(an3.2, "String_PersonalKeySaveFailedFormat", "Could not save the {0} API key: {1}", [label.clone(), error.message.clone()])
                         }
                     }
                 }
@@ -2684,19 +2699,17 @@ pub fn host_pump(box_id: u64) -> u64
                                         env_from(env_snapshot,
                                             "BLUESTAR_DEPOTBOX_API_KEY"),
                                         depotbox_bundled_key))
-                            result.notice =
-                                "DepotBox personal API key deleted."
+                            result.notice = host_notice(an3.2, "String_PersonalKeyDeletedFormat", "{0} personal API key deleted.", ["DepotBox"])
                         }
                         .Err(error) => {
-                            result.notice =
-                                "Could not delete the DepotBox API key: ${error.message}"
+                            result.notice = host_notice(an3.2, "String_PersonalKeyDeleteFailedFormat", "Could not delete the {0} API key: {1}", ["DepotBox", error.message.clone()])
                         }
                     }
                 } else {
                 let provider = bluestar.services.personal_keys
                     .provider_from_id(effect.target)
                 if provider is .None {
-                    result.notice = "Unknown API key provider."
+                    result.notice = host_notice(an3.2, "String_PersonalKeyUnknownProvider", "Unknown API key provider.", [])
                 } else {
                     let found = provider ?? .CurseForge
                     let label = bluestar.services.personal_keys
@@ -2705,12 +2718,10 @@ pub fn host_pump(box_id: u64) -> u64
                         .delete_personal_key(secret_store, found)) {
                         .Ok(_) => {
                             result.ok = true
-                            result.notice =
-                                "${label} personal API key deleted."
+                            result.notice = host_notice(an3.2, "String_PersonalKeyDeletedFormat", "{0} personal API key deleted.", [label.clone()])
                         }
                         .Err(error) => {
-                            result.notice =
-                                "Could not delete the ${label} API key: ${error.message}"
+                            result.notice = host_notice(an3.2, "String_PersonalKeyDeleteFailedFormat", "Could not delete the {0} API key: {1}", [label.clone(), error.message.clone()])
                         }
                     }
                 }
@@ -2723,10 +2734,10 @@ pub fn host_pump(box_id: u64) -> u64
                         result.picked_path = picked.clone()
                         result.notice = if picked.len() > 0 {
                             picked
-                        } else { "Picker cancelled." }
+                        } else { host_notice(an3.2, "String_PickerCancelled", "Picker cancelled.", []) }
                     }
                     .None => {
-                        result.notice = "No native file picker found (zenity/kdialog)."
+                        result.notice = host_notice(an3.2, "String_PickerUnavailable", "No native file picker found (zenity/kdialog).", [])
                     }
                 }
             }
@@ -3351,7 +3362,7 @@ pub fn host_pump(box_id: u64) -> u64
                 result.has_profiles = true
                 result.ok = true
             }
-            "profile_create" | "profile_activate" | "profile_import" | "profile_rename" => {
+            "profile_create" | "profile_activate" | "profile_import" | "profile_rename" | "profile_delete" => {
                 // Vía AQ: crear/activar/importar perfil ReFix por
                 // el servicio (swap transaccional en activate);
                 // siempre refresca el snapshot al volver.
@@ -3365,7 +3376,7 @@ pub fn host_pump(box_id: u64) -> u64
                         })
                 match root {
                     .None => {
-                        result.notice = "ReFix profile root unavailable: no app data directory."
+                        result.notice = host_notice(an3.2, "String_ReFixProfileRootUnavailable", "ReFix profile root unavailable: no app data directory.", [])
                     }
                     .Some(root_path) => {
                         if effect.kind == "profile_create" {
@@ -3374,7 +3385,7 @@ pub fn host_pump(box_id: u64) -> u64
                                 .Err(_) => []
                             }
                             if entropy.len() < 8 {
-                                result.notice = "Profile creation refused: no entropy available."
+                                result.notice = host_notice(an3.2, "String_ReFixProfileCreateNoEntropy", "Profile creation refused: no entropy available.", [])
                             } else {
                                 match (try bluestar.services.emulator_dlc
                                     .create_profile(
@@ -3383,10 +3394,10 @@ pub fn host_pump(box_id: u64) -> u64
                                         blu_now.to_u64())) {
                                     .Ok(profile) => {
                                         result.ok = true
-                                        result.notice = "Profile '${profile.name}' created."
+                                        result.notice = host_notice(an3.2, "String_ReFixProfileCreatedFormat", "Profile '{0}' created.", [profile.name.clone()])
                                     }
                                     .Err(error) => {
-                                        result.notice = "Profile creation failed: ${error.message}"
+                                        result.notice = host_notice(an3.2, "String_ReFixProfileCreateFailedFormat", "Profile creation failed: {0}", [error.message.clone()])
                                     }
                                 }
                             }
@@ -3397,10 +3408,10 @@ pub fn host_pump(box_id: u64) -> u64
                                     effect.value, blu_now.to_u64())) {
                                 .Ok(_) => {
                                     result.ok = true
-                                    result.notice = "Active profile for ${record.name} updated."
+                                    result.notice = host_notice(an3.2, "String_ReFixProfileSwitchedFormat", "Active profile for this game: {0}", [effect.value.clone()])
                                 }
                                 .Err(error) => {
-                                    result.notice = "Profile activation failed: ${error.message}"
+                                    result.notice = host_notice(an3.2, "String_ReFixProfileActivateFailedFormat", "Profile activation failed: {0}", [error.message.clone()])
                                 }
                             }
                         } else if effect.kind == "profile_rename" {
@@ -3409,7 +3420,7 @@ pub fn host_pump(box_id: u64) -> u64
                             // separator, so no packed string).
                             if effect.selected.len() == 0
                                 || effect.selected[0].trim().len() == 0 {
-                                result.notice = "Profile rename refused: no profile id."
+                                result.notice = host_notice(an3.2, "String_ReFixProfileRenameNoId", "Profile rename refused: no profile id.", [])
                             } else {
                                 match (try bluestar.services.emulator_dlc
                                     .rename_profile(
@@ -3418,11 +3429,31 @@ pub fn host_pump(box_id: u64) -> u64
                                         effect.value)) {
                                     .Ok(_) => {
                                         result.ok = true
-                                        result.notice = "Profile renamed to '${effect.value}'."
+                                        result.notice = host_notice(an3.2, "String_ReFixProfileRenamedFormat", "Profile renamed to '{0}'.", [effect.value.clone()])
                                     }
                                     .Err(error) => {
-                                        result.notice = "Profile rename failed: ${error.message}"
+                                        result.notice = host_notice(an3.2, "String_ReFixProfileRenameFailedFormat", "Profile rename failed: {0}", [error.message.clone()])
                                     }
+                                }
+                            }
+                        } else if effect.kind == "profile_delete"
+                            && running.contains(effect.target) {
+                            result.notice = host_notice(an3.2, "String_ReFixDeleteProfileActiveHint", "Activate another profile before deleting this one.", [])
+                        } else if effect.kind == "profile_delete" {
+                            // AW: value = profile id; the GUI
+                            // already confirmed and guarded
+                            // active/running, the service
+                            // refuses any live pointer.
+                            match (try bluestar.services.emulator_dlc
+                                .delete_profile(
+                                    separator, root_path,
+                                    effect.value)) {
+                                .Ok(_) => {
+                                    result.ok = true
+                                    result.notice = host_notice(an3.2, "String_ReFixProfileDeletedFormat", "Profile '{0}' deleted.", [effect.value.clone()])
+                                }
+                                .Err(error) => {
+                                    result.notice = host_notice(an3.2, "String_ReFixProfileDeleteFailedFormat", "Profile delete failed: {0}", [error.message.clone()])
                                 }
                             }
                         } else {
@@ -3432,10 +3463,10 @@ pub fn host_pump(box_id: u64) -> u64
                                     effect.value)) {
                                 .Ok(_) => {
                                     result.ok = true
-                                    result.notice = "Profile imported for ${record.name}."
+                                    result.notice = host_notice(an3.2, "String_ReFixProfileImportedFormat", "Profile '{0}' imported for this game.", [effect.value.clone()])
                                 }
                                 .Err(error) => {
-                                    result.notice = "Profile import failed: ${error.message}"
+                                    result.notice = host_notice(an3.2, "String_ReFixProfileImportFailedFormat", "Profile import failed: {0}", [error.message.clone()])
                                 }
                             }
                         }

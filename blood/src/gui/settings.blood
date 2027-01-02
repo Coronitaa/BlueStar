@@ -1607,7 +1607,10 @@ priv fn apply_msg(mut s: State, move msg: Msg) -> Vec<Effect> {
             effects = apply_edit_personal_key(mut s, provider)
         .PersonalKeyDraftChanged { value } => {
             if s.api_key_editing.len() > 0 {
-                s.api_key_draft = value.clone()
+                // Masked display (vía AW): value is bullets
+                // plus typed/pasted text; store the real key.
+                s.api_key_draft = bluestar.gui.library.masked_apply(
+                    s.api_key_draft, value)
             }
         }
         .SavePersonalKey => effects = apply_save_personal_key(mut s)
@@ -1748,8 +1751,8 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
 
 /// Inline personal-key editor (Advanced): status line, an empty
 /// field for the new key (the stored value is never loaded back;
-/// `ui` has no masked field, so typed text is visible while
-/// typing, like the BLU activation code), Save, Delete when one
+/// shown masked while typing via `library.masked_display`,
+/// vía AW), Save, Delete when one
 /// is configured, and Cancel. The key is stored by the host in
 /// secure storage, never in settings.json.
 priv fn personal_key_editor(mut v: ui.View<Msg>, s: State) {
@@ -1796,7 +1799,7 @@ priv fn personal_key_editor(mut v: ui.View<Msg>, s: State) {
         v.field(
             "personal-key-field",
             fb(s, "Paste your API key", "Pegá tu clave API"),
-            s.api_key_draft,
+            bluestar.gui.library.masked_display(s.api_key_draft),
             ui.FieldSpec { w: .Fixed { pt: 420.0 } },
             |move value| .PersonalKeyDraftChanged { value: move value },
         )

@@ -145,11 +145,22 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   progreso, crear/activar/importar/renombrar --también el activo--;
   activar con el juego abierto se rechaza, renombrar no).
   `cli refix profile-rename <id> --name X` refleja el mismo nombre.
+  Delete (vía AW): GUI eliminar un perfil no activo pide
+  confirmación inline y lo borra con sus saves; el activo no
+  ofrece delete y con el juego abierto se rechaza.
+  `cli refix profile-delete <id>` sin `--yes` pide confirmación
+  (exit 2), `--dry-run` no toca nada, y borrar el activo/default
+  o el dueño de saves vivos falla sin borrar.
   Artwork completo: `shortcuts add --steam` sin artwork local baja
   capsule/hero/logo/header/icono (PICS `clienticon`) con `_2x` y
   los 5 hosts, guarda en `instances/<id>/artworks/` y despliega en
   el grid; repetir no re-descarga (fuente `cache`). GUI: crear
   shortcut Steam desde Detail despliega el mismo artwork.
+- [ ] Campos enmascarados (vía AW): branch password en el modal
+  de instalación, código BLU y claves personales se ven como
+  bullets al tipear/pegar; backspace y pegar una clave larga
+  guardan el valor real (verificar con una clave descartable),
+  copiar el campo da bullets, nunca el secreto.
 - [ ] Clave DepotBox personal: Settings → Advanced, guardar y
   reiniciar: precedencia personal > env > bundled en pump de
   manifests y game fixes, sin aparecer en `settings.json`/logs.
