@@ -1814,18 +1814,17 @@ priv fn theme_colors(s: State) -> ui.Theme {
 priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bool) {
     let theme = theme_colors(s)
     let locked = control_locked(s, control)
-    let marker = if focused { "● " } else { "○ " }
-    let label = "${marker}${control_label(s, control)}"
+    let label = control_label(s, control)
     let style = v.style(ui.Style {
         radius: 12.0 * s.theme.radius,
         bg: .Some(theme.surface),
         hover_bg: .Some(ui.Color.mix_srgb(theme.surface, theme.accent, 0.10)),
         pressed_bg: .Some(ui.Color.mix_srgb(theme.surface, theme.accent, 0.18)),
         inherit_hover: true,
-        border_w: if focused { bluestar.gui.library.card_border_w(s.theme) } else { 0.0 },
-        border: .Some(theme.accent),
+        border_w: bluestar.gui.library.card_border_w(s.theme),
+        border: .Some(if focused { theme.accent } else { theme.border }),
         hover_border: .Some(theme.accent),
-        pad: ui.Insets.all(10.0),
+        pad: ui.Insets.xy(14.0, 10.0),
         glass: bluestar.gui.library.skin_glass(s.theme),
         animate: s.theme.animations,
         fade_enter: s.theme.animations,
@@ -1833,7 +1832,7 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
     })
     v.row("control-${control.id()}", ui.Box { align: .Center, gap: 10.0, style: style }) {
         mut v =>
-        v.text("label", label, v.style(ui.Style {}))
+        v.text("label", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM) }))
         v.space()
         // Appearance swatch (WPF AppearanceTile 38pt circle, here a
         // rounded chip): primary for Style/Accent, secondary colour
@@ -1865,22 +1864,41 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
         // value text for cycles/actions.
         let toggle = toggle_of(control)
         if toggle is .Some(found) && !locked {
-            ui.kit.switch_compact(
-                mut v, "switch", "", toggle_value(s, found),
-                .Toggle(found), .Dark,
+            // Switch propio accent 40x22 (WPF), no el kit .Dark
+            // que pintaba ON en rojo (vía BB).
+            let on = toggle_value(s, found)
+            let switch_style = v.style(ui.Style {
+                radius: 11.0,
+                bg: .Some(if on { theme.accent } else { theme.border }),
+                hover_bg: .Some(if on { theme.accent } else { theme.border }),
+                color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+                hover_color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+                pad: ui.Insets.xy(6.0, 3.0),
+                font: ui.Font.sized(11.0, ui.FACE_BOLD),
+                animate: s.theme.animations,
+            })
+            v.button_styled(
+                "switch", if on { "    ●" } else { "●    " },
+                switch_style, .Toggle(found),
             )
         } else {
             v.text(
                 "value",
                 control_value(s, control),
-                v.style(ui.Style { color: .Some(theme.muted) }),
+                v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                    color: .Some(bluestar.gui.library.parse_hex_color("#A1A1AA")),
+                }),
             )
         }
-        bluestar.gui.library.themed_button(
-            mut v, s.theme, "activate",
-            if locked { "🔒" } else { "›" },
-            .Neutral, control_msg(control, false),
-        )
+        // Sin doble affordance: filas toggle no llevan chevron.
+        if toggle.is_none() || locked {
+            bluestar.gui.library.compact_button(
+                mut v, s.theme, "activate",
+                if locked { "🔒" } else { "›" },
+                .Neutral, control_msg(control, false),
+            )
+        }
     }
 }
 
@@ -2123,22 +2141,25 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             gap: 14.0,
             style: v.style(ui.Style {
                 bg: .Some(theme.bg),
-                pad: ui.Insets.all(20.0),
+                pad: ui.Insets.xy(32.0, 24.0),
             }),
         },
     ) { mut v =>
         v.row("settings-header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.button("back", t(s, "String_Back"), .Back)
+            bluestar.gui.library.compact_button(mut v, s.theme, "back", t(s, "String_Back"), .Neutral, .Back)
             v.col("titles", ui.Box { gap: 2.0 }) { mut v =>
                 v.text(
                     "title",
                     t(s, "String_SettingsTitle"),
-                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
+                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_BOLD) }),
                 )
                 v.text(
                     "subtitle",
                     t(s, "String_SettingsSubtitle"),
-                    v.style(ui.Style { color: .Some(theme.muted) }),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(14.0, ui.FACE_REGULAR),
+                        color: .Some(bluestar.gui.library.parse_hex_color("#A1A1AA")),
+                    }),
                 )
             }
             v.space()
@@ -2162,8 +2183,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             ) { mut v =>
                 for section in all_sections() {
                     let label = section_label(s, section)
-                    let marked = if section == s.section { "● ${label}" } else { label }
-                    v.button("section-${section.id()}", marked, .SelectSection(section))
+                    bluestar.gui.library.nav_button(
+                        mut v, s.theme, "section-${section.id()}",
+                        label, section == s.section, .SelectSection(section),
+                    )
                 }
             }
             v.scroll("section-scroll", ui.Box { h: .Fill }) { mut v =>

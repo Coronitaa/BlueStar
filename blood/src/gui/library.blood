@@ -902,29 +902,31 @@ pub fn button_colors(
     theme: GuiTheme,
     tone: ButtonTone,
 ) -> (ui.Color, ui.Color, ui.Color, ui.Color) {
+    // WPF tokens (vía BB): Neutral = surface #16161B con borde
+    // subtle, Primary/Play sin borde e ink blanco (PlayOnBrush
+    // #FAFAFA), Danger translúcido con texto rojo.
     let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-    let ink_dark = ui.Color.srgb(10u8, 18u8, 16u8, 1.0)
     let fill = match tone {
         .Play => parse_hex_color(theme.secondary)
         .Primary => parse_hex_color(theme.primary)
-        .Neutral => ui.Color.mix_srgb(
-            parse_hex_color(theme.surface),
-            white,
-            0.10,
-        )
-        .Danger => ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+        .Neutral => parse_hex_color(theme.surface)
+        .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 0.09)
     }
     let ink = match tone {
-        .Play => ink_dark
+        .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 1.0)
         _ => white
     }
-    let (hover, pressed) = ui.kit.kit_button_fill_states(fill, ink)
-    (
-        fill,
-        hover ?? ui.Color.mix_srgb(fill, white, 0.18),
-        pressed ?? ui.Color.mix_srgb(fill, parse_hex_color(theme.background), 0.25),
-        ink,
-    )
+    let hover = match tone {
+        .Neutral => ui.Color.mix_srgb(fill, white, 0.06)
+        .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 0.16)
+        _ => ui.Color.mix_srgb(fill, white, 0.14)
+    }
+    let pressed = match tone {
+        .Neutral => ui.Color.mix_srgb(fill, parse_hex_color(theme.primary), 0.18)
+        .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 0.24)
+        _ => ui.Color.mix_srgb(fill, parse_hex_color(theme.background), 0.22)
+    }
+    (fill, hover, pressed, ink)
 }
 
 /// Themed button with real hover/pressed states (vía AT): the
@@ -949,11 +951,45 @@ pub fn themed_button<Msg>(
         color: .Some(ink),
         hover_color: .Some(ink),
         pressed_color: .Some(ink),
-        border_w: card_border_w(theme),
-        border: .Some(ui.Color.mix_srgb(fill, ink, 0.25)),
-        hover_border: .Some(ui.Color.mix_srgb(fill, ink, 0.45)),
+        border_w: match tone { .Play | .Primary => 0.0, _ => card_border_w(theme) },
+        border: .Some(match tone {
+            .Danger => ui.Color.srgb(239u8, 68u8, 68u8, 0.25)
+            _ => parse_hex_color("#262630")
+        }),
+        hover_border: .Some(parse_hex_color("#383848")),
         pad: ui.Insets.xy(14.0, 8.0),
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        animate: theme.animations,
+        transition: if theme.animations { .Inherit } else { .Snap },
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+/// Compact themed button (vía BB): shell/statusbar/search pill
+/// at WPF density (ghost 11pt, pad 10,4) instead of the full
+/// 14,8 action button that inflated titlebar/statusbar.
+pub fn compact_button<Msg>(
+    mut v: ui.View<Msg>,
+    theme: GuiTheme,
+    key: str,
+    label: str,
+    tone: ButtonTone,
+    move msg: Msg,
+) {
+    let (fill, hover, pressed, ink) = button_colors(theme, tone)
+    let style = v.style(ui.Style {
+        radius: 8.0 * theme.radius,
+        bg: .Some(fill),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(pressed),
+        color: .Some(ink),
+        hover_color: .Some(ink),
+        pressed_color: .Some(ink),
+        border_w: match tone { .Play | .Primary => 0.0, _ => card_border_w(theme) },
+        border: .Some(parse_hex_color("#262630")),
+        hover_border: .Some(parse_hex_color("#383848")),
+        pad: ui.Insets.xy(10.0, 4.0),
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
         animate: theme.animations,
         transition: if theme.animations { .Inherit } else { .Snap },
     })
@@ -976,7 +1012,7 @@ pub fn nav_button<Msg>(
     let surface = parse_hex_color(theme.surface)
     let accent = parse_hex_color(theme.primary)
     let rest = if active {
-        ui.Color.mix_srgb(surface, accent, 0.28)
+        ui.Color.mix_srgb(surface, accent, 0.14)
     } else {
         ui.Color.clear()
     }
@@ -988,10 +1024,10 @@ pub fn nav_button<Msg>(
         color: .Some(if active { white } else { ui.Color.srgb(161u8, 161u8, 170u8, 1.0) }),
         hover_color: .Some(white),
         pressed_color: .Some(white),
-        border_w: if active { 2.0 } else { 0.0 },
+        border_w: 0.0,
         border: .Some(accent),
-        pad: if label.len() == 0 { ui.Insets.xy(5.0, 8.0) } else { ui.Insets.xy(12.0, 8.0) },
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        pad: if label.len() == 0 { ui.Insets.xy(2.0, 6.0) } else { ui.Insets.xy(12.0, 9.0) },
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
         animate: theme.animations,
         transition: if theme.animations { .Inherit } else { .Snap },
     })

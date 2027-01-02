@@ -1386,8 +1386,8 @@ priv fn section_block(
                 "section-title",
                 text(s, zone_title_key(zone)),
                 v.style(ui.Style {
-                    font: ui.Font.sized(if active { 20.0 } else { 16.0 }, ui.FACE_SEMIBOLD)
-                    color: .Some(if active { s.theme.primary } else { t.muted })
+                    font: ui.Font.sized(15.5, ui.FACE_BOLD)
+                    color: .Some(ui.Color.srgb(250u8, 250u8, 250u8, 1.0))
                 }),
             )
             v.text("section-count", "${count_in(s, zone)}", v.style(ui.Style { color: .Some(t.muted) }))
@@ -1403,9 +1403,9 @@ priv fn section_block(
 priv fn hero(mut v: ui.View<Msg>, s: State, height: f32) {
     let game = selected(s)
     v.col("hero", ui.Box { gap: 12.0 }) { mut v =>
-        cover_leaf(mut v, game, "hero-cover", height * 1.78, height, card_radius(s) * 1.33)
+        cover_leaf(mut v, game, "hero-cover", height * 4.2, height, card_radius(s) * 1.33)
         v.row("hero-meta", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.text("hero-name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD) }))
+            v.text("hero-name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(36.0, ui.FACE_BOLD) }))
             ui.kit.badge(mut v, "hero-status", text(s, status_key(game.status)), status_tone(game.status), .Dark)
             v.space()
             let label = if s.zone.is_catalog() {
@@ -1427,12 +1427,12 @@ priv fn hero(mut v: ui.View<Msg>, s: State, height: f32) {
                     bg: .Some(hero_fill),
                     hover_bg: .Some(ui.Color.mix_srgb(hero_fill, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.18)),
                     pressed_bg: .Some(ui.Color.mix_srgb(hero_fill, s.theme.bg, 0.25)),
-                    color: .Some(ui.Color.srgb(10u8, 18u8, 16u8, 1.0)),
-                    hover_color: .Some(ui.Color.srgb(10u8, 18u8, 16u8, 1.0)),
-                    border_w: s.theme.border_w,
+                    color: .Some(ui.Color.srgb(250u8, 250u8, 250u8, 1.0)),
+                    hover_color: .Some(ui.Color.srgb(250u8, 250u8, 250u8, 1.0)),
+                    border_w: 0.0,
                     border: .Some(hero_fill),
-                    pad: ui.Insets.xy(20.0, 12.0),
-                    font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD),
+                    pad: ui.Insets.xy(26.0, 12.0),
+                    font: ui.Font.sized(14.5, ui.FACE_BOLD),
                     animate: s.theme.animations,
                     transition: if s.theme.animations { .Inherit } else { .Snap },
                 }),
@@ -1449,11 +1449,11 @@ priv fn top_tabs(mut v: ui.View<Msg>, s: State) {
         for zone in zones {
             let active = s.zone == zone
             let style = v.style(ui.Style {
-                radius: card_radius(s)
-                bg: .Some(if active { s.theme.surface } else { s.theme.bg })
-                border_w: if active { 2.0 } else { s.theme.border_w }
-                border: .Some(if active { s.theme.primary } else { t.border })
-                pad: ui.Insets.all(10.0)
+                radius: 10.0
+                bg: .Some(if active { s.theme.surface } else { ui.Color.clear() })
+                border_w: if active { 1.0 } else { 0.0 }
+                border: .Some(s.theme.primary)
+                pad: ui.Insets.xy(13.0, 7.0)
             })
             v.col("tab-${zone.name()}", ui.Box { style: style }) { mut v =>
                 v.on_click(.SelectZone(zone))
@@ -1461,8 +1461,8 @@ priv fn top_tabs(mut v: ui.View<Msg>, s: State) {
                     "tab-label",
                     text(s, zone_title_key(zone)),
                     v.style(ui.Style {
-                        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
-                        color: .Some(if active { s.theme.primary } else { t.muted })
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                        color: .Some(if active { ui.Color.srgb(250u8, 250u8, 250u8, 1.0) } else { t.muted })
                     }),
                 )
             }

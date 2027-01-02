@@ -2083,16 +2083,28 @@ priv fn status_tone(s: State) -> ui.kit.BadgeTone {
 }
 
 priv fn fact_row(mut v: ui.View<Msg>, label: str, value: str) {
+    // WPF fact table: label Caption 12 muted en columna fija,
+    // valor Body 13 a la izquierda (no a extremos, vía BB).
     v.row("fact-${label}", ui.Box { gap: 12.0 }) { mut v =>
-        v.text("fact-label", label, v.style(ui.Style {}))
-        v.space()
-        v.text("fact-value", value, v.style(ui.Style {}))
+        v.col("fact-label-col", ui.Box { w: .Fixed { pt: 140.0 } }) { mut v =>
+            v.text(
+                "fact-label", label,
+                v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+                    color: .Some(bluestar.gui.library.parse_hex_color("#8E8E9E")),
+                }),
+            )
+        }
+        v.text(
+            "fact-value", value,
+            v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR) }),
+        )
     }
 }
 
 priv fn header(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
-    v.col("detail-header", ui.Box { gap: 10.0 }) { mut v =>
+    v.col("detail-header", ui.Box { gap: 16.0 }) { mut v =>
         v.row("breadcrumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
             bluestar.gui.library.themed_button(mut v, s.theme, "back", t(s, "String_BackToInstances"), .Neutral, .Back)
             v.text(
@@ -2101,22 +2113,30 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
                 v.style(ui.Style { color: .Some(theme.muted) }),
             )
         }
-        v.row("hero", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        // Hero en card surface/borde/radio 12/pad 24 (WPF, vía BB).
+        let hero_style = v.style(ui.Style {
+            radius: 12.0 * s.theme.radius,
+            bg: .Some(theme.surface),
+            border_w: bluestar.gui.library.card_border_w(s.theme),
+            border: .Some(theme.border),
+            pad: ui.Insets.all(24.0),
+        })
+        v.row("hero", ui.Box { gap: 16.0, align: .Center, style: hero_style }) { mut v =>
             if !s.cover_image.is_none() {
                 v.image(
                     "cover",
-                    ui.Size { w: 180.0, h: 100.0 },
+                    ui.Size { w: 192.0, h: 110.0 },
                     s.cover_image,
                 )
             } else {
                 let cover_style = v.style(ui.Style {
-                    radius: 12.0 * s.theme.radius,
-                    bg: .Some(bluestar.gui.library.parse_hex_color("#24242E")),
+                    radius: 8.0 * s.theme.radius,
+                    bg: .Some(bluestar.gui.library.parse_hex_color("#1B1B22")),
                     pad: ui.Insets.all(12.0),
                 })
                 v.col(
                     "cover",
-                    ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 100.0 }, style: cover_style },
+                    ui.Box { w: .Fixed { pt: 192.0 }, h: .Fixed { pt: 110.0 }, style: cover_style },
                 ) { mut v =>
                     v.text(
                         "initials",
@@ -2129,7 +2149,7 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
                 v.text(
                     "detail-name",
                     s.record.name,
-                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
+                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_BOLD) }),
                 )
                 v.text(
                     "appid",
@@ -2228,7 +2248,7 @@ priv fn download_card(mut v: ui.View<Msg>, s: State) {
 priv fn rail(mut v: ui.View<Msg>, s: State) {
     let theme = theme_colors(s)
     let style = v.style(ui.Style { bg: .Some(theme.surface), pad: ui.Insets.all(10.0) })
-    v.col("rail", ui.Box { w: .Fixed { pt: 150.0 }, h: .Fill, gap: 8.0, style: style }) { mut v =>
+    v.col("rail", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fill, gap: 4.0, style: style }) { mut v =>
         for tab in visible_tabs(s) {
             let label = t(s, tab.label_key())
             bluestar.gui.library.nav_button(
@@ -3109,7 +3129,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
             gap: 14.0,
             style: v.style(ui.Style {
                 bg: .Some(theme.bg),
-                pad: ui.Insets.all(20.0),
+                pad: ui.Insets.xy(32.0, 20.0),
             }),
         },
     ) { mut v =>

@@ -1493,49 +1493,56 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State) {
                 count,
                 v.style(ui.Style { color: .Some(p.muted) }),
             )
-            v.button(
+            bluestar.gui.library.compact_button(mut v, s.theme, 
                 "view-mode",
                 if s.view_mode == .Grid {
                     "☰ ${t_or(s, "String_ViewList", "List view")}"
                 } else {
                     "▦ ${t_or(s, "String_ViewGrid", "Grid view")}"
                 },
+                .Neutral,
                 .ToggleViewMode,
             )
         }
         v.row("filter-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.button(
+            bluestar.gui.library.compact_button(mut v, s.theme, 
                 "store-list",
                 "◎ ${store_list_label(s, s.store_list)}",
+                .Neutral,
                 .CycleStoreList,
             )
-            v.button(
+            bluestar.gui.library.compact_button(mut v, s.theme, 
                 "sort",
                 "⇅ ${t_or(s, "String_SortBy", "Sort by")}: ${sort_label(s, s.sort)}",
+                .Neutral,
                 .CycleSort,
             )
-            v.button(
+            bluestar.gui.library.compact_button(mut v, s.theme, 
                 "sort-direction",
                 if s.descending { "↓" } else { "↑" },
+                .Neutral,
                 .ToggleSortDirection,
             )
             let genre_label = s.genre_filter.clone()
                 ?? label(s, "String_Filter_genre", "Genre", "Género")
             bluestar.gui.library.themed_button(mut v, s.theme, "genre-filter", genre_label, .Neutral, .CycleGenreFilter)
-            v.button(
+            bluestar.gui.library.compact_button(mut v, s.theme, 
                 "nsfw-toggle",
                 "${toggle_mark(s.show_nsfw)} ${t_or(s, "String_ShowNsfwContentLabel", "Show NSFW & Adult Content")}",
+                .Neutral,
                 .ToggleNsfw,
             )
-            v.button(
+            bluestar.gui.library.compact_button(mut v, s.theme, 
                 "drm-toggle",
                 "${toggle_mark(s.show_drm)} ${t_or(s, "String_ShowDrmContentLabel", "Show 3rd-Party DRM Games")}",
+                .Neutral,
                 .ToggleDrm,
             )
             if s.query.len() > 0 || s.genre_filter is .Some(_) {
-                v.button(
+                bluestar.gui.library.compact_button(mut v, s.theme, 
                     "clear-filters",
                     t_or(s, "String_ClearFilters", "Clear filters"),
+                    .Neutral,
                     .ClearFilters,
                 )
             }
@@ -1555,9 +1562,10 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State) {
                     } else {
                         ""
                     }
-                    v.button(
+                    bluestar.gui.library.compact_button(mut v, s.theme, 
                         "chip-${i}",
                         "${mark}${genres[i]}",
+                        .Neutral,
                         .SelectGenre { genre: genres[i].clone() },
                     )
                 }

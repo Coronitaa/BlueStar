@@ -2613,3 +2613,34 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     localizado; CI diseñada sin activar en `docs/ci/` y corte
     de release pendiente de decisiones de Valen según
     `docs/CUTOVER_CHECKLIST.md`.
+
+73. Vía BB paridad visual profunda (2027-01-02, sobre
+    `2e9f2c8`): fan-out de auditoría XAML WPF vs Blood en
+    Home/Library/Explore, Detail/Downloads y
+    Settings/BigPicture/diálogos. La paleta clásica ya era
+    exacta; los errores eran de layout/densidad. Corregidos:
+    tokens de botón WPF (Neutral surface con borde subtle,
+    Primary/Play sin borde e ink blanco, Danger translúcido,
+    hover/pressed por mezcla acotada, fuente Medium),
+    `compact_button` de densidad shell, sidebar con icono
+    dentro del contenedor activo (sin cápsula vacía),
+    titlebar/statusbar compactas con fondo `#0E0E12`,
+    search pill con Ctrl+K, recientes/idioma compactos,
+    switch Settings propio accent (el kit `.Dark` pintaba ON
+    en rojo), rail de secciones con `nav_button`, filas
+    Settings con borde permanente sin glifos ●/○ ni chevron
+    en toggles, hero Detail en card pad 24 con cover
+    192×110 radio 8, fact-rows label fijo + valor a la
+    izquierda, toolbar Explore temada, hero BigPicture
+    ancho, títulos de sección fijos 15.5 Bold, tabs pill,
+    Play de Home en tono neutro si no está Ready y escala
+    tipográfica con Bold/Medium/Regular reales. Evidencia
+    (toolchain 0.0.29): `blood check` ok, suite completa
+    761/761, `blood lint` exit 0 con 607 advices y
+    0 warnings. Brechas honestas: cards todavía con artwork
+    inset (WPF flush), Home sin carrusel/scroll de página,
+    Explore sin panel de filtros 296, Settings sin
+    expanders 2 columnas, BigPicture sin backdrop
+    full-bleed ni tiles overlay, diálogos del kit sin
+    geometría propia y paridad pixel pendiente de la
+    prueba física de Valen en Windows.
